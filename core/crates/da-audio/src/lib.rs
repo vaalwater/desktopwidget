@@ -1,0 +1,800 @@
+//! 音频三总线与环境床（DESIGN §7）。
+//!
+//! 总线规则保持为纯函数；`audio` feature 打开时用 miniaudio 的播放设备回调
+//! 实时合成雨 / 风 / 水三层环境床。设备线程只做 DSP 和淡变，不读文件、不分配。
+
+use da_types::{EnvironmentState, PrecipKind};
+
+#[cfg(feature = "audio")]
+pub mod jamendo;
+#[cfg(feature = "audio")]
+pub mod ambience;
+#[cfg(feature = "audio")]
+pub mod samples;
+#[cfg(feature = "audio")]
+pub use jamendo::{JamendoClient, MusicPlayer};
+
+/// 播放场景。决定三条总线的目标增益。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scene {
+    /// 首次启动默认静音（DESIGN §7.2）
+    Muted,
+    /// 只放环境音
+    AmbientOnly,
+    /// 用户在放音乐 → 环境层 duck
+    Playing,
+    /// 10 分钟无操作，环境层渐入
+    Idle,
+}
+
+/// 返回 `[bus_a 环境床, bus_b 气氛和声, bus_c 用户音乐]`。
+pub fn bus_gains(scene: Scene) -> [f32; 3] {
+    match scene {
+        Scene::Muted => [0.0, 0.0, 0.0],
+        Scene::AmbientOnly => [1.0, 0.7, 0.0],
+        Scene::Playing => [0.25, 0.30, 1.0],
+        Scene::Idle => [1.0, 0.8, 0.6],
+    }
+}
+
+/// duck 包络：attack 150ms / release 1200ms，线性幅度（避免"抽气"）。
+pub fn duck_step(current: f32, target: f32, dt: f32) -> f32 {
+    let tau = if target < current { 0.150 } else { 1.200 };
+    current + (target - current) * (dt / tau).clamp(0.0, 1.0)
+}
+
+fn unit(x: f32) -> f32 {
+    if x.is_finite() {
+        x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// 三张床的相对权重：`[rain, wind, water]`（0–1）。
+///
+/// 天气走 `precipitation / precip_kind / cloud_cover / wind_speed / humidity`，
+/// 时间走 `daylight`（0 夜 … 1 正午）：夜里水声和雨声更明显，风声略抬一点。
+pub fn bed_gains(env: &EnvironmentState) -> [f32; 3] {
+    let p = unit(env.precipitation);
+    let cloud = unit(env.cloud_cover);
+    let humidity = unit(env.humidity);
+    let night = (1.0 - unit(env.daylight)).powf(1.5);
+
+    let rain = match env.precip_kind {
+        PrecipKind::Rain | PrecipKind::Sleet | PrecipKind::Thunder => 0.15 + 0.85 * p,
+        PrecipKind::Snow => 0.05,
+        PrecipKind::None => 0.03 * cloud,
+    };
+
+    let wind = (0.10 + 0.90 * unit(env.wind_speed / 12.0))
+        * (0.55 + 0.45 * cloud)
+        * (1.0 + 0.20 * night);
+
+    let wet_extra = if env.precip_kind.is_wet() { 0.12 * p } else { 0.0 };
+    let water = 0.14 + 0.20 * humidity + 0.16 * night + 0.10 * cloud + wet_extra;
+
+    [unit(rain), unit(wind), unit(water)]
+}
+
+/// 把环境权重、播放场景和总音量折成三张床的实际目标增益。
+pub fn mix_gains(env: &EnvironmentState, scene: Scene, master: f32) -> [f32; 3] {
+    let bus_a = unit(bus_gains(scene)[0]) * unit(master);
+    let beds = bed_gains(env);
+    [beds[0] * bus_a, beds[1] * bus_a, beds[2] * bus_a]
+}
+
+/// `DA_AUDIO=0|off|false` 可静音；默认开启（demo 阶段需要能直接听到）。
+pub fn audio_enabled() -> bool {
+    !matches!(
+        std::env::var("DA_AUDIO")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0") | Some("off") | Some("false") | Some("no")
+    )
+}
+
+/// `DA_AUDIO_DEBUG=1` 每秒打印一次目标增益，用来定位"没声音"。
+pub fn audio_debug() -> bool {
+    matches!(
+        std::env::var("DA_AUDIO_DEBUG")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1") | Some("on") | Some("true") | Some("yes")
+    )
+}
+
+/// 场景环境床的目标增益：天气开关打开、或滑杆拉到 0 时让位。
+pub fn scene_ambience_gain(bus: f32, volume: f32, weather_mask: u32) -> f32 {
+    if weather_mask & 0b111 != 0 {
+        0.0
+    } else {
+        bus * volume.clamp(0.0, 1.0)
+    }
+}
+
+/// 天气床（雨/风/水）当前默认关闭：背景音已改成六张按景色切换的环境床，
+/// 雨声等天气联动留到下一步再做。`DA_WEATHER_BEDS=1` 可临时打开旧的三张天气床。
+pub fn weather_beds_enabled() -> bool {
+    matches!(
+        std::env::var("DA_WEATHER_BEDS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1") | Some("on") | Some("true") | Some("yes")
+    )
+}
+
+#[cfg(feature = "audio")]
+mod engine {
+    use super::*;
+    use anyhow::{Context, Result};
+    use da_types::{MusicError, MusicState, Track};
+    use miniaudio::{Device, DeviceConfig, DeviceType, Format};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    const SAMPLE_RATE: u32 = 48_000;
+    const CHANNELS: u32 = 2;
+    const TAU: f32 = std::f32::consts::TAU;
+
+    /// 音频线程与控制线程之间只传原子值；不加锁、不分配。
+    struct Controls {
+        target: [AtomicU32; 3],
+        music_gain: AtomicU32,
+        peak: AtomicU32,
+        /// 当前景色 id（0–5），场景环境床按它切换。
+        scene_index: AtomicU32,
+        /// 场景环境床总增益（跟着播放场景的 duck 走）。
+        amb_gain: AtomicU32,
+        /// 用户在菜单里设的音效音量（0 = 关闭）。
+        amb_volume: AtomicU32,
+        /// 雨/风/水天气床开关位：bit0 雨、bit1 风、bit2 水。
+        weather: AtomicU32,
+        /// 天气床音量（bus × 音效滑杆），与场景床的让位互不影响。
+        weather_gain: AtomicU32,
+        music: Arc<jamendo::MusicShared>,
+    }
+
+    impl Controls {
+        fn new(target: [f32; 3], music: Arc<jamendo::MusicShared>) -> Self {
+            let controls = Self {
+                target: std::array::from_fn(|_| AtomicU32::new(0)),
+                music_gain: AtomicU32::new(0.0f32.to_bits()),
+                peak: AtomicU32::new(0.0f32.to_bits()),
+                scene_index: AtomicU32::new(0),
+                amb_gain: AtomicU32::new(0.0f32.to_bits()),
+                amb_volume: AtomicU32::new(1.0f32.to_bits()),
+                weather: AtomicU32::new(0),
+                weather_gain: AtomicU32::new(0.0f32.to_bits()),
+                music,
+            };
+            controls.set(target);
+            controls
+        }
+
+        fn set_scene_index(&self, scene: u8) {
+            self.scene_index.store(scene as u32, Ordering::Relaxed);
+        }
+
+        fn scene_index(&self) -> usize {
+            self.scene_index.load(Ordering::Relaxed) as usize % ambience::SCENE_COUNT
+        }
+
+        fn set_amb_gain(&self, gain: f32) {
+            self.amb_gain.store(gain.to_bits(), Ordering::Relaxed);
+        }
+
+        fn amb_gain(&self) -> f32 {
+            f32::from_bits(self.amb_gain.load(Ordering::Relaxed))
+        }
+
+        fn set_amb_volume(&self, volume: f32) {
+            self.amb_volume.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+
+        fn amb_volume(&self) -> f32 {
+            f32::from_bits(self.amb_volume.load(Ordering::Relaxed))
+        }
+
+        fn set_weather(&self, mask: u32) {
+            self.weather.store(mask & 0b111, Ordering::Relaxed);
+        }
+
+        fn weather(&self) -> u32 {
+            self.weather.load(Ordering::Relaxed) & 0b111
+        }
+
+        fn set_weather_gain(&self, gain: f32) {
+            self.weather_gain.store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+
+        fn weather_gain(&self) -> f32 {
+            f32::from_bits(self.weather_gain.load(Ordering::Relaxed))
+        }
+
+        fn set_music_gain(&self, gain: f32) {
+            self.music_gain.store(gain.to_bits(), Ordering::Relaxed);
+        }
+
+        fn music_gain(&self) -> f32 {
+            f32::from_bits(self.music_gain.load(Ordering::Relaxed))
+        }
+
+        fn music(&self) -> &Arc<jamendo::MusicShared> {
+            &self.music
+        }
+
+        fn set(&self, gains: [f32; 3]) {
+            for (slot, gain) in self.target.iter().zip(gains) {
+                slot.store(gain.to_bits(), Ordering::Relaxed);
+            }
+        }
+
+        fn get(&self) -> [f32; 3] {
+            std::array::from_fn(|i| f32::from_bits(self.target[i].load(Ordering::Relaxed)))
+        }
+
+        fn report_peak(&self, peak: f32) {
+            self.peak.store(peak.to_bits(), Ordering::Relaxed);
+        }
+
+        fn take_peak(&self) -> f32 {
+            f32::from_bits(self.peak.swap(0.0f32.to_bits(), Ordering::Relaxed))
+        }
+    }
+
+    /// 实时合成器：三床共用一组确定性噪声源，按帧淡变。
+    #[derive(Clone)]
+    struct Synth {
+        rng: [u32; 6],
+        rain_lp: [f32; 2],
+        rain_lp2: [f32; 2],
+        wind_brown: [f32; 2],
+        wind_lp: [f32; 2],
+        water_fast: [f32; 2],
+        water_slow: [f32; 2],
+        phase_wind: f32,
+        phase_water: f32,
+        phase_rain: f32,
+        current: [f32; 3],
+        current_music: f32,
+        /// 六张场景环境床。
+        ambience: ambience::Ambience,
+        /// 场景床当前的交叉淡入淡出权重（帧尾推进）。
+        amb_mix: [f32; ambience::SCENE_COUNT],
+    }
+
+    impl Synth {
+        fn new() -> Self {
+            Self {
+                rng: [0x9e37_79b9, 0x85eb_ca6b, 0xc2b2_ae35, 0x27d4_eb2f, 0x1656_67b1, 0x2545_f491],
+                rain_lp: [0.0; 2],
+                rain_lp2: [0.0; 2],
+                wind_brown: [0.0; 2],
+                wind_lp: [0.0; 2],
+                water_fast: [0.0; 2],
+                water_slow: [0.0; 2],
+                phase_wind: 0.0,
+                phase_water: 0.7,
+                phase_rain: 2.1,
+                current: [0.0; 3],
+                current_music: 0.0,
+                ambience: ambience::Ambience::new(SAMPLE_RATE as f32),
+                amb_mix: [0.0; ambience::SCENE_COUNT],
+            }
+        }
+
+        #[inline]
+        fn noise(&mut self, index: usize) -> f32 {
+            let mut x = self.rng[index];
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.rng[index] = x;
+            (x as i32 as f32) / i32::MAX as f32
+        }
+
+        #[inline]
+        fn one_pole(state: &mut f32, input: f32, coeff: f32) -> f32 {
+            *state += coeff * (input - *state);
+            *state
+        }
+
+        #[inline]
+        fn soft_clip(x: f32) -> f32 {
+            x / (1.0 + x.abs() * 0.45)
+        }
+
+        fn render(
+            &mut self,
+            controls: &Controls,
+            sample_rate: f32,
+            output: &mut miniaudio::FramesMut,
+        ) {
+            let frames = output.frame_count();
+            if frames == 0 {
+                return;
+            }
+            let target = controls.get();
+            // 本帧使用上一帧平滑后的增益；target 只用于帧尾推进。
+            let gains = self.current;
+            let music_gain = controls.music_gain();
+            let mut music_buf = [0.0f32; 4096];
+            let wanted = (frames * CHANNELS as usize).min(music_buf.len());
+            let music_samples = if music_gain > 0.0 || self.current_music > 0.0 {
+                controls.music().read_frames(&mut music_buf[..wanted])
+            } else {
+                0
+            };
+            let sr = sample_rate.max(1.0);
+            if (self.ambience.sample_rate() - sr).abs() > 1.0 {
+                self.ambience = ambience::Ambience::new(sr);
+                self.amb_mix = [0.0; ambience::SCENE_COUNT];
+            }
+            let scene_index = controls.scene_index();
+            let amb_gain = controls.amb_gain();
+            let weather = controls.weather() as u8;
+            let weather_gain = controls.weather_gain();
+            let mut peak = 0.0f32;
+            let dw = TAU * 0.055 / sr;
+            let wa = TAU * 0.110 / sr;
+            let dr = TAU * 0.270 / sr;
+
+            for (frame_index, frame) in output.frames_mut::<f32>().enumerate() {
+                self.ambience.advance(1.0 / sr);
+                self.phase_wind = (self.phase_wind + dw) % TAU;
+                self.phase_water = (self.phase_water + wa) % TAU;
+                self.phase_rain = (self.phase_rain + dr) % TAU;
+
+                let gust = 0.55 + 0.30 * self.phase_wind.sin() + 0.15 * (self.phase_wind * 0.37).sin();
+                let ripple = 0.78 + 0.22 * self.phase_water.sin();
+                let patter = 0.86 + 0.14 * self.phase_rain.sin();
+
+                for ch in 0..frame.len().min(2) {
+                    // 雨：高频沙沙（白噪去低频）+ 中频雨点密度。
+                    let n_rain = self.noise(ch);
+                    let hiss_lp = Self::one_pole(&mut self.rain_lp[ch], n_rain, 0.020);
+                    let hiss = n_rain - hiss_lp;
+                    let patter_lp = Self::one_pole(&mut self.rain_lp2[ch], n_rain, 0.220);
+                    let rain_sample = (0.70 * hiss + 0.50 * patter_lp) * patter * 0.95;
+
+                    // 风：布朗噪声低通 + 慢速阵风包络。
+                    let n_wind = self.noise(ch + 2);
+                    self.wind_brown[ch] = (self.wind_brown[ch] + 0.020 * n_wind) * 0.996;
+                    let wind_lp = Self::one_pole(&mut self.wind_lp[ch], self.wind_brown[ch] * 2.5, 0.035);
+                    let wind_sample = wind_lp * gust * 1.60;
+
+                    // 水：带通噪声 + 慢速涌动。
+                    let n_water = self.noise(ch + 4);
+                    let fast = Self::one_pole(&mut self.water_fast[ch], n_water, 0.120);
+                    let slow = Self::one_pole(&mut self.water_slow[ch], n_water, 0.008);
+                    let ripple_tone = (self.phase_water + ch as f32 * 0.8).sin() * 0.030;
+                    let water_sample = (0.90 * (fast - slow) + ripple_tone) * ripple * 1.20;
+
+                    let mut mixed = rain_sample * gains[0]
+                        + wind_sample * gains[1]
+                        + water_sample * gains[2]
+                        + self.ambience.sample(ch);
+                    let index = frame_index * CHANNELS as usize + ch;
+                    if index < music_samples {
+                        mixed += music_buf[index] * self.current_music;
+                    }
+                    let sample = Self::soft_clip(mixed);
+                    peak = peak.max(sample.abs());
+                    frame[ch] = sample;
+                }
+                for sample in frame.iter_mut().skip(2) {
+                    *sample = 0.0;
+                }
+            }
+            controls.report_peak(peak);
+
+            // 帧级淡变：目标突变也不会咔哒。
+            let dt = frames as f32 / sr;
+            for i in 0..3 {
+                let tau = if target[i] < self.current[i] { 0.12 } else { 0.35 };
+                let alpha = (1.0 - (-dt / tau).exp()).clamp(0.0, 1.0);
+                self.current[i] += (target[i] - self.current[i]) * alpha;
+            }
+            let music_tau = if music_gain < self.current_music { 0.12 } else { 0.35 };
+            let music_alpha = (1.0 - (-dt / music_tau).exp()).clamp(0.0, 1.0);
+            self.current_music += (music_gain - self.current_music) * music_alpha;
+
+            // 场景环境床交叉淡变：切景色时旧床淡出、新床淡入，0.8s 不会突兀。
+            for (i, cur) in self.amb_mix.iter_mut().enumerate() {
+                let target_mix = if i == scene_index { amb_gain } else { 0.0 };
+                let tau = if target_mix < *cur { 0.35 } else { 0.80 };
+                let alpha = (1.0 - (-dt / tau).exp()).clamp(0.0, 1.0);
+                *cur += (target_mix - *cur) * alpha;
+            }
+            self.ambience.set_mix(self.amb_mix);
+            // 雨/风/水走实录采样床，音量跟音效滑杆与 duck 一起走（不受场景让位影响）。
+            self.ambience.set_weather(weather, weather_gain);
+        }
+    }
+
+    /// miniaudio 播放设备 + 六张场景环境床（天气床默认关闭）。
+    pub struct AmbientEngine {
+        controls: Arc<Controls>,
+        music: jamendo::MusicPlayer,
+        _device: Device,
+        scene: Scene,
+        /// 当前景色 id（0–5），决定放哪张环境床。
+        visual_scene: u8,
+        weather_beds: bool,
+        enabled: bool,
+        paused: bool,
+        bus: f32,
+        debug: bool,
+        debug_elapsed: f32,
+    }
+
+    impl AmbientEngine {
+        pub fn new() -> Result<Self> {
+            let enabled = audio_enabled();
+            let debug = audio_debug();
+            let music = jamendo::MusicPlayer::new();
+            let controls = Arc::new(Controls::new([0.0; 3], Arc::clone(music.shared())));
+
+            let mut config = DeviceConfig::new(DeviceType::Playback);
+            config.set_sample_rate(SAMPLE_RATE);
+            config.set_period_size_in_milliseconds(20);
+            {
+                let playback = config.playback_mut();
+                playback.set_format(Format::F32);
+                playback.set_channels(CHANNELS);
+            }
+
+            let mut synth = Synth::new();
+            let shared = Arc::clone(&controls);
+            config.set_data_callback(move |device, output, _input| {
+                synth.render(&shared, device.sample_rate() as f32, output);
+            });
+
+            let device = Device::new(None, &config).context("miniaudio 播放设备初始化失败")?;
+            device.start().context("miniaudio 播放设备启动失败")?;
+            if debug {
+                eprintln!(
+                    "da_audio: miniaudio 就绪 device={} rate={} ch={} enabled={}",
+                    device.playback().name(),
+                    device.sample_rate(),
+                    CHANNELS,
+                    enabled
+                );
+            }
+
+            Ok(Self {
+                controls,
+                music,
+                _device: device,
+                scene: Scene::AmbientOnly,
+                visual_scene: 0,
+                weather_beds: weather_beds_enabled(),
+                enabled,
+                paused: false,
+                bus: 0.0,
+                debug,
+                debug_elapsed: 0.0,
+            })
+        }
+
+        /// 由壳的帧循环驱动；`dt` 单位秒。
+        pub fn update(&mut self, dt: f32, env: &EnvironmentState, scene: Scene) {
+            self.scene = scene;
+            let target_bus = if self.enabled && !self.paused {
+                bus_gains(scene)[0]
+            } else {
+                0.0
+            };
+            self.bus = duck_step(self.bus, target_bus, dt.max(0.0));
+            // 雨/风/水三张天气床先关掉（雨声等下一步天气联动再启用）。
+            let beds = if self.weather_beds { bed_gains(env) } else { [0.0; 3] };
+            let gains = [beds[0] * self.bus, beds[1] * self.bus, beds[2] * self.bus];
+            self.controls.set(gains);
+            self.controls.set_scene_index(self.visual_scene);
+            // 音效滑杆 + 天气开关：天气床打开时场景床让位（用户点名要求）。
+            let volume = self.controls.amb_volume();
+            let weather = self.controls.weather();
+            let scene_gain = scene_ambience_gain(self.bus, volume, weather);
+            self.controls.set_amb_gain(scene_gain);
+            let weather_gain = if self.enabled && !self.paused { self.bus * volume } else { 0.0 };
+            self.controls.set_weather_gain(weather_gain);
+            let music_gain = if self.enabled
+                && !self.paused
+                && self.music.shared().is_playing()
+                && scene == Scene::Playing
+            {
+                bus_gains(scene)[2]
+            } else {
+                0.0
+            };
+            self.controls.set_music_gain(music_gain);
+            // 曲末自动下一首：音频线程只置标志，切歌仍在控制线程完成。
+            if self.music.shared().take_finished() {
+                self.next_track();
+            }
+
+            if self.debug {
+                self.debug_elapsed += dt.max(0.0);
+                if self.debug_elapsed >= 1.0 {
+                    self.debug_elapsed -= 1.0;
+                    let peak = self.controls.take_peak();
+                    eprintln!(
+                        "da_audio: bus={:.2} scene={} vol={:.2} amb={:.2} weather_mask={} bed=[{:.2}, {:.2}, {:.2}] peak={:.3} enabled={} paused={}",
+                        self.bus, self.visual_scene, self.controls.amb_volume(),
+                        self.controls.amb_gain(), self.controls.weather(),
+                        gains[0], gains[1], gains[2], peak, self.enabled, self.paused
+                    );
+                }
+            }
+        }
+
+        pub fn set_scene(&mut self, scene: Scene) {
+            self.scene = scene;
+        }
+
+        pub fn scene(&self) -> Scene {
+            self.scene
+        }
+
+        /// 切换景色对应的环境床（0 湖 1 沙漠 2 海洋 3 小岛 4 乡村 5 城市）。
+        pub fn set_visual_scene(&mut self, scene: u8) {
+            self.visual_scene = scene % ambience::SCENE_COUNT as u8;
+        }
+
+        pub fn visual_scene(&self) -> u8 {
+            self.visual_scene
+        }
+
+        /// 背景音效音量（0 = 关闭）。
+        pub fn set_ambience_volume(&mut self, volume: f32) {
+            self.controls.set_amb_volume(volume);
+        }
+
+        pub fn ambience_volume(&self) -> f32 {
+            self.controls.amb_volume()
+        }
+
+        /// 雨/风/水天气床开关（bit0 雨、bit1 风、bit2 水）；打开时场景床静音。
+        pub fn set_weather_mask(&mut self, mask: u32) {
+            self.controls.set_weather(mask);
+        }
+
+        pub fn weather_mask(&self) -> u32 {
+            self.controls.weather()
+        }
+
+        pub fn set_enabled(&mut self, enabled: bool) {
+            self.enabled = enabled;
+        }
+
+        pub fn set_paused(&mut self, paused: bool) {
+            self.paused = paused;
+        }
+
+        pub fn play_pause(&self) {
+            self.music.play_pause();
+        }
+
+        pub fn next_track(&self) {
+            self.music.next();
+        }
+
+        pub fn prev_track(&self) {
+            self.music.prev();
+        }
+
+        pub fn stop_music(&self) {
+            self.music.stop();
+        }
+
+        pub fn music_state(&self) -> MusicState {
+            self.music.shared().state()
+        }
+
+        pub fn music_error(&self) -> MusicError {
+            self.music.shared().error()
+        }
+
+        pub fn music_playing(&self) -> bool {
+            self.music.shared().is_playing()
+        }
+
+        pub fn current_track(&self) -> Option<Track> {
+            self.music.shared().current_track()
+        }
+
+        pub fn set_cache_dir(&self, path: impl AsRef<std::path::Path>) {
+            self.music.set_cache_dir(path.as_ref());
+        }
+
+        pub fn has_client_id(&self) -> bool {
+            self.music.has_client_id()
+        }
+
+        pub fn fade_out(&mut self) {
+            self.bus = 0.0;
+            self.controls.set([0.0; 3]);
+            self.controls.set_amb_gain(0.0);
+            self.controls.set_music_gain(0.0);
+        }
+    }
+
+    impl Drop for AmbientEngine {
+        fn drop(&mut self) {
+            self.fade_out();
+            let _ = self._device.stop();
+        }
+    }
+}
+
+#[cfg(feature = "audio")]
+pub use engine::AmbientEngine;
+
+/// 关闭 `audio` feature 时的空实现，保证 iOS 等目标仍能编译同一套调用点。
+#[cfg(not(feature = "audio"))]
+pub struct AmbientEngine {
+    scene: Scene,
+    enabled: bool,
+    paused: bool,
+}
+
+#[cfg(not(feature = "audio"))]
+impl AmbientEngine {
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(Self {
+            scene: Scene::AmbientOnly,
+            enabled: audio_enabled(),
+            paused: false,
+        })
+    }
+
+    pub fn update(&mut self, _dt: f32, _env: &EnvironmentState, scene: Scene) {
+        self.scene = scene;
+    }
+
+    pub fn set_scene(&mut self, scene: Scene) {
+        self.scene = scene;
+    }
+
+    pub fn scene(&self) -> Scene {
+        self.scene
+    }
+
+    pub fn set_visual_scene(&mut self, _scene: u8) {}
+
+    pub fn visual_scene(&self) -> u8 {
+        0
+    }
+
+    pub fn set_ambience_volume(&mut self, _volume: f32) {}
+
+    pub fn ambience_volume(&self) -> f32 {
+        1.0
+    }
+
+    pub fn set_weather_mask(&mut self, _mask: u32) {}
+
+    pub fn weather_mask(&self) -> u32 {
+        0
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    pub fn play_pause(&self) {}
+    pub fn next_track(&self) {}
+    pub fn prev_track(&self) {}
+    pub fn stop_music(&self) {}
+    pub fn music_state(&self) -> da_types::MusicState {
+        da_types::MusicState::Idle
+    }
+    pub fn music_error(&self) -> da_types::MusicError {
+        da_types::MusicError::None
+    }
+    pub fn music_playing(&self) -> bool {
+        false
+    }
+    pub fn current_track(&self) -> Option<da_types::Track> {
+        None
+    }
+    pub fn set_cache_dir(&self, _path: impl AsRef<std::path::Path>) {}
+    pub fn has_client_id(&self) -> bool {
+        false
+    }
+
+    pub fn fade_out(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env() -> EnvironmentState {
+        EnvironmentState::default()
+    }
+
+    #[test]
+    fn playing_ducks_ambience() {
+        let g = bus_gains(Scene::Playing);
+        assert!(g[0] < 0.5 && g[2] == 1.0);
+    }
+
+    #[test]
+    fn weather_audio_mutes_scene_bed() {
+        assert_eq!(scene_ambience_gain(1.0, 1.0, 0), 1.0);
+        assert_eq!(scene_ambience_gain(1.0, 0.0, 0), 0.0, "滑杆拉到 0 就是关闭");
+        assert_eq!(scene_ambience_gain(1.0, 1.0, 1), 0.0, "雨声打开时景色音效让位");
+        assert_eq!(scene_ambience_gain(0.25, 0.5, 4), 0.0, "水声同理");
+    }
+
+    #[test]
+    fn mute_is_absolute() {
+        assert_eq!(bus_gains(Scene::Muted), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn duck_is_monotonic_towards_target() {
+        let mut v = 1.0;
+        for _ in 0..10 {
+            v = duck_step(v, 0.25, 0.05);
+            assert!(v < 1.0);
+        }
+        assert!(v < 0.4);
+    }
+
+    #[test]
+    fn rain_bed_follows_precipitation() {
+        let mut e = env();
+        e.precip_kind = PrecipKind::Rain;
+        e.precipitation = 0.9;
+        let wet = bed_gains(&e);
+        e.precipitation = 0.0;
+        let dry = bed_gains(&e);
+        assert!(wet[0] > dry[0] + 0.5);
+    }
+
+    #[test]
+    fn night_lifts_water_bed() {
+        let mut day = env();
+        day.daylight = 1.0;
+        let mut night = env();
+        night.daylight = 0.0;
+        assert!(bed_gains(&night)[2] > bed_gains(&day)[2] + 0.1);
+    }
+
+    #[test]
+    fn wind_bed_follows_wind_speed() {
+        let mut calm = env();
+        calm.wind_speed = 0.0;
+        let mut gale = env();
+        gale.wind_speed = 12.0;
+        assert!(bed_gains(&gale)[1] > bed_gains(&calm)[1] + 0.3);
+    }
+
+    #[test]
+    fn mix_applies_bus_and_master() {
+        let mut e = env();
+        e.precip_kind = PrecipKind::Rain;
+        e.precipitation = 1.0;
+        let full = mix_gains(&e, Scene::AmbientOnly, 1.0);
+        let ducked = mix_gains(&e, Scene::Playing, 1.0);
+        let muted = mix_gains(&e, Scene::Muted, 1.0);
+        assert!(ducked[0] < full[0] * 0.3);
+        assert_eq!(muted, [0.0; 3]);
+    }
+}

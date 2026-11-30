@@ -1,0 +1,11 @@
+[package]
+name = "da-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "门面：状态机与编排。三端壳只与这里打交道。"
+
+[dependencies]
+da-types = { path = "../da-types" }
+da-env = { path = "../da-env" }
+anyhow = { workspace = true }

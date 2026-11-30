@@ -1,0 +1,9 @@
+[package]
+name = "da-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "纯数据层：环境状态 / 世界描述 / 传输信封 / 设备信息。零业务依赖。"
+
+[dependencies]
+serde = { workspace = true }

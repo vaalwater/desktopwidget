@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/da-types",
+    "crates/da-env",
+    "crates/da-world",
+    "crates/da-audio",
+    "crates/da-net",
+    "crates/da-app",
+    "crates/da-ffi",
+    "crates/da-demo",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+env_logger = "0.11"
+log = "0.4"
+miniaudio = { package = "om-fork-miniaudio", version = "0.12", features = ["ma-no-null"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+pollster = "0.3"
+wgpu = "0.20"
+winit = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

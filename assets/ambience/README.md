@@ -1,0 +1,28 @@
+# 背景音效实录循环
+
+这 13 个 WAV 是桌面小助理六景环境床的**实录主体**，由 `make_loops.py` 从
+Wikimedia Commons 的公开录音里切段、EQ、做无缝循环得到；Rust 端（`da-audio/src/samples.rs`）
+负责把它们叠起来播放，程序合成的噪声只做 30% 的补充层。
+
+| 文件 | 用在哪 | 原始录音 | 作者 | 许可证 |
+|---|---|---|---|---|
+| `lake_a.wav` `lake_b.wav` | 山地湖平静湖水（重低通的水体） | [Brook.ogg](https://commons.wikimedia.org/wiki/File:Brook.ogg) / [Lake Okeechobee Surf](https://commons.wikimedia.org/wiki/File:Lake_Okeechobee_Surf_in_April_2016.ogg) | Onegoodtune / Andrew Migneault | CC BY-SA 3.0 / CC BY-SA 4.0 |
+| `stream_a.wav` `stream_b.wav` `water_a.wav` | 天气「水」（溪流声，景色床已不再使用） | [Brook.ogg](https://commons.wikimedia.org/wiki/File:Brook.ogg) | Onegoodtune | CC BY-SA 3.0 |
+| `waves_a.wav` | 海洋海浪 | [Lake Okeechobee Surf in April 2016](https://commons.wikimedia.org/wiki/File:Lake_Okeechobee_Surf_in_April_2016.ogg) | Andrew Migneault | CC BY-SA 4.0 |
+| `waves_b.wav` | 海洋海浪 | [Sea waves.wav](https://commons.wikimedia.org/wiki/File:Sea_waves.wav) | Ganesh Mohan T | CC BY-SA 4.0 |
+| `forest_a.wav` `wind_a.wav` `country_wind.wav` | 小岛林风 / 天气「风」 / 乡村风 | [Wind in forest (Gravity Sound)](https://commons.wikimedia.org/wiki/File:Wind_in_forest_(Gravity_Sound).wav) | Gravity Sound | CC BY 4.0 |
+| `forest_b.wav` `desert_a.wav` | 小岛林风 / 沙漠风沙 | [Wind in Swedish pine forest at 25 mps](https://commons.wikimedia.org/wiki/File:Wind_in_Swedish_pine_forest_at_25_mps.ogg) | W.carter | CC BY-SA 4.0 |
+| `country_insects.wav` | 乡村虫鸣 | [Crickets choir.ogg](https://commons.wikimedia.org/wiki/File:Crickets_choir.ogg) | Serg Childed | CC BY-SA 4.0 |
+| `street_a.wav` | 城市街道 | [Sunday in the city street noise1](https://commons.wikimedia.org/wiki/File:Sunday_in_the_city_street_noise1.ogg) | cori | 公有领域 |
+| `rain_a.wav` | 天气「雨」 | [Sound of light rainfall.ogg](https://commons.wikimedia.org/wiki/File:Sound_of_light_rainfall.ogg) | Mijesty | CC BY-SA 4.0 |
+
+## 处理流程（`make_loops.py`）
+
+1. `ffmpeg` 解码成 48kHz 单声道，按床做 EQ（沙漠 1.2–7kHz 高通、林风 7kHz 低通等）；
+2. 自动挑一段局部 RMS 起伏最小的片段（约 8–9.5s），避开削波；
+3. 尾部 80ms 交叉进开头，得到能首尾相接的循环；
+4. 99.5 百分位软限幅吃掉偶发鸟叫/水滴尖峰，再统一到 RMS 0.12、峰值 ≤0.9；
+5. 写 16bit WAV。
+
+运行时每张床叠 1–2 个不同长度的循环（合起来的重复周期很长），每个循环再加一条
+0.05–0.2Hz、深度 10% 的慢速增益起伏，避免"同一段录音在转"的感觉。

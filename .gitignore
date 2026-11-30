@@ -1,0 +1,7 @@
+# 构建产物
+core/target/
+shells/macos/build/
+outputs/
+
+# macOS 系统文件
+.DS_Store

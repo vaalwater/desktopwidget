@@ -1,0 +1,12 @@
+[package]
+name = "da-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wgpu 渲染：全屏 raymarch 球体，透明背景。iOS 构建需 --no-default-features 排除。"
+
+[dependencies]
+da-types = { path = "../da-types" }
+wgpu = { workspace = true }
+bytemuck = { workspace = true }
+log = { workspace = true }

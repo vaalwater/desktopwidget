@@ -1,0 +1,14 @@
+[package]
+name = "da-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "局域网发现 / Noise 握手 / 分块传输。P4 实现，本阶段只留接口形状。"
+
+[features]
+default = []
+
+[dependencies]
+da-types = { path = "../da-types" }
+log = { workspace = true }
+anyhow = { workspace = true }

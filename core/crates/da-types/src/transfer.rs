@@ -1,0 +1,226 @@
+//! 传输信封与设备信息（DESIGN §3 / §8.2）。
+
+/// 一次传输的载荷类型。新增取值只允许追加，不允许删改（DESIGN §9 变更规则）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PayloadKind {
+    File,
+    Image,
+    Voice,
+    Text,
+}
+
+impl PayloadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PayloadKind::File => "file",
+            PayloadKind::Image => "image",
+            PayloadKind::Voice => "voice",
+            PayloadKind::Text => "text",
+        }
+    }
+
+    /// 未知 kind 一律按 `File` 兜底 —— 向前兼容的唯一保障（DESIGN §8.2）。
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "image" => PayloadKind::Image,
+            "voice" => PayloadKind::Voice,
+            "text" => PayloadKind::Text,
+            _ => PayloadKind::File,
+        }
+    }
+}
+
+pub const MAX_NOTE_CHARS: usize = 200;
+pub const MAX_TEXT_CHARS: usize = 2_000;
+pub const MAX_THUMB_BYTES: usize = 32 * 1024;
+pub const PROTO_VERSION: u16 = 2;
+
+/// 传输元数据头。四类载荷共用同一条通道与同一套校验。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Envelope {
+    pub v: u16,
+    /// uuid v4，用于进度对账
+    pub id: [u8; 16],
+    pub kind: PayloadKind,
+    /// "这次传输的留言"，与载荷本身分开
+    pub note: Option<String>,
+    pub name: Option<String>,
+    /// 字节流长度；text 为 0
+    pub size: u64,
+    pub sha256: Option<[u8; 32]>,
+    pub mime: Option<String>,
+    pub text: Option<String>,
+    pub duration_ms: Option<u32>,
+    /// JPEG 缩略图，≤32KB
+    pub thumb: Option<Vec<u8>>,
+}
+
+impl Default for PayloadKind {
+    fn default() -> Self {
+        PayloadKind::File
+    }
+}
+
+impl Envelope {
+    /// 发送前自检。返回 `Err` 时直接拒发，不进入握手。
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.note.as_deref().map(|s| s.chars().count()).unwrap_or(0) > MAX_NOTE_CHARS {
+            return Err("note too long");
+        }
+        match self.kind {
+            PayloadKind::Text => {
+                let len = self.text.as_deref().map(|s| s.chars().count()).unwrap_or(0);
+                if len == 0 {
+                    return Err("empty text");
+                }
+                if len > MAX_TEXT_CHARS {
+                    return Err("text too long");
+                }
+            }
+            PayloadKind::File | PayloadKind::Image | PayloadKind::Voice => {
+                if self.name.is_none() {
+                    return Err("missing name");
+                }
+                if self.size == 0 && self.kind != PayloadKind::Voice {
+                    return Err("empty file");
+                }
+                if self.sha256.is_none() {
+                    return Err("missing sha256");
+                }
+            }
+        }
+        if self.thumb.as_ref().map(|t| t.len()).unwrap_or(0) > MAX_THUMB_BYTES {
+            return Err("thumb too large");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    Macos,
+    Windows,
+    Ios,
+}
+
+/// 能力位：用于协商"对方能预览什么"，不用版本号硬拦。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Caps(pub u16);
+
+impl Caps {
+    pub const FILE: Caps = Caps(1 << 0);
+    pub const IMAGE: Caps = Caps(1 << 1);
+    pub const VOICE: Caps = Caps(1 << 2);
+    pub const TEXT: Caps = Caps(1 << 3);
+    pub const NOTE: Caps = Caps(1 << 4);
+
+    pub const fn all() -> Caps {
+        Caps(Self::FILE.0 | Self::IMAGE.0 | Self::VOICE.0 | Self::TEXT.0 | Self::NOTE.0)
+    }
+
+    pub fn contains(self, other: Caps) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn to_wire(self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (cap, name) in [
+            (Caps::FILE, "file"),
+            (Caps::IMAGE, "image"),
+            (Caps::VOICE, "voice"),
+            (Caps::TEXT, "text"),
+            (Caps::NOTE, "note"),
+        ] {
+            if self.contains(cap) {
+                out.push(name.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn from_wire(items: &[String]) -> Caps {
+        let mut caps = Caps(0);
+        for item in items {
+            caps.0 |= match item.as_str() {
+                "file" => Caps::FILE.0,
+                "image" => Caps::IMAGE.0,
+                "voice" => Caps::VOICE.0,
+                "text" => Caps::TEXT.0,
+                "note" => Caps::NOTE.0,
+                _ => 0,
+            };
+        }
+        caps
+    }
+}
+
+/// 发现阶段看到的设备。`trusted=false` 时 UI 必须标注"未验证"。
+///
+/// TODO(P0-5/P4)：当前未派生 serde；上线发现包前需补 `Serialize`/`Deserialize`，
+/// 并为 `SocketAddr`、`Caps`、`[u8; 32]` 定义 wire 表示。
+#[derive(Clone, Debug)]
+pub struct PeerInfo {
+    pub device_id: [u8; 16],
+    pub name: String,
+    pub platform: Platform,
+    /// 多网卡各自一条；连接时逐个尝试（DESIGN §8.1）
+    pub endpoints: Vec<std::net::SocketAddr>,
+    pub pubkey_fp: [u8; 32],
+    pub caps: Caps,
+    /// unix 秒
+    pub last_seen: i64,
+    pub trusted: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_env(kind: PayloadKind) -> Envelope {
+        Envelope {
+            v: PROTO_VERSION,
+            id: [7u8; 16],
+            kind,
+            note: None,
+            name: Some("a.txt".into()),
+            size: 10,
+            sha256: Some([9u8; 32]),
+            mime: None,
+            text: None,
+            duration_ms: None,
+            thumb: None,
+        }
+    }
+
+    #[test]
+    fn unknown_kind_falls_back_to_file() {
+        assert_eq!(PayloadKind::from_wire("hologram"), PayloadKind::File);
+    }
+
+    #[test]
+    fn note_limit_is_enforced() {
+        let mut e = base_env(PayloadKind::File);
+        e.note = Some("字".repeat(MAX_NOTE_CHARS + 1));
+        assert!(e.validate().is_err());
+        e.note = Some("字".repeat(MAX_NOTE_CHARS));
+        assert!(e.validate().is_ok());
+    }
+
+    #[test]
+    fn text_must_have_body() {
+        let mut e = base_env(PayloadKind::Text);
+        e.text = None;
+        assert!(e.validate().is_err());
+        e.text = Some("hi".into());
+        assert!(e.validate().is_ok());
+    }
+
+    #[test]
+    fn caps_roundtrip() {
+        let caps = Caps::all();
+        let wire = caps.to_wire();
+        assert_eq!(Caps::from_wire(&wire), caps);
+    }
+}

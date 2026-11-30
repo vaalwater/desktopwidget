@@ -1,0 +1,10 @@
+[package]
+name = "da-env"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "环境采集：时间/太阳高度/手动天气 → EnvironmentState。天气 API 待 P1。"
+
+[dependencies]
+da-types = { path = "../da-types" }
+chrono = { workspace = true }

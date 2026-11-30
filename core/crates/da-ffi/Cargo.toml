@@ -1,0 +1,26 @@
+[package]
+name = "da-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI / uniffi 导出层（macOS / iOS Swift 壳使用）。P0-3 先手写 C ABI，P0-5 再换 uniffi。"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[features]
+default = ["render", "audio"]
+# 渲染桥（macOS 壳需要）。iOS 构建用 --no-default-features 排除。
+render = ["dep:da-world", "dep:wgpu", "dep:pollster"]
+# 环境床（macOS / Windows 默认开；iOS 关闭）。
+audio = ["dep:da-audio"]
+
+[dependencies]
+da-app = { path = "../da-app" }
+da-audio = { path = "../da-audio", optional = true }
+da-env = { path = "../da-env" }
+da-types = { path = "../da-types" }
+anyhow = { workspace = true }
+da-world = { path = "../da-world", optional = true }
+wgpu = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }

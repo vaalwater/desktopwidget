@@ -1,0 +1,17 @@
+[package]
+name = "da-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "P0-2 验收 demo：macOS 透明置顶窗 + 实时渲染的小世界球体。"
+
+[dependencies]
+da-app = { path = "../da-app" }
+da-types = { path = "../da-types" }
+da-world = { path = "../da-world" }
+anyhow = { workspace = true }
+env_logger = { workspace = true }
+log = { workspace = true }
+pollster = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }
