@@ -89,6 +89,9 @@ void da_music_reload(DaShell *shell);
 /// 单曲循环：开启后自然播完只重播当前曲目，且不计入「自然衰老」播放统计。
 void da_music_set_repeat_one(DaShell *shell, bool enabled);
 bool da_music_repeat_one(DaShell *shell);
+/// 音乐音量（0–1，与场景 duck 相乘）；拉到 0 即静音音乐。
+void da_music_set_volume(DaShell *shell, float volume);
+float da_music_volume(DaShell *shell);
 /// MusicState: 0 空闲 1 加载 2 播放 3 暂停 4 错误。
 uint32_t da_music_state(DaShell *shell);
 /// MusicError: 0 无 1 未配置 client_id 2 API 3 网络 4 限流 5 解码。

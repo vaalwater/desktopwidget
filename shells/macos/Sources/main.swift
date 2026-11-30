@@ -117,7 +117,8 @@ private func makeAudioRowLabel(_ text: String, width: CGFloat) -> NSTextField {
     let label = NSTextField(labelWithString: text)
     label.font = .systemFont(ofSize: 13)
     label.textColor = .labelColor
-    label.frame = NSRect(x: 12, y: 5, width: width, height: 18)
+    // 与 NSMenu 标准项的文字左缘对齐（菜单留了约 22pt 的勾选缩进列）。
+    label.frame = NSRect(x: 22, y: 5, width: width, height: 18)
     return label
 }
 
@@ -125,13 +126,13 @@ private func makeAudioRowLabel(_ text: String, width: CGFloat) -> NSTextField {
 final class AudioVolumeRow: NSView {
     let slider: NSSlider
 
-    init(value: Double) {
+    init(title: String = "音效大小（左 = 关闭）", toolTip: String = "背景音效音量；拉到最左即关闭", value: Double) {
         slider = NSSlider(value: value, minValue: 0, maxValue: 1, target: nil, action: nil)
         super.init(frame: NSRect(x: 0, y: 0, width: audioRowWidth, height: audioRowHeight))
-        addSubview(makeAudioRowLabel("音效大小（左 = 关闭）", width: 132))
-        slider.frame = NSRect(x: 148, y: 4, width: 112, height: 20)
+        addSubview(makeAudioRowLabel(title, width: 132))
+        slider.frame = NSRect(x: 156, y: 4, width: 104, height: 20)
         slider.isContinuous = true
-        slider.toolTip = "背景音效音量；拉到最左即关闭"
+        slider.toolTip = toolTip
         addSubview(slider)
     }
 
@@ -151,11 +152,11 @@ final class WeatherAudioRow: NSView {
     private var level: Int
     private var interval: Int
 
-    private let titleRect = NSRect(x: 12, y: 6, width: 44, height: 16)
-    private let blockX: CGFloat = 60
+    private let titleRect = NSRect(x: 22, y: 6, width: 44, height: 16)
+    private let blockX: CGFloat = 70
     private let blockW: CGFloat = 30
     private let blockGap: CGFloat = 2
-    private let intervalRect = NSRect(x: 196, y: 4, width: 68, height: 20)
+    private let intervalRect = NSRect(x: 204, y: 4, width: 64, height: 20)
 
     init(title: String, level: Int, interval: Int) {
         self.title = title
@@ -255,6 +256,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var settingsPanel: SettingsPanel!
     private var weatherRows: [WeatherAudioRow] = []
     private var ambienceRow: AudioVolumeRow!
+    private var musicVolumeRow: AudioVolumeRow!
+    private var musicVolume: Float = 1.0
     /// 背景音效音量（0 = 关）。
     private var ambienceVolume: Float = 1.0
     /// 七路天气床（雨/风/水/雷/虫/浪/鸟）各自档位与循环间隔秒数（0 无缝循环）。
@@ -709,6 +712,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         musicNextItem.target = self
         menu.addItem(musicNextItem)
 
+        musicVolumeRow = AudioVolumeRow(
+            title: "音乐音量（左 = 关闭）",
+            toolTip: "Jamendo 音乐音量；拉到最左即关闭",
+            value: Double(musicVolume)
+        )
+        musicVolumeRow.slider.target = self
+        musicVolumeRow.slider.action = #selector(changeMusicVolume(_:))
+        let musicVolumeItem = NSMenuItem()
+        musicVolumeItem.view = musicVolumeRow
+        menu.addItem(musicVolumeItem)
+
         // 「播放氛围」手选档：非自动档盖过天气/时段，自动档恢复跟随。
         let moodRoot = NSMenuItem(title: "播放氛围", action: nil, keyEquivalent: "")
         let moodMenu = NSMenu()
@@ -857,7 +871,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let service = WeatherService.shared
         weatherOverlay?.update(
             now: service.now,
-            next: service.hourly.first,
+            change: service.nextChange,
             failed: service.now == nil && service.lastError != nil
         )
         // 把天气码推给 core：下一批 Jamendo 曲目按「天气 + 时段」选关键词。
@@ -928,6 +942,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return allowedIntervals.contains(v) ? v : 0
         }
         muted = defaults.bool(forKey: "daMuted")
+        musicVolume = defaults.object(forKey: "daMusicVolume") as? Float ?? 1.0
         repeatOne = defaults.bool(forKey: "daMusicRepeatOne")
         musicMood = min(max(defaults.integer(forKey: "daMusicMood"), 0), 3)
     }
@@ -937,6 +952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyWeatherAudio(shell)
         da_music_set_mood(shell, UInt32(musicMood))
         da_music_set_repeat_one(shell, repeatOne)
+        da_music_set_volume(shell, musicVolume)
     }
 
     /// 把三路档位与间隔一次性推给 core；弱/中/强分别对应 0.35 / 0.65 / 1.0 增益。
@@ -962,6 +978,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         menuIsOpen = true
         ambienceRow?.slider.doubleValue = Double(ambienceVolume)
+        musicVolumeRow?.slider.doubleValue = Double(musicVolume)
         refreshMusicMoodItems()
         WeatherService.shared.refreshIfStale()
         refreshWeatherMenu()
@@ -983,6 +1000,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             da_shell_set_ambience_volume(shell, muted ? 0 : ambienceVolume)
         }
         saveAudioSettings()
+    }
+
+    @objc private func changeMusicVolume(_ sender: NSSlider) {
+        guard menuIsOpen else { return }
+        musicVolume = Float(min(max(sender.doubleValue, 0), 1))
+        UserDefaults.standard.set(musicVolume, forKey: "daMusicVolume")
+        if let shell { da_music_set_volume(shell, musicVolume) }
     }
 
     /// 档位选择框回调：0 关闭 / 1 弱 / 2 中 / 3 强。

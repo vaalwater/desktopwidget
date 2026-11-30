@@ -1,4 +1,5 @@
-// 球面上的天气文字层：上行是当前天气 + 温度（横向并排），下行是下一小时的天气 + 温度（左右并排，不显示时刻）。
+// 球面上的天气文字层：上行是当前天气 + 温度（横向并排），
+// 下行是下一次天气变动（「x分钟后会小雨」这种整句）；无变动时不显示。
 // 只做展示，不接收鼠标事件（整个窗口本来就点击穿透）。
 
 import AppKit
@@ -7,7 +8,6 @@ final class WeatherOverlay: NSView {
     private let conditionLabel = NSTextField(labelWithString: "")
     private let tempLabel = NSTextField(labelWithString: "")
     private let nextConditionLabel = NSTextField(labelWithString: "")
-    private let nextTempLabel = NSTextField(labelWithString: "")
     /// 有音乐行时整体下移，给上方「曲名 + 按钮」让位。
     private var musicMode = false
     private let musicShift: CGFloat = 18
@@ -20,14 +20,12 @@ final class WeatherOverlay: NSView {
         // 主：天气 + 温度，同一行。
         configure(conditionLabel, size: 28, weight: .semibold, alpha: 0.96)
         configure(tempLabel, size: 20, weight: .medium, alpha: 0.92)
-        // 次：下一小时，同一行、更淡更小。
-        configure(nextConditionLabel, size: 10, weight: .regular, alpha: 0.55)
-        configure(nextTempLabel, size: 10, weight: .regular, alpha: 0.55)
+        // 次：下一次天气变动，整句一行、更淡更小。
+        configure(nextConditionLabel, size: 11, weight: .regular, alpha: 0.55)
 
         addSubview(conditionLabel)
         addSubview(tempLabel)
         addSubview(nextConditionLabel)
-        addSubview(nextTempLabel)
         layoutLabels()
     }
 
@@ -57,7 +55,6 @@ final class WeatherOverlay: NSView {
         let h = bounds.height
 
         let primaryGap: CGFloat = 8
-        let secondaryGap: CGFloat = 5
         let baseY = h * 0.50 - (musicMode ? musicShift : 0)
 
         layoutRow(
@@ -66,9 +63,10 @@ final class WeatherOverlay: NSView {
             baselineY: baseY,
             in: w
         )
+        // 第二排整句居中，紧贴上排下方。
         layoutRow(
-            [nextConditionLabel, nextTempLabel],
-            gap: secondaryGap,
+            [nextConditionLabel],
+            gap: 0,
             baselineY: baseY - 20,
             in: w
         )
@@ -103,23 +101,29 @@ final class WeatherOverlay: NSView {
         layoutLabels()
     }
 
-    func update(now: WeatherNow?, next: WeatherHour?, failed: Bool) {
+    /// 90 分钟内直接显示分钟；90–120 分钟显示「x小时x分钟」；超过 2 小时只显示小时数。
+    private static func durationText(_ minutes: Int) -> String {
+        if minutes <= 90 { return "\(minutes)分钟" }
+        let hours = minutes / 60
+        if minutes > 120 { return "\(hours)小时" }
+        let rest = minutes % 60
+        return rest == 0 ? "\(hours)小时" : "\(hours)小时\(rest)分钟"
+    }
+
+    func update(now: WeatherNow?, change: WeatherChange?, failed: Bool) {
         guard let now else {
             conditionLabel.stringValue = failed ? "天气—" : "…"
             tempLabel.stringValue = ""
             nextConditionLabel.stringValue = ""
-            nextTempLabel.stringValue = ""
             layoutLabels()
             return
         }
         conditionLabel.stringValue = weatherConditionText(code: now.code, windKmh: now.wind)
         tempLabel.stringValue = "\(Int(now.temp.rounded()))°"
-        if let next {
-            nextConditionLabel.stringValue = weatherConditionText(code: next.code, windKmh: next.wind)
-            nextTempLabel.stringValue = "\(Int(next.temp.rounded()))°"
+        if let change {
+            nextConditionLabel.stringValue = "\(Self.durationText(change.minutes))后会\(weatherConditionText(code: change.code))"
         } else {
             nextConditionLabel.stringValue = ""
-            nextTempLabel.stringValue = ""
         }
         layoutLabels()
     }

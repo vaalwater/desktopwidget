@@ -149,7 +149,10 @@ mod engine {
     /// 音频线程与控制线程之间只传原子值；不加锁、不分配。
     struct Controls {
         target: [AtomicU32; 3],
+        /// 场景 duck 后的音乐总线增益。
         music_gain: AtomicU32,
+        /// 用户在菜单里设的音乐音量（0–1），与 duck 增益相乘。
+        music_volume: AtomicU32,
         peak: AtomicU32,
         /// 当前景色 id（0–5），场景环境床按它切换。
         scene_index: AtomicU32,
@@ -173,6 +176,7 @@ mod engine {
             let controls = Self {
                 target: std::array::from_fn(|_| AtomicU32::new(0)),
                 music_gain: AtomicU32::new(0.0f32.to_bits()),
+                music_volume: AtomicU32::new(1.0f32.to_bits()),
                 peak: AtomicU32::new(0.0f32.to_bits()),
                 scene_index: AtomicU32::new(0),
                 amb_gain: AtomicU32::new(0.0f32.to_bits()),
@@ -257,6 +261,15 @@ mod engine {
 
         fn music_gain(&self) -> f32 {
             f32::from_bits(self.music_gain.load(Ordering::Relaxed))
+        }
+
+        fn set_music_volume(&self, volume: f32) {
+            self.music_volume
+                .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+
+        fn music_volume(&self) -> f32 {
+            f32::from_bits(self.music_volume.load(Ordering::Relaxed))
         }
 
         fn music(&self) -> &Arc<jamendo::MusicShared> {
@@ -364,6 +377,7 @@ mod engine {
             // 本帧使用上一帧平滑后的增益；target 只用于帧尾推进。
             let gains = self.current;
             let music_gain = controls.music_gain();
+            let music_volume = controls.music_volume();
             let mut music_buf = [0.0f32; 4096];
             let wanted = (frames * CHANNELS as usize).min(music_buf.len());
             let music_samples = if music_gain > 0.0 || self.current_music > 0.0 {
@@ -438,7 +452,7 @@ mod engine {
                         + self.ambience.sample(ch);
                     let index = frame_index * CHANNELS as usize + ch;
                     if index < music_samples {
-                        mixed += music_buf[index] * self.current_music;
+                        mixed += music_buf[index] * self.current_music * music_volume;
                     }
                     let sample = Self::soft_clip(mixed);
                     peak = peak.max(sample.abs());
@@ -620,6 +634,15 @@ mod engine {
             self.controls.amb_volume()
         }
 
+        /// 音乐音量（0–1），与场景 duck 增益相乘，不覆盖 duck。
+        pub fn set_music_volume(&self, volume: f32) {
+            self.controls.set_music_volume(volume);
+        }
+
+        pub fn music_volume(&self) -> f32 {
+            self.controls.music_volume()
+        }
+
         /// 雨/风/水天气床开关（bit0 雨、bit1 风、bit2 水）；打开时场景床静音。
         pub fn set_weather_mask(&mut self, mask: u32) {
             self.controls.set_weather(mask);
@@ -763,6 +786,12 @@ impl AmbientEngine {
     pub fn set_ambience_volume(&mut self, _volume: f32) {}
 
     pub fn ambience_volume(&self) -> f32 {
+        1.0
+    }
+
+    pub fn set_music_volume(&self, _volume: f32) {}
+
+    pub fn music_volume(&self) -> f32 {
         1.0
     }
 

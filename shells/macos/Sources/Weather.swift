@@ -19,6 +19,12 @@ struct WeatherHour {
     var wind: Double
 }
 
+/// 下一次天气变动：距离现在的分钟数 + 变动后的天气码。
+struct WeatherChange {
+    var minutes: Int
+    var code: Int
+}
+
 /// WMO 天气码 → 中文（只取"晴 / 多云 / 阴 / 雨 / 雪 / 风"，雾归到阴）。
 func weatherConditionText(code: Int, windKmh: Double = 0) -> String {
     if windKmh >= 38, code <= 3 { return "风" }
@@ -107,6 +113,8 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
     private(set) var place = currentWeatherPlace()
     private(set) var now: WeatherNow?
     private(set) var hourly: [WeatherHour] = []
+    /// 下一次天气变动（15 分钟粒度）；nil 表示未来无变动。
+    private(set) var nextChange: WeatherChange?
     private(set) var lastSuccess: Date?
     private(set) var lastError: String?
     /// 天气数据所在时区（API 返回的 utc_offset），用于显示整点时间。
@@ -262,6 +270,7 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
             URLQueryItem(name: "longitude", value: String(format: "%.4f", place.lon)),
             URLQueryItem(name: "current", value: "temperature_2m,weather_code,wind_speed_10m"),
             URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,wind_speed_10m"),
+            URLQueryItem(name: "minutely_15", value: "weather_code"),
             URLQueryItem(name: "forecast_days", value: "2"),
             URLQueryItem(name: "timezone", value: "auto"),
             URLQueryItem(name: "wind_speed_unit", value: "kmh"),
@@ -311,6 +320,28 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
                         ))
                     }
                 }
+                // 下一次天气变动：从当前时刻起，找第一个「文案」与现在不同的 15 分钟点。
+                var change: WeatherChange?
+                if let minutely = root["minutely_15"] as? [String: Any],
+                   let times = minutely["time"] as? [String],
+                   let codes = minutely["weather_code"] as? [Int] {
+                    let formatter = DateFormatter()
+                    formatter.locale = Locale(identifier: "en_US_POSIX")
+                    formatter.dateFormat = "yyyy-MM-dd'T'HH:mm"
+                    formatter.timeZone = tz
+                    let nowDate = Date()
+                    let nowText = weatherConditionText(code: now.code, windKmh: now.wind)
+                    for i in 0..<min(times.count, codes.count) {
+                        guard let date = formatter.date(from: times[i]), date > nowDate else { continue }
+                        let text = weatherConditionText(code: codes[i])
+                        guard text != nowText else { continue }
+                        change = WeatherChange(
+                            minutes: max(1, Int((date.timeIntervalSince(nowDate) / 60.0).rounded())),
+                            code: codes[i]
+                        )
+                        break
+                    }
+                }
                 if ProcessInfo.processInfo.environment["DA_WEATHER_DEBUG"] != nil {
                     NSLog("weather: %@ %.3f,%.3f now=%d %.1f first=%@", self.place.name,
                           self.place.lat, self.place.lon, now.code, now.temp,
@@ -319,6 +350,7 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
                 DispatchQueue.main.async {
                     self.now = now
                     self.hourly = Array(hours.prefix(12))
+                    self.nextChange = change
                     self.lastSuccess = Date()
                     self.displayTimeZone = tz
                     self.lastError = nil

@@ -604,6 +604,37 @@ pub extern "C" fn da_music_repeat_one(_shell: *mut DaShell) -> bool {
 
 #[cfg(feature = "audio")]
 #[no_mangle]
+pub extern "C" fn da_music_set_volume(shell: *mut DaShell, volume: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        if let Some(audio) = shell.audio.as_mut() {
+            audio.set_music_volume(volume);
+        }
+    }
+}
+
+#[cfg(not(feature = "audio"))]
+#[no_mangle]
+pub extern "C" fn da_music_set_volume(_shell: *mut DaShell, _volume: f32) {}
+
+#[cfg(feature = "audio")]
+#[no_mangle]
+pub extern "C" fn da_music_volume(shell: *mut DaShell) -> f32 {
+    if let Some(shell) = unsafe { shell.as_ref() } {
+        if let Some(audio) = shell.audio.as_ref() {
+            return audio.music_volume();
+        }
+    }
+    1.0
+}
+
+#[cfg(not(feature = "audio"))]
+#[no_mangle]
+pub extern "C" fn da_music_volume(_shell: *mut DaShell) -> f32 {
+    1.0
+}
+
+#[cfg(feature = "audio")]
+#[no_mangle]
 pub extern "C" fn da_music_set_mood(shell: *mut DaShell, mood: u32) {
     if let Some(shell) = unsafe { shell.as_mut() } {
         if let Some(audio) = shell.audio.as_mut() {
