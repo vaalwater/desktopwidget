@@ -34,12 +34,13 @@ def decode(path, af=None):
     return np.fromfile(out, dtype="<i2").astype(np.float32) / 32768.0
 
 
-def pick(x, seconds, skip=0.0):
+def pick(x, seconds, skip=0.0, stop=None):
     """挑一段能量稳定、电平够的片段（局部 RMS 起伏最小）。"""
     n = int(seconds * SR)
     step = SR // 4
     best = None
-    for start in range(int(skip * SR), len(x) - n - 1, step):
+    end = len(x) - n - 1 if stop is None else min(int(stop * SR), len(x) - n - 1)
+    for start in range(int(skip * SR), end, step):
         seg = x[start:start + n]
         w = SR // 2
         r = np.sqrt((seg[:n - n % w].reshape(-1, w) ** 2).mean(axis=1) + 1e-12)
@@ -106,13 +107,17 @@ jobs = [
     ("rain_a", "Sound_of_light_rainfall.ogg", None, 8.0, 4),
     ("wind_a", "Wind_in_forest_%28Gravity_Sound%29.wav", "highpass=f=800", 8.0, 40),
     ("water_a", "Brook.ogg", "highpass=f=250", 8.0, 400),
+    # 鸟鸣：取中段群鸟啾鸣带宽（雷声无合格公开实录，由 gen_thunder.py 程序合成）
+    ("birds_a", "Birds_chirping_in_a_garden.ogg", "highpass=f=1800,lowpass=f=9000", 10.0, 120, 165),
     # 平静湖水：溪流与湖浪都重低通，只留柔和的水体起伏
     ("lake_a", "Brook.ogg", "highpass=f=180,lowpass=f=1500", 8.6, 60),
     ("lake_b", "Lake_Okeechobee_Surf_in_April_2016.ogg", "highpass=f=120,lowpass=f=900", 9.2, 260),
 ]
 
-for name, src, af, seconds, skip in jobs:
+for job in jobs:
+    name, src, af, seconds, skip, *rest = job
+    stop = rest[0] if rest else None
     x = decode(SRC + src, af)
-    start, n = pick(x, seconds, skip=skip)
+    start, n = pick(x, seconds, skip=skip, stop=stop)
     seg = x[start:start + n]
     write(os.path.join(OUT, name + ".wav"), norm(seamless(seg)))

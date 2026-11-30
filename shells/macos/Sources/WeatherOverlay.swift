@@ -8,6 +8,9 @@ final class WeatherOverlay: NSView {
     private let tempLabel = NSTextField(labelWithString: "")
     private let nextConditionLabel = NSTextField(labelWithString: "")
     private let nextTempLabel = NSTextField(labelWithString: "")
+    /// 有音乐行时整体下移，给上方「曲名 + 按钮」让位。
+    private var musicMode = false
+    private let musicShift: CGFloat = 18
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -55,19 +58,26 @@ final class WeatherOverlay: NSView {
 
         let primaryGap: CGFloat = 8
         let secondaryGap: CGFloat = 5
+        let baseY = h * 0.50 - (musicMode ? musicShift : 0)
 
         layoutRow(
             [conditionLabel, tempLabel],
             gap: primaryGap,
-            baselineY: h * 0.50,
+            baselineY: baseY,
             in: w
         )
         layoutRow(
             [nextConditionLabel, nextTempLabel],
             gap: secondaryGap,
-            baselineY: h * 0.50 - 20,
+            baselineY: baseY - 20,
             in: w
         )
+    }
+
+    func setMusicMode(_ on: Bool) {
+        guard musicMode != on else { return }
+        musicMode = on
+        layoutLabels()
     }
 
     private func layoutRow(_ labels: [NSTextField], gap: CGFloat, baselineY: CGFloat, in width: CGFloat) {

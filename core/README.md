@@ -50,7 +50,7 @@ open shells/macos/build/DesktopAssistant.app
 | `DA_AUDIO_DEBUG` | `1` | 每秒打印 miniaudio 就绪状态、当前景色床与各床目标增益 |
 | `DA_WEATHER_BEDS` | `1` | 打开旧的程序化雨/风/水天气床（默认关闭） |
 | `DA_AMBIENCE_DIR` | 目录 | 指定实录循环目录；不设则依次找 app 的 `Resources/ambience` 与源码 `assets/ambience` |
-| `DA_JAMENDO_CLIENT_ID` / `JAMENDO_CLIENT_ID` | Jamendo 公开 API client id | 启用 Jamendo 流式播放；两者取前者优先，其次读 `~/Library/Application Support/DesktopAssistant/jamendo_client_id`（`open .app` 拿不到终端环境变量时用），都不配置时菜单显示降级文案，仓库不内置凭证 |
+| `DA_JAMENDO_CLIENT_ID` / `JAMENDO_CLIENT_ID` | Jamendo 公开 API client id | 启用 Jamendo 流式播放；两者取前者优先，其次读 `~/Library/Application Support/DesktopAssistant/jamendo_client_id`；曲目单缓存在同目录 `jamendo_station.json`（6h TTL，含音频直链与检索游标）（`open .app` 拿不到终端环境变量时用），都不配置时菜单显示降级文案，仓库不内置凭证 |
 | `DA_CLOUD` | `0`–`1` | 云量（压暗天空）。**P0 demo 未接线**，待 P2 接入天气后一并支持 |
 | `DA_SS` | `1` / `2` / `3` | 超采样倍数，默认 2（1 省带宽、3 更锐） |
 | `DA_SIZE` | `160`–`1200` | 窗口边长（pt），凑近看细节用 `DA_SIZE=760` |

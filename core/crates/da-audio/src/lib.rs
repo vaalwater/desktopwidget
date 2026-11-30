@@ -112,7 +112,7 @@ pub fn audio_debug() -> bool {
 
 /// 场景环境床的目标增益：天气开关打开、或滑杆拉到 0 时让位。
 pub fn scene_ambience_gain(bus: f32, volume: f32, weather_mask: u32) -> f32 {
-    if weather_mask & 0b111 != 0 {
+    if weather_mask & 0x7f != 0 {
         0.0
     } else {
         bus * volume.clamp(0.0, 1.0)
@@ -161,6 +161,10 @@ mod engine {
         weather: AtomicU32,
         /// 天气床音量（bus × 音效滑杆），与场景床的让位互不影响。
         weather_gain: AtomicU32,
+        /// 七路天气床每路档位增益：0 关闭 / 0.35 弱 / 0.65 中 / 1.0 强。
+        weather_levels: [AtomicU32; 7],
+        /// 每路循环间隔秒数：0 为无缝循环。
+        weather_intervals: [AtomicU32; 7],
         music: Arc<jamendo::MusicShared>,
     }
 
@@ -175,6 +179,8 @@ mod engine {
                 amb_volume: AtomicU32::new(1.0f32.to_bits()),
                 weather: AtomicU32::new(0),
                 weather_gain: AtomicU32::new(0.0f32.to_bits()),
+                weather_levels: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+                weather_intervals: std::array::from_fn(|_| AtomicU32::new(0)),
                 music,
             };
             controls.set(target);
@@ -206,11 +212,11 @@ mod engine {
         }
 
         fn set_weather(&self, mask: u32) {
-            self.weather.store(mask & 0b111, Ordering::Relaxed);
+            self.weather.store(mask & 0x7f, Ordering::Relaxed);
         }
 
         fn weather(&self) -> u32 {
-            self.weather.load(Ordering::Relaxed) & 0b111
+            self.weather.load(Ordering::Relaxed) & 0x7f
         }
 
         fn set_weather_gain(&self, gain: f32) {
@@ -219,6 +225,30 @@ mod engine {
 
         fn weather_gain(&self) -> f32 {
             f32::from_bits(self.weather_gain.load(Ordering::Relaxed))
+        }
+
+        /// 同时设置七路档位与间隔；有档位的路自动打开天气床（场景床让位）。
+        fn set_weather_levels(&self, levels: [f32; 7], intervals: [u32; 7]) {
+            let mut mask = 0u32;
+            for i in 0..7 {
+                let level = levels[i].clamp(0.0, 1.0);
+                self.weather_levels[i].store(level.to_bits(), Ordering::Relaxed);
+                self.weather_intervals[i].store(intervals[i].min(3600), Ordering::Relaxed);
+                if level > 0.0 {
+                    mask |= 1 << i;
+                }
+            }
+            self.weather.store(mask, Ordering::Relaxed);
+        }
+
+        fn weather_levels(&self) -> [f32; 7] {
+            std::array::from_fn(|i| {
+                f32::from_bits(self.weather_levels[i].load(Ordering::Relaxed))
+            })
+        }
+
+        fn weather_intervals(&self) -> [u32; 7] {
+            std::array::from_fn(|i| self.weather_intervals[i].load(Ordering::Relaxed))
         }
 
         fn set_music_gain(&self, gain: f32) {
@@ -265,6 +295,10 @@ mod engine {
         phase_wind: f32,
         phase_water: f32,
         phase_rain: f32,
+        /// 七路天气床各自的循环计时（秒），用于间隔周期门控。
+        weather_elapsed: [f32; 7],
+        /// 七路天气床平滑后的当前增益，避免间隔切换时硬切出咔哒声。
+        weather_smooth: [f32; 7],
         current: [f32; 3],
         current_music: f32,
         /// 六张场景环境床。
@@ -286,6 +320,8 @@ mod engine {
                 phase_wind: 0.0,
                 phase_water: 0.7,
                 phase_rain: 2.1,
+                weather_elapsed: [0.0; 7],
+                weather_smooth: [0.0; 7],
                 current: [0.0; 3],
                 current_music: 0.0,
                 ambience: ambience::Ambience::new(SAMPLE_RATE as f32),
@@ -342,8 +378,10 @@ mod engine {
             }
             let scene_index = controls.scene_index();
             let amb_gain = controls.amb_gain();
-            let weather = controls.weather() as u8;
             let weather_gain = controls.weather_gain();
+            let weather_levels = controls.weather_levels();
+            let weather_intervals = controls.weather_intervals();
+            let mut weather_mix = [0.0f32; 7];
             let mut peak = 0.0f32;
             let dw = TAU * 0.055 / sr;
             let wa = TAU * 0.110 / sr;
@@ -354,6 +392,20 @@ mod engine {
                 self.phase_wind = (self.phase_wind + dw) % TAU;
                 self.phase_water = (self.phase_water + wa) % TAU;
                 self.phase_rain = (self.phase_rain + dr) % TAU;
+
+                    // 间隔周期：播放 12 秒后静音 interval 秒；interval = 0 时无缝循环。
+                    // 目标增益经一阶低通平滑：淡出 0.25s、淡入 0.40s，避免硬切咔哒声。
+                    for i in 0..7 {
+                        self.weather_elapsed[i] += 1.0 / sr;
+                        let interval = weather_intervals[i] as f32;
+                        let playing = interval <= 0.0
+                            || (self.weather_elapsed[i] % (12.0 + interval)) < 12.0;
+                        let target = if playing { weather_levels[i] * weather_gain } else { 0.0 };
+                        let tau = if target < self.weather_smooth[i] { 0.25 } else { 0.40 };
+                        let alpha = (1.0 - (-1.0 / (sr * tau)).exp()).clamp(0.0, 1.0);
+                        self.weather_smooth[i] += (target - self.weather_smooth[i]) * alpha;
+                        weather_mix[i] = self.weather_smooth[i];
+                    }
 
                 let gust = 0.55 + 0.30 * self.phase_wind.sin() + 0.15 * (self.phase_wind * 0.37).sin();
                 let ripple = 0.78 + 0.22 * self.phase_water.sin();
@@ -417,8 +469,8 @@ mod engine {
                 *cur += (target_mix - *cur) * alpha;
             }
             self.ambience.set_mix(self.amb_mix);
-            // 雨/风/水走实录采样床，音量跟音效滑杆与 duck 一起走（不受场景让位影响）。
-            self.ambience.set_weather(weather, weather_gain);
+            // 雨/风/水走实录采样床：每路档位 + 间隔门控，整体仍跟音效滑杆与 duck 走。
+            self.ambience.set_weather_gains(weather_mix);
         }
     }
 
@@ -519,8 +571,12 @@ mod engine {
             };
             self.controls.set_music_gain(music_gain);
             // 曲末自动下一首：音频线程只置标志，切歌仍在控制线程完成。
+            // 暂停时环形缓冲可能已耗尽，不能把「完成」当成用户想继续播。
             if self.music.shared().take_finished() {
-                self.next_track();
+                if self.music.shared().is_playing() {
+                    // 自然播完：记次 + 按「自然衰老」权重选下一首。
+                    self.music.next_auto();
+                }
             }
 
             if self.debug {
@@ -573,6 +629,11 @@ mod engine {
             self.controls.weather()
         }
 
+        /// 雨/风/水 每路档位增益与循环间隔秒数（0 = 无缝循环）。
+        pub fn set_weather_levels(&mut self, levels: [f32; 7], intervals: [u32; 7]) {
+            self.controls.set_weather_levels(levels, intervals);
+        }
+
         pub fn set_enabled(&mut self, enabled: bool) {
             self.enabled = enabled;
         }
@@ -587,6 +648,14 @@ mod engine {
 
         pub fn next_track(&self) {
             self.music.next();
+        }
+
+        pub fn set_repeat_one(&self, value: bool) {
+            self.music.shared().set_repeat_one(value);
+        }
+
+        pub fn repeat_one(&self) -> bool {
+            self.music.shared().repeat_one()
         }
 
         pub fn prev_track(&self) {
@@ -619,6 +688,21 @@ mod engine {
 
         pub fn has_client_id(&self) -> bool {
             self.music.has_client_id()
+        }
+
+        /// 壳把当前天气码推过来，下一次取曲目单时按天气/时段选关键词。
+        pub fn set_music_weather(&self, code: u32) {
+            self.music.set_weather(code);
+        }
+
+        /// 用户手选的播放氛围（0 自动 / 1 专注 / 2 放松 / 3 入睡），优先级高于天气与时段。
+        pub fn set_music_mood(&self, mood: u32) {
+            self.music.set_mood(mood);
+        }
+
+        /// 丢掉当前曲目单，立刻按最新氛围/天气重拉一批。
+        pub fn reload_music(&self) {
+            self.music.reload();
         }
 
         pub fn fade_out(&mut self) {
@@ -684,6 +768,8 @@ impl AmbientEngine {
 
     pub fn set_weather_mask(&mut self, _mask: u32) {}
 
+    pub fn set_weather_levels(&mut self, _levels: [f32; 7], _intervals: [u32; 7]) {}
+
     pub fn weather_mask(&self) -> u32 {
         0
     }
@@ -698,6 +784,12 @@ impl AmbientEngine {
 
     pub fn play_pause(&self) {}
     pub fn next_track(&self) {}
+
+    pub fn set_repeat_one(&self, _value: bool) {}
+
+    pub fn repeat_one(&self) -> bool {
+        false
+    }
     pub fn prev_track(&self) {}
     pub fn stop_music(&self) {}
     pub fn music_state(&self) -> da_types::MusicState {
@@ -716,6 +808,15 @@ impl AmbientEngine {
     pub fn has_client_id(&self) -> bool {
         false
     }
+
+    /// 无 audio feature 的占位实现：天气码不参与选曲。
+    pub fn set_music_weather(&self, _code: u32) {}
+
+    /// 无 audio feature 的占位实现：氛围不参与选曲。
+    pub fn set_music_mood(&self, _mood: u32) {}
+
+    /// 无 audio feature 的占位实现。
+    pub fn reload_music(&self) {}
 
     pub fn fade_out(&mut self) {}
 }

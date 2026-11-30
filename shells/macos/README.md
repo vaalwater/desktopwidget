@@ -114,7 +114,9 @@ DA_SCENE=2 ./build/DesktopAssistant.app/Contents/MacOS/DesktopAssistant
   命中结果**只**用于能否点击的判定，不再驱动任何视觉反馈（悬停放大已按需求移除）。
 - **球上直接拖拽**：`mouseDragged` 按屏幕坐标算位移（位移 ≤2pt 判定为"点一下"）。
 - **点球 / 右键球弹菜单**：和菜单栏同一份 `NSMenu`，指针处弹出（菜单栏是第二入口，两者对等）。
-- `NSStatusItem` 菜单：显示/隐藏、下一个景色、12 小时天气（当前天气 + 一行横向的逐小时图标预报，可切城市）、设置、静音、Jamendo 播放/暂停 + 上一首/下一首 + 常驻署名、回到右上角、开机自启、退出（⌘, 直接开设置）。Jamendo 的播放/暂停与切歌也接入 `MPRemoteCommandCenter`（媒体键）和 `MPNowPlayingInfoCenter`（标题/艺人/专辑/CC 协议）。未配置 client id 时菜单显示降级文案。
+- `NSStatusItem` 菜单：显示/隐藏、下一个景色、12 小时天气（当前天气 + 一行横向的逐小时图标预报，可切城市）、设置、静音、播放/暂停音乐 + 上一首/下一首 + 常驻署名、回到右上角、开机自启、退出（⌘, 直接开设置）。音乐的播放/暂停与切歌也接入 `MPRemoteCommandCenter`（媒体键）和 `MPNowPlayingInfoCenter`（标题/艺人/专辑/CC 协议）。未配置 client id 时菜单显示降级文案。
+- 球面音乐行（`Sources/MusicOverlay.swift`）：音乐可见时在天气上方显示「曲名 + ⏮ ⏯ ⏭」，`hitTest` 只让三个按钮吃点击，标题与空白继续穿透给 `BallView`（拖拽 / 点球弹菜单）；`WeatherOverlay.setMusicMode` 把天气两行整体下移 18pt。
+- 自动关背景音效：`refreshMusic` 检测 playing 的 false→true 边沿，把 `muted` 置 true 并推 `da_shell_set_ambience_volume(0)`（不写 UserDefaults）；之后用户自己取消静音/拉高滑杆就保持打开，暂停与续播不再反向恢复。
 - **设置面板**（`Sources/Settings.swift`）：仅保留时间锁（复选框 + 0–24h 滑杆 + 日出/上午/正午/日落/夜 快捷按钮）与 1s 刷新的状态行（时刻 · 昼夜相 · 太阳高度/方位 · 昼权重）。城市列表与经纬度回显已移除，观测点固定由 core 自动推断。时间锁写 `UserDefaults`（`da.lockHour`），下次启动由 `SettingsPanel.applySaved` 回灌 core。
 
   ![设置面板](docs/settings-panel.png)
@@ -172,7 +174,8 @@ DA_SCENE=2 ./build/DesktopAssistant.app/Contents/MacOS/DesktopAssistant
 
 - 拖拽、点球弹菜单这几项**只过了编译与启动**，还没有人工手测。
 - 天气：Open-Meteo 免 key；**默认跟随所在地**——启动时并行尝试系统定位（CoreLocation，首次会请求权限）和 IP 定位（ipapi.co），谁先到用谁，两者都拿不到才退回系统时区城市；上次保存的旧坐标不再抢占默认值。IP 偏移时会定位错，可在菜单「天气城市…」里手选（存 `daWeatherManual`，勾选「自动（系统定位）」可清除）。数据 10 分钟刷新；球上两行都横向排：上行"天气 + 温度"，下行下一小时的"天气 + 温度"（不显示时刻）；菜单里是未来 12 小时的一行横向预报：彩色天气贴图图标（`assets/weather/*.png`，构建时打进 `Contents/Resources/weather`）+ 温度曲线（面积渐变、点上方标温度）+ 曲线下方标整点时间，左边缩进与菜单文字对齐。
-- Jamendo 的降级文案、菜单控制与 Now Playing 已接线并通过构建；**真实拉流/媒体键实听需注入有效 `DA_JAMENDO_CLIENT_ID` 后人工验收**。
+- Jamendo 的降级文案、菜单控制与 Now Playing 已接线并通过构建；真实 client id（42143adb）已接通，`tracks` 检索参数对该应用返回空集，因此曲库改走 `playlists?namesearch=` → `playlists/tracks?id=`。`client_id` 可放 `DA_JAMENDO_CLIENT_ID` 环境变量或 `~/Library/Application Support/DesktopAssistant/jamendo_client_id`（`open .app` 只能走后一种）。**拉流与解码已用 `cargo test -p da-audio live_ -- --ignored` 验证；球面音乐行与自动关背景音已用 `DA_MUSIC=1` 钩子截图 + `DA_AUDIO_DEBUG` 增益日志验证。**
+- 修掉一个隐藏问题：`NSApp.perform("beginReceivingRemoteControlEvents")` 在 macOS 26 上选择器不存在，抛异常会把 `applicationDidFinishLaunching` 的剩余调用栈弹掉，导致媒体键注册与后续钩子全部静默失效。现在先 `responds(to:)` 再 perform。
 - 云的漂移已用相隔 4s 的截图对比确认在动（三层不同速度 + 视差 + 密度呼吸）。
 - 拖放接收（P4）尚未做。
 - 开机自启需要 Developer ID 签名后再验。

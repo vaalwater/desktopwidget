@@ -202,7 +202,7 @@ engine
 
 ### 7.4 版权
 
-环境床与气氛层 100% 自研生成；用户音乐播本地文件。Jamendo v1 已选定 **① 个人非商业流式播放（含署名、缓存与 Now Playing）**，并在 macOS 壳实现：下载边喂解码器，8 秒 PCM 环形缓冲、攒够 5 秒开播，前 2MB 落 `cache/jamendo/`，菜单常驻「艺术家 · 曲名 · CC 协议」署名，媒体键可播放/暂停/切歌。`client_id` 只从 `DA_JAMENDO_CLIENT_ID` / `JAMENDO_CLIENT_ID` 读取，读不到时回落到 `~/Library/Application Support/DesktopAssistant/jamendo_client_id`（`open .app` 不继承终端环境变量），源码不内置凭证；未配置时降级为提示文案。曲库走 `playlists?namesearch=` → `playlists/tracks?id=` 链路（该 client id 对 `tracks` 的 order/tags/search 检索索引返回空集）。收费或对外分发前必须先拿到商业授权。
+环境床与气氛层 100% 自研生成；用户音乐播本地文件。Jamendo v1 已选定 **① 个人非商业流式播放（含署名、缓存与 Now Playing）**，并在 macOS 壳实现：下载边喂解码器，8 秒 PCM 环形缓冲、攒够 5 秒开播，前 2MB 落 `cache/jamendo/`，菜单常驻「艺术家 · 曲名 · CC 协议」署名，媒体键可播放/暂停/切歌。**球面**在音乐可见时多出一行「曲名 + ⏮ ⏯ ⏭」（按钮可点，其余区域照旧拖拽/点球弹菜单），天气两行整体下移让位；**播放真正开始的那一下自动把背景音效推到 0**，之后用户自己调回来就不再被音乐关闭。`client_id` 只从 `DA_JAMENDO_CLIENT_ID` / `JAMENDO_CLIENT_ID` 读取，读不到时回落到 `~/Library/Application Support/DesktopAssistant/jamendo_client_id`（`open .app` 不继承终端环境变量），源码不内置凭证；未配置时降级为提示文案。曲库走 `playlists?namesearch=` → `playlists/tracks?id=` 链路（该 client id 对 `tracks` 的 order/tags/search 检索索引返回空集）；关键词池扩到 17 个（ambient / chillout / relaxation / lounge / soundtrack / piano / nature / meditation / lofi / classical / acoustic / jazz / downtempo / bossa / sleep / newage / guitar，均已实测能展开出曲目），按当前天气（WMO 码，壳经 `da_music_set_weather_code` 推进 core）与本地时段（清晨/白天/傍晚/夜间）各挑 5 个再轮换展开；菜单「播放氛围」可手选 自动/专注/放松/入睡，非自动档经 `da_music_set_mood` 盖过天气与时段（切换会 `da_music_reload` 重拉一批，暂停时只换列表保持暂停）。播放意图是显式状态：加载线程只在用户想播时自动开播，暂停后缓冲就绪/曲末都不会自己恢复。曲目单按关键词组落盘 `jamendo_station.json`（6h TTL），冷启动命中缓存时 0 次 API 调用，仅首次或缓存过期才拉（每批约 15 次请求）；网络失败退回旧缓存。收费或对外分发前必须先拿到商业授权。
 
 ---
 

@@ -11,9 +11,10 @@ final class WeatherForecastRow: NSView {
         var time: String
     }
 
-    private static let leftInset: CGFloat = 11
+    // 与菜单里「现在 晴 …」那一行的标题文字左缘对齐（标题文字从约 21pt 起）。
+    private static let leftInset: CGFloat = 16
     private static let rightInset: CGFloat = 10
-    private static let rowHeight: CGFloat = 82
+    private static let rowHeight: CGFloat = 96
     private static let iconSide: CGFloat = 20
 
     private var hours: [Hour] = []
@@ -50,7 +51,9 @@ final class WeatherForecastRow: NSView {
         let cellW = contentW / CGFloat(max(1, hours.count))
 
         let iconBottom: CGFloat = bounds.height - 22
-        let curveBottom: CGFloat = 10
+        // 时间标签与曲线上下都留出空白，不再贴着曲线和菜单下沿。
+        let timeBottom: CGFloat = 5
+        let curveBottom: CGFloat = 24
         let curveTop: CGFloat = bounds.height - 42
 
         let temps = hours.map { CGFloat($0.temp) }
@@ -138,7 +141,7 @@ final class WeatherForecastRow: NSView {
             let centerX = Self.leftInset + cellW * (CGFloat(i) + 0.5)
             let size = hour.time.size(withAttributes: timeAttrs)
             hour.time.draw(
-                at: NSPoint(x: centerX - size.width / 2, y: 0),
+                at: NSPoint(x: centerX - size.width / 2, y: timeBottom),
                 withAttributes: timeAttrs
             )
         }

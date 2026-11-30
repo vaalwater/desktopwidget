@@ -299,6 +299,37 @@ pub extern "C" fn da_shell_set_weather(shell: *mut DaShell, mask: u32) {
     }
 }
 
+/// 七路天气床每路档位与循环间隔（0 = 无缝循环）。两个指针都必须指向 7 个元素。
+#[no_mangle]
+pub unsafe extern "C" fn da_shell_set_weather_levels(
+    shell: *mut DaShell,
+    levels: *const f32,
+    intervals: *const u32,
+) {
+    if levels.is_null() || intervals.is_null() {
+        return;
+    }
+    let levels = std::slice::from_raw_parts(levels, 7);
+    let intervals = std::slice::from_raw_parts(intervals, 7);
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        #[cfg(feature = "audio")]
+        if let Some(audio) = shell.audio.as_mut() {
+            audio.set_weather_levels(
+                [
+                    levels[0], levels[1], levels[2], levels[3],
+                    levels[4], levels[5], levels[6],
+                ],
+                [
+                    intervals[0], intervals[1], intervals[2], intervals[3],
+                    intervals[4], intervals[5], intervals[6],
+                ],
+            );
+        }
+        #[cfg(not(feature = "audio"))]
+        let _ = (levels, intervals);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn da_shell_weather(shell: *mut DaShell) -> u32 {
     #[cfg(feature = "audio")]
@@ -516,6 +547,67 @@ pub extern "C" fn da_music_stop(shell: *mut DaShell) {
     if let Some(shell) = unsafe { shell.as_mut() } {
         if let Some(audio) = shell.audio.as_mut() {
             audio.stop_music();
+        }
+    }
+}
+
+#[cfg(feature = "audio")]
+#[no_mangle]
+pub extern "C" fn da_music_set_weather_code(shell: *mut DaShell, code: u32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        if let Some(audio) = shell.audio.as_mut() {
+            audio.set_music_weather(code);
+        }
+    }
+}
+
+#[cfg(feature = "audio")]
+#[no_mangle]
+pub extern "C" fn da_music_reload(shell: *mut DaShell) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        if let Some(audio) = shell.audio.as_mut() {
+            audio.reload_music();
+        }
+    }
+}
+
+#[cfg(feature = "audio")]
+#[no_mangle]
+pub extern "C" fn da_music_set_repeat_one(shell: *mut DaShell, enabled: bool) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        if let Some(audio) = shell.audio.as_mut() {
+            audio.set_repeat_one(enabled);
+        }
+    }
+}
+
+#[cfg(not(feature = "audio"))]
+#[no_mangle]
+pub extern "C" fn da_music_set_repeat_one(_shell: *mut DaShell, _enabled: bool) {}
+
+#[cfg(feature = "audio")]
+#[no_mangle]
+pub extern "C" fn da_music_repeat_one(shell: *mut DaShell) -> bool {
+    if let Some(shell) = unsafe { shell.as_ref() } {
+        if let Some(audio) = shell.audio.as_ref() {
+            return audio.repeat_one();
+        }
+    }
+    false
+}
+
+#[cfg(not(feature = "audio"))]
+#[no_mangle]
+pub extern "C" fn da_music_repeat_one(_shell: *mut DaShell) -> bool {
+    false
+}
+
+#[cfg(feature = "audio")]
+#[no_mangle]
+pub extern "C" fn da_music_set_mood(shell: *mut DaShell, mood: u32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        if let Some(audio) = shell.audio.as_mut() {
+            audio.set_music_mood(mood);
         }
     }
 }

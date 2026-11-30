@@ -275,14 +275,27 @@ impl Ambience {
         }
     }
 
-    /// 雨/风/水天气床开关（bit0 雨、bit1 风、bit2 水），`gain` 是总音量（含用户滑杆与 duck）。
+    /// 七路天气床开关（bit0 雨、1 风、2 水、3 雷、4 虫、5 浪、6 鸟），`gain` 是总音量。
     pub fn set_weather(&mut self, mask: u8, gain: f32) {
         self.weather_mask = mask;
         if let Some(bank) = self.bank.as_mut() {
             let gain = gain.clamp(0.0, 1.0) * 0.95;
-            let mix: [f32; 3] =
+            let mix: [f32; 7] =
                 std::array::from_fn(|i| if mask & (1 << i) != 0 { gain } else { 0.0 });
             bank.set_weather_mix(mix);
+        }
+    }
+
+    /// 每路独立的天气床增益（已含档位、滑杆与间隔门控），0 表示该路静音。
+    pub fn set_weather_gains(&mut self, gains: [f32; 7]) {
+        self.weather_mask = 0;
+        for (i, gain) in gains.iter().enumerate() {
+            if *gain > 0.0 {
+                self.weather_mask |= 1 << i;
+            }
+        }
+        if let Some(bank) = self.bank.as_mut() {
+            bank.set_weather_mix(gains.map(|g| g.clamp(0.0, 1.0) * 0.95));
         }
     }
 

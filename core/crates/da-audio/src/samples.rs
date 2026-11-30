@@ -20,8 +20,16 @@ const SCENE_FILES: [&[&str]; 6] = [
 /// 各床的播放速率（<1 表示放慢，浪会更舒缓、音高更沉）。
 const SCENE_RATE: [f32; 6] = [0.92, 1.0, 0.72, 1.0, 1.0, 1.0];
 
-/// 天气床：雨 / 风 / 水。
-const WEATHER_FILES: [&[&str]; 3] = [&["rain_a"], &["wind_a"], &["water_a"]];
+/// 天气床：雨 / 风 / 水 / 雷 / 虫鸣 / 波浪 / 鸟鸣。
+const WEATHER_FILES: [&[&str]; 7] = [
+    &["rain_a"],
+    &["wind_a"],
+    &["water_a"],
+    &["thunder_a"],
+    &["country_insects"],
+    &["waves_a"],
+    &["birds_a"],
+];
 
 #[derive(Clone)]
 struct Loop {
@@ -88,9 +96,9 @@ impl Bed {
 #[derive(Clone)]
 pub struct SampleBank {
     scenes: [Option<Bed>; 6],
-    weather: [Option<Bed>; 3],
+    weather: [Option<Bed>; 7],
     scene_mix: [f32; 6],
-    weather_mix: [f32; 3],
+    weather_mix: [f32; 7],
 }
 
 impl SampleBank {
@@ -105,7 +113,7 @@ impl SampleBank {
             scenes,
             weather,
             scene_mix: [0.0; 6],
-            weather_mix: [0.0; 3],
+            weather_mix: [0.0; 7],
         })
     }
 
@@ -135,7 +143,7 @@ impl SampleBank {
         self.scene_mix = mix;
     }
 
-    pub fn set_weather_mix(&mut self, mix: [f32; 3]) {
+    pub fn set_weather_mix(&mut self, mix: [f32; 7]) {
         self.weather_mix = mix;
     }
 

@@ -109,6 +109,142 @@ final class BallView: NSView {
     }
 }
 
+/// 右键菜单里的「左标题 + 右控件」行，标题与控件同一行左右排布。
+private let audioRowWidth: CGFloat = 272
+private let audioRowHeight: CGFloat = 28
+
+private func makeAudioRowLabel(_ text: String, width: CGFloat) -> NSTextField {
+    let label = NSTextField(labelWithString: text)
+    label.font = .systemFont(ofSize: 13)
+    label.textColor = .labelColor
+    label.frame = NSRect(x: 12, y: 5, width: width, height: 18)
+    return label
+}
+
+/// 音效大小：左标题，右滑杆。
+final class AudioVolumeRow: NSView {
+    let slider: NSSlider
+
+    init(value: Double) {
+        slider = NSSlider(value: value, minValue: 0, maxValue: 1, target: nil, action: nil)
+        super.init(frame: NSRect(x: 0, y: 0, width: audioRowWidth, height: audioRowHeight))
+        addSubview(makeAudioRowLabel("音效大小（左 = 关闭）", width: 132))
+        slider.frame = NSRect(x: 148, y: 4, width: 112, height: 20)
+        slider.isContinuous = true
+        slider.toolTip = "背景音效音量；拉到最左即关闭"
+        addSubview(slider)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
+/// 雨/风/水：左标题，右「关/弱/中/强」四个单选小方块 + 可点击的间隔按钮。
+/// 菜单里的 NSPopUpButton 抢不到点击，所以这里自绘并自己处理鼠标事件。
+final class WeatherAudioRow: NSView {
+    private static let intervals = [0, 3, 5, 7, 11, 13, 15, 29, 60]
+    private static let levelTitles = ["关", "弱", "中", "强"]
+
+    var onLevelChanged: ((Int) -> Void)?
+    var onIntervalChanged: ((Int) -> Void)?
+
+    private let title: String
+    private var level: Int
+    private var interval: Int
+
+    private let titleRect = NSRect(x: 12, y: 6, width: 44, height: 16)
+    private let blockX: CGFloat = 60
+    private let blockW: CGFloat = 30
+    private let blockGap: CGFloat = 2
+    private let intervalRect = NSRect(x: 196, y: 4, width: 68, height: 20)
+
+    init(title: String, level: Int, interval: Int) {
+        self.title = title
+        self.level = min(max(level, 0), 3)
+        self.interval = interval
+        super.init(frame: NSRect(x: 0, y: 0, width: audioRowWidth, height: audioRowHeight))
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(level: Int, interval: Int) {
+        self.level = min(max(level, 0), 3)
+        self.interval = interval
+        needsDisplay = true
+    }
+
+    private func blockRect(_ index: Int) -> NSRect {
+        NSRect(x: blockX + CGFloat(index) * (blockW + blockGap), y: 4, width: blockW, height: 20)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: NSColor.labelColor,
+        ]
+        (title as NSString).draw(in: titleRect, withAttributes: titleAttrs)
+
+        for i in 0..<4 {
+            let r = blockRect(i)
+            let selected = i == level
+            let path = NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4)
+            if selected {
+                NSColor.controlAccentColor.setFill()
+                path.fill()
+            } else {
+                NSColor.controlBackgroundColor.setFill()
+                path.fill()
+                NSColor.separatorColor.setStroke()
+                path.lineWidth = 1
+                path.stroke()
+            }
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 11, weight: selected ? .medium : .regular),
+                .foregroundColor: selected ? NSColor.white : NSColor.secondaryLabelColor,
+            ]
+            let text = Self.levelTitles[i] as NSString
+            let size = text.size(withAttributes: attrs)
+            text.draw(
+                at: NSPoint(x: r.midX - size.width / 2, y: r.midY - size.height / 2),
+                withAttributes: attrs
+            )
+        }
+
+        let box = NSBezierPath(roundedRect: intervalRect, xRadius: 4, yRadius: 4)
+        NSColor.controlBackgroundColor.setFill()
+        box.fill()
+        NSColor.separatorColor.setStroke()
+        box.lineWidth = 1
+        box.stroke()
+        let label = interval == 0 ? "间隔 0" : "间隔 \(interval)s"
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.labelColor,
+        ]
+        let text = label as NSString
+        let size = text.size(withAttributes: attrs)
+        text.draw(
+            at: NSPoint(x: intervalRect.midX - size.width / 2, y: intervalRect.midY - size.height / 2),
+            withAttributes: attrs
+        )
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        for i in 0..<4 where blockRect(i).contains(point) {
+            level = i
+            needsDisplay = true
+            onLevelChanged?(i)
+            return
+        }
+        if intervalRect.contains(point) {
+            let index = Self.intervals.firstIndex(of: interval) ?? 0
+            interval = Self.intervals[(index + 1) % Self.intervals.count]
+            needsDisplay = true
+            onIntervalChanged?(interval)
+        }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var window: NSWindow!
     private var ballView: BallView!
@@ -117,18 +253,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hoverTimer: Timer?
     private var statusItem: NSStatusItem!
     private var settingsPanel: SettingsPanel!
-    private var rainAudioItem: NSMenuItem!
-    private var windAudioItem: NSMenuItem!
-    private var waterAudioItem: NSMenuItem!
-    private var ambienceSlider: NSSlider!
-    /// 背景音效音量（0 = 关）与 雨/风/水 开关位（bit0 雨、bit1 风、bit2 水）。
+    private var weatherRows: [WeatherAudioRow] = []
+    private var ambienceRow: AudioVolumeRow!
+    /// 背景音效音量（0 = 关）。
     private var ambienceVolume: Float = 1.0
-    private var weatherAudioMask: UInt32 = 0
+    /// 七路天气床（雨/风/水/雷/虫/浪/鸟）各自档位与循环间隔秒数（0 无缝循环）。
+    private var weatherLevels: [Int] = Array(repeating: 0, count: 7)
+    private var weatherIntervals: [Int] = Array(repeating: 0, count: 7)
+    /// 由档位派生：bit0 雨、1 风、2 水、3 雷、4 虫、5 浪、6 鸟。
+    private var weatherAudioMask: UInt32 {
+        var mask: UInt32 = 0
+        for i in 0..<7 where weatherLevels[i] > 0 { mask |= 1 << i }
+        return mask
+    }
     /// 菜单是否正在显示：滑杆会随菜单布局收到 action，未打开时不采纳，避免自己改自己。
     private var menuIsOpen = false
     private var autoStartItem: NSMenuItem!
     private var muteItem: NSMenuItem!
     private var weatherOverlay: WeatherOverlay!
+    private var musicOverlay: MusicOverlay!
+    /// 上一帧的音乐播放态：只在 false→true 那一下自动关背景音效。
+    private var lastMusicPlaying = false
     private var weatherHeaderItem: NSMenuItem!
     private var weatherNowItem: NSMenuItem!
     private var weatherRowItem: NSMenuItem!
@@ -136,6 +281,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var weatherCityItems: [NSMenuItem] = []
     private var muted = false
     private var musicItem: NSMenuItem!
+    private var repeatOneItem: NSMenuItem!
+    /// 单曲循环：开启时不计入「自然衰老」播放统计。
+    private var repeatOne = false
+    /// 手选播放氛围：0 自动 / 1 专注 / 2 放松 / 3 入睡。
+    private var musicMood = 0
+    private var musicMoodItems: [NSMenuItem] = []
     private var musicPrevItem: NSMenuItem!
     private var musicNextItem: NSMenuItem!
     private var musicCreditItem: NSMenuItem!
@@ -169,15 +320,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let state = item.state == .on ? "on" : "off"
                     let kind = item.view == nil ? "item" : "view"
                     NSLog("menu: [%@] %@ state=%@ enabled=%d", kind, item.title, state, item.isEnabled ? 1 : 0)
+                    if let submenu = item.submenu {
+                        for child in submenu.items {
+                            let childState = child.state == .on ? "on" : "off"
+                            NSLog("menu:   └ %@ state=%@", child.title, childState)
+                        }
+                    }
                 }
                 self.refreshWeatherMenu()
                 NSLog("menu: 天气=%@ 现在=%@", self.weatherHeaderItem.title, self.weatherNowItem.title)
-                NSLog("menu: 自测雨声开关")
-                let savedMask = self.weatherAudioMask
+                NSLog("menu: 自测雨声档位")
+                let savedLevel = self.weatherLevels[0]
                 self.toggleRainAudio()
-                NSLog("menu: mask=%d 雨声=%@ 标题=%@", self.weatherAudioMask, self.rainAudioItem.state == .on ? "on" : "off", self.rainAudioItem.title)
+                NSLog("menu: mask=%d 雨声档位=%ld", self.weatherAudioMask, self.weatherLevels[0])
                 self.toggleRainAudio()
-                self.weatherAudioMask = savedMask
+                self.weatherLevels[0] = savedLevel
                 self.applyAudioSettings(self.shell!)
                 self.saveAudioSettings()
                 NSLog("menu: 复位 mask=%d", self.weatherAudioMask)
@@ -185,6 +342,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         refreshMusic()
         setupRemoteCommands()
+        // 调试钩子：`DA_MUSIC=1` 启动即开始播放（截图回归 / 验收球面音乐行用）。
+        if ProcessInfo.processInfo.environment["DA_MUSIC"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.toggleMusic()
+            }
+        }
+        // 调试钩子：`DA_MUSIC_PAUSE_AFTER=3` 启动 N 秒后按一次播放/暂停（验证暂停不被后台加载顶开）。
+        if let raw = ProcessInfo.processInfo.environment["DA_MUSIC_PAUSE_AFTER"],
+           let after = Double(raw) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in
+                self?.toggleMusic()
+            }
+        }
+        // 调试钩子：`DA_MUSIC_MOOD=1` 播放中切氛围（验证 reload 立即换一批）。
+        if let raw = ProcessInfo.processInfo.environment["DA_MUSIC_MOOD"], let mood = Int(raw) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+                self?.applyMusicMood(mood, reloadIfPlaying: true)
+            }
+        }
         // 调试钩子：`DA_MENU=1` 启动即弹出右键菜单（截图回归用）。
         if let raw = ProcessInfo.processInfo.environment["DA_MENU"], raw != "0" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
@@ -237,6 +413,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         weatherOverlay = WeatherOverlay(frame: frame)
         ballView.addSubview(weatherOverlay)
 
+        musicOverlay = MusicOverlay(frame: frame)
+        musicOverlay.onPrev = { [weak self] in self?.prevMusic() }
+        musicOverlay.onPlayPause = { [weak self] in self?.toggleMusic() }
+        musicOverlay.onNext = { [weak self] in self?.nextMusic() }
+        ballView.addSubview(musicOverlay)
+
         placeWindowTopRight()
         window.orderFrontRegardless()
         window.displayIfNeeded()
@@ -270,12 +452,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 调试钩子：`DA_WEATHER_AUDIO=1`（bit0 雨 bit1 风 bit2 水）开机即开天气床。
         if let raw = ProcessInfo.processInfo.environment["DA_WEATHER_AUDIO"],
            let mask = UInt32(raw) {
-            weatherAudioMask = mask & 0b111
-            ambienceSlider?.doubleValue = Double(ambienceVolume)
+            for i in 0..<7 { weatherLevels[i] = (mask & (1 << i)) != 0 ? 3 : 0 }
+            ambienceRow?.slider.doubleValue = Double(ambienceVolume)
         }
         if let raw = ProcessInfo.processInfo.environment["DA_AMB_VOL"], let v = Float(raw) {
             ambienceVolume = min(max(v, 0), 1)
-            ambienceSlider?.doubleValue = Double(ambienceVolume)
+            ambienceRow?.slider.doubleValue = Double(ambienceVolume)
         }
         applyAudioSettings(newShell)
         // 先回灌设置面板里保存的时间锁，再让调试钩子覆盖它（与 DA_SCENE 同口径）。
@@ -481,50 +663,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        // 音效：滑杆到最左就是关闭；三个天气床开关打开时景色音效自动让位。
+        // 音效：标题与滑杆同一行左右排布；雨/风/水用档位 + 间隔选择框。
         loadAudioSettings()
-        let ambTitle = NSMenuItem(title: "音效大小（左 = 关闭）", action: nil, keyEquivalent: "")
-        ambTitle.isEnabled = false
-        menu.addItem(ambTitle)
+        ambienceRow = AudioVolumeRow(value: Double(ambienceVolume))
+        ambienceRow.slider.target = self
+        ambienceRow.slider.action = #selector(changeAmbienceVolume(_:))
+        let ambienceItem = NSMenuItem()
+        ambienceItem.view = ambienceRow
+        menu.addItem(ambienceItem)
 
-        let holder = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 30))
-        ambienceSlider = NSSlider(
-            value: Double(ambienceVolume),
-            minValue: 0,
-            maxValue: 1,
-            target: self,
-            action: #selector(changeAmbienceVolume(_:))
-        )
-        ambienceSlider.frame = NSRect(x: 12, y: 5, width: 196, height: 20)
-        ambienceSlider.isContinuous = true
-        ambienceSlider.toolTip = "背景音效音量；拉到最左即关闭"
-        holder.addSubview(ambienceSlider)
-        let sliderItem = NSMenuItem()
-        sliderItem.view = holder
-        menu.addItem(sliderItem)
-
-        rainAudioItem = NSMenuItem(title: "雨声", action: #selector(toggleRainAudio), keyEquivalent: "")
-        rainAudioItem.target = self
-        rainAudioItem.toolTip = "打开后景色背景音关闭"
-        rainAudioItem.state = weatherAudioMask & 1 != 0 ? .on : .off
-        menu.addItem(rainAudioItem)
-
-        windAudioItem = NSMenuItem(title: "风声", action: #selector(toggleWindAudio), keyEquivalent: "")
-        windAudioItem.target = self
-        windAudioItem.toolTip = "打开后景色背景音关闭"
-        windAudioItem.state = weatherAudioMask & 2 != 0 ? .on : .off
-        menu.addItem(windAudioItem)
-
-        waterAudioItem = NSMenuItem(title: "水声", action: #selector(toggleWaterAudio), keyEquivalent: "")
-        waterAudioItem.target = self
-        waterAudioItem.toolTip = "打开后景色背景音关闭"
-        waterAudioItem.state = weatherAudioMask & 4 != 0 ? .on : .off
-        menu.addItem(waterAudioItem)
+        let weatherSpecs: [(String, Int)] = [
+            ("雨声", 0), ("风声", 1), ("水声", 2),
+            ("雷声", 3), ("虫鸣", 4), ("波浪", 5), ("鸟鸣", 6),
+        ]
+        let weatherRows: [WeatherAudioRow] = weatherSpecs.map { title, index in
+            let row = WeatherAudioRow(
+                title: title,
+                level: weatherLevels[index],
+                interval: weatherIntervals[index]
+            )
+            row.onLevelChanged = { [weak self] level in self?.setWeatherLevel(index, level) }
+            row.onIntervalChanged = { [weak self] seconds in self?.setWeatherInterval(index, seconds) }
+            let item = NSMenuItem()
+            item.view = row
+            menu.addItem(item)
+            return row
+        }
+        self.weatherRows = weatherRows
 
         menu.addItem(.separator())
 
         musicItem = NSMenuItem(
-            title: "播放 Jamendo 环境曲",
+            title: "播放音乐",
             action: #selector(toggleMusic),
             keyEquivalent: "m"
         )
@@ -539,7 +709,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         musicNextItem.target = self
         menu.addItem(musicNextItem)
 
-        musicCreditItem = NSMenuItem(title: "Jamendo：未选择曲目", action: nil, keyEquivalent: "")
+        // 「播放氛围」手选档：非自动档盖过天气/时段，自动档恢复跟随。
+        let moodRoot = NSMenuItem(title: "播放氛围", action: nil, keyEquivalent: "")
+        let moodMenu = NSMenu()
+        musicMoodItems = []
+        for (index, title) in ["自动（跟随天气/时段）", "专注", "放松", "入睡"].enumerated() {
+            let item = NSMenuItem(title: title, action: #selector(selectMusicMood), keyEquivalent: "")
+            item.target = self
+            item.representedObject = index
+            moodMenu.addItem(item)
+            musicMoodItems.append(item)
+        }
+        moodRoot.submenu = moodMenu
+        menu.addItem(moodRoot)
+        refreshMusicMoodItems()
+
+        repeatOneItem = NSMenuItem(title: "单曲循环", action: #selector(toggleRepeatOne), keyEquivalent: "")
+        repeatOneItem.target = self
+        repeatOneItem.state = repeatOne ? .on : .off
+        menu.addItem(repeatOneItem)
+
+        musicCreditItem = NSMenuItem(title: "未选择曲目", action: nil, keyEquivalent: "")
         musicCreditItem.isEnabled = false
         menu.addItem(musicCreditItem)
 
@@ -598,14 +788,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// 静音：只把背景音效音量推到 0（滑杆位置保留），再点一次恢复。
+    /// 把音效大小彻底归零：状态值、实际音量、菜单滑杆显示三处同步。
+    private func zeroAmbienceVolume() {
+        ambienceVolume = 0
+        UserDefaults.standard.set(0, forKey: "daAmbienceVolume")
+        ambienceRow?.slider.doubleValue = 0
+        if let shell { da_shell_set_ambience_volume(shell, 0) }
+    }
+
+    /// 静音：背景音效归零（滑杆也显示为 0），同时暂停音乐并隐藏球上的音乐信息。
+    /// 再点一次取消静音；音乐不自动续播，音效大小仍为 0，需要手动拖滑杆恢复。
     @objc private func toggleMute() {
         muted.toggle()
         UserDefaults.standard.set(muted, forKey: "daMuted")
-        if let shell {
-            da_shell_set_ambience_volume(shell, muted ? 0 : ambienceVolume)
+        if muted {
+            zeroAmbienceVolume()
+        } else if let shell {
+            da_shell_set_ambience_volume(shell, ambienceVolume)
+        }
+        if let shell, muted, da_music_playing(shell) {
+            da_music_play_pause(shell)
         }
         muteItem.state = muted ? .on : .off
+        refreshMusic()
     }
 
     // MARK: - 天气
@@ -655,6 +860,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             next: service.hourly.first,
             failed: service.now == nil && service.lastError != nil
         )
+        // 把天气码推给 core：下一批 Jamendo 曲目按「天气 + 时段」选关键词。
+        da_music_set_weather_code(shell, service.now.map { UInt32($0.code) } ?? UInt32.max)
         logWeatherDebug()
         refreshWeatherMenu()
     }
@@ -710,31 +917,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func loadAudioSettings() {
         let defaults = UserDefaults.standard
         ambienceVolume = defaults.object(forKey: "daAmbienceVolume") as? Float ?? 1.0
-        weatherAudioMask = UInt32(defaults.integer(forKey: "daWeatherAudioMask"))
+        let savedLevels = defaults.array(forKey: "daWeatherLevels") as? [Int] ?? [0, 0, 0]
+        let savedIntervals = defaults.array(forKey: "daWeatherIntervals") as? [Int] ?? [0, 0, 0]
+        let allowedIntervals = [0, 3, 5, 7, 11, 13, 15, 29, 60]
+        weatherLevels = (0..<7).map { i in
+            min(max(i < savedLevels.count ? savedLevels[i] : 0, 0), 3)
+        }
+        weatherIntervals = (0..<7).map { i in
+            let v = i < savedIntervals.count ? savedIntervals[i] : 0
+            return allowedIntervals.contains(v) ? v : 0
+        }
         muted = defaults.bool(forKey: "daMuted")
+        repeatOne = defaults.bool(forKey: "daMusicRepeatOne")
+        musicMood = min(max(defaults.integer(forKey: "daMusicMood"), 0), 3)
     }
 
     private func applyAudioSettings(_ shell: OpaquePointer) {
         da_shell_set_ambience_volume(shell, muted ? 0 : ambienceVolume)
-        da_shell_set_weather(shell, weatherAudioMask)
+        applyWeatherAudio(shell)
+        da_music_set_mood(shell, UInt32(musicMood))
+        da_music_set_repeat_one(shell, repeatOne)
+    }
+
+    /// 把三路档位与间隔一次性推给 core；弱/中/强分别对应 0.35 / 0.65 / 1.0 增益。
+    private func applyWeatherAudio(_ shell: OpaquePointer) {
+        var levels: [Float] = weatherLevels.map { Float([0.0, 0.35, 0.65, 1.0][$0]) }
+        var intervals = weatherIntervals.map { UInt32($0) }
+        da_shell_set_weather_levels(shell, &levels, &intervals)
     }
 
     private func saveAudioSettings() {
         let defaults = UserDefaults.standard
         defaults.set(ambienceVolume, forKey: "daAmbienceVolume")
-        defaults.set(Int(weatherAudioMask), forKey: "daWeatherAudioMask")
+        defaults.set(weatherLevels, forKey: "daWeatherLevels")
+        defaults.set(weatherIntervals, forKey: "daWeatherIntervals")
     }
 
     private func refreshWeatherAudioItems() {
-        rainAudioItem?.state = weatherAudioMask & 1 != 0 ? .on : .off
-        windAudioItem?.state = weatherAudioMask & 2 != 0 ? .on : .off
-        waterAudioItem?.state = weatherAudioMask & 4 != 0 ? .on : .off
-        rainAudioItem?.title = weatherAudioMask != 0 ? "雨声（景色音效已关闭）" : "雨声"
+        for (i, row) in weatherRows.enumerated() where i < weatherLevels.count {
+            row.update(level: weatherLevels[i], interval: weatherIntervals[i])
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         menuIsOpen = true
-        ambienceSlider?.doubleValue = Double(ambienceVolume)
+        ambienceRow?.slider.doubleValue = Double(ambienceVolume)
+        refreshMusicMoodItems()
         WeatherService.shared.refreshIfStale()
         refreshWeatherMenu()
     }
@@ -757,23 +985,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         saveAudioSettings()
     }
 
-    private func toggleWeatherAudio(_ bit: UInt32) {
-        weatherAudioMask ^= bit
-        if let shell {
-            da_shell_set_weather(shell, weatherAudioMask)
-        }
+    /// 档位选择框回调：0 关闭 / 1 弱 / 2 中 / 3 强。
+    private func setWeatherLevel(_ index: Int, _ level: Int) {
+        weatherLevels[index] = min(max(level, 0), 3)
+        if let shell { applyWeatherAudio(shell) }
         saveAudioSettings()
         refreshWeatherAudioItems()
     }
 
-    @objc private func toggleRainAudio() { toggleWeatherAudio(1) }
-    @objc private func toggleWindAudio() { toggleWeatherAudio(2) }
-    @objc private func toggleWaterAudio() { toggleWeatherAudio(4) }
+    /// 间隔选择框回调：0 为无缝循环。
+    private func setWeatherInterval(_ index: Int, _ seconds: Int) {
+        weatherIntervals[index] = seconds
+        if let shell { applyWeatherAudio(shell) }
+        saveAudioSettings()
+        refreshWeatherAudioItems()
+    }
+
+    /// 调试自测用：在「关闭 / 强」之间切换。
+    private func toggleWeatherAudio(_ index: Int) {
+        setWeatherLevel(index, weatherLevels[index] == 0 ? 3 : 0)
+    }
+
+    @objc private func toggleRainAudio() { toggleWeatherAudio(0) }
+    @objc private func toggleWindAudio() { toggleWeatherAudio(1) }
+    @objc private func toggleWaterAudio() { toggleWeatherAudio(2) }
 
     // MARK: - Jamendo 音乐
 
+    private func refreshMusicMoodItems() {
+        for item in musicMoodItems {
+            item.state = (item.representedObject as? Int) == musicMood ? .on : .off
+        }
+    }
+
+    @objc private func selectMusicMood(_ sender: NSMenuItem) {
+        applyMusicMood(sender.representedObject as? Int ?? 0, reloadIfPlaying: true)
+    }
+
+    @objc private func toggleRepeatOne() {
+        repeatOne.toggle()
+        UserDefaults.standard.set(repeatOne, forKey: "daMusicRepeatOne")
+        repeatOneItem?.state = repeatOne ? .on : .off
+        if let shell {
+            da_music_set_repeat_one(shell, repeatOne)
+        }
+    }
+
+    private func applyMusicMood(_ mood: Int, reloadIfPlaying: Bool) {
+        let clamped = min(max(mood, 0), 3)
+        guard clamped != musicMood else { return }
+        musicMood = clamped
+        UserDefaults.standard.set(clamped, forKey: "daMusicMood")
+        refreshMusicMoodItems()
+        guard let shell else { return }
+        da_music_set_mood(shell, UInt32(clamped))
+        // 已经有曲目单（加载/播放/暂停）就丢掉重拉；暂停时只换列表，保持暂停。
+        if reloadIfPlaying, da_music_state(shell) != 0 {
+            da_music_reload(shell)
+        }
+        refreshMusic()
+    }
+
     @objc private func toggleMusic() {
         guard let shell else { return }
+        // 点「开始播放」：取消静音状态（球面音乐信息随之显示），
+        // 同时把音效大小彻底归零（状态、实际音量、滑杆显示同步）。
+        if !da_music_playing(shell) {
+            muted = false
+            UserDefaults.standard.set(false, forKey: "daMuted")
+            muteItem?.state = .off
+            zeroAmbienceVolume()
+            if ProcessInfo.processInfo.environment["DA_MUSIC_DEBUG"] != nil {
+                NSLog("music: 点击开始播放，取消静音并把背景音效关到 0")
+            }
+        }
         da_music_play_pause(shell)
         refreshMusic()
     }
@@ -816,11 +1101,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // macOS 上这个方法由 AppKit 提供；用 selector 调用，避免部署版本差异。
-        _ = NSApp.perform(NSSelectorFromString("beginReceivingRemoteControlEvents"))
+        // 新版系统已不可用时直接跳过（MPRemoteCommandCenter 本身够用，
+        // 未实现的选择器会让 AppKit 抛异常并把当前调用栈弹掉）。
+        let remoteEvents = NSSelectorFromString("beginReceivingRemoteControlEvents")
+        if NSApp.responds(to: remoteEvents) {
+            _ = NSApp.perform(remoteEvents)
+        }
     }
 
     private func handleRemote(_ action: RemoteAction) -> MPRemoteCommandHandlerStatus {
         guard let shell else { return .commandFailed }
+        if ProcessInfo.processInfo.environment["DA_MUSIC_DEBUG"] != nil {
+            NSLog("music: 收到系统远程命令（%@）", String(describing: action))
+        }
         switch action {
         case .play:
             if !da_music_playing(shell) { da_music_play_pause(shell) }
@@ -847,12 +1140,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func musicMessage(_ code: UInt32) -> String {
         switch code {
-        case 1: return "Jamendo：未配置 client_id（DA_JAMENDO_CLIENT_ID）"
-        case 2: return "Jamendo：曲库暂不可用"
-        case 3: return "Jamendo：网络不可用"
-        case 4: return "Jamendo：请求过于频繁，稍后再试"
-        case 5: return "Jamendo：音频解码失败"
-        default: return "Jamendo：未选择曲目"
+        case 1: return "未配置音乐源"
+        case 2: return "曲库暂不可用"
+        case 3: return "网络不可用"
+        case 4: return "请求过于频繁，稍后再试"
+        case 5: return "音频解码失败"
+        default: return "未选择曲目"
         }
     }
 
@@ -863,13 +1156,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let playing = da_music_playing(shell)
         let hasClientId = da_music_has_client_id(shell)
 
+        // 音乐真正开始播放的那一下再把音效大小归零（兜底其他启动入口）。
+        if playing && !lastMusicPlaying {
+            zeroAmbienceVolume()
+            if ProcessInfo.processInfo.environment["DA_MUSIC_DEBUG"] != nil {
+                NSLog("music: 开始播放，自动把背景音效关到 0")
+            }
+        }
+        lastMusicPlaying = playing
+
         let credit = musicString(4)
         let title = musicString(1)
         let artist = musicString(2)
         let album = musicString(3)
         let license = musicString(6)
 
-        musicItem.title = playing ? "暂停音乐" : "播放 Jamendo 环境曲"
+        if ProcessInfo.processInfo.environment["DA_MUSIC_DEBUG"] != nil {
+            NSLog("music: state=%u err=%u playing=%d client=%d title=%@",
+                  state, errorCode, playing ? 1 : 0, hasClientId ? 1 : 0, title)
+        }
+
+        musicItem.title = playing ? "暂停音乐" : "播放音乐"
         musicItem.state = playing ? .on : .off
         musicPrevItem.isEnabled = hasClientId && state != 0
         musicNextItem.isEnabled = hasClientId && state != 0
@@ -877,10 +1184,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !credit.isEmpty {
             musicCreditItem.title = credit
         } else if state == 1 {
-            musicCreditItem.title = "Jamendo：加载中…"
+            musicCreditItem.title = "加载中…"
         } else {
             musicCreditItem.title = musicMessage(errorCode)
         }
+
+        // 球面：loading / playing / paused 且有曲目时显示「曲名 + 按钮」，天气整体下移。
+        // 静音时一并收掉音乐行，不显示曲名与按钮。
+        let musicVisible = !muted && hasClientId && (state == 1 || state == 2 || state == 3)
+        if musicVisible {
+            musicOverlay?.show(title: title.isEmpty ? "加载中…" : title, playing: playing)
+        } else {
+            musicOverlay?.hideRow()
+        }
+        weatherOverlay?.setMusicMode(musicVisible)
 
         let center = MPNowPlayingInfoCenter.default()
         guard playing, !title.isEmpty else {

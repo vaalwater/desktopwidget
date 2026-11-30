@@ -60,6 +60,7 @@ swiftc -O -swift-version 5 \
   "$HERE/Sources/Weather.swift" \
   "$HERE/Sources/WeatherForecastRow.swift" \
   "$HERE/Sources/WeatherOverlay.swift" \
+  "$HERE/Sources/MusicOverlay.swift" \
   -o "$BIN"
 
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 \

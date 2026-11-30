@@ -40,6 +40,8 @@ void da_shell_set_ambience_volume(DaShell *shell, float volume);
 float da_shell_ambience_volume(DaShell *shell);
 void da_shell_set_weather(DaShell *shell, uint32_t mask);
 uint32_t da_shell_weather(DaShell *shell);
+/* 七路天气床（雨/风/水/雷/虫/浪/鸟）每路档位（0 / 0.35 / 0.65 / 1.0）与循环间隔秒数（0 = 无缝循环），数组各 7 项。 */
+void da_shell_set_weather_levels(DaShell *shell, const float *levels, const uint32_t *intervals);
 
 /// 指针悬停：0 无 / 1 在球内 / 2 在箭头热区（只影响箭头透明度）。
 void da_shell_set_hover(DaShell *shell, float hover);
@@ -77,6 +79,16 @@ void da_music_play_pause(DaShell *shell);
 void da_music_next(DaShell *shell);
 void da_music_prev(DaShell *shell);
 void da_music_stop(DaShell *shell);
+/// 天气码（WMO，如 0 晴 / 1-3 多云 / 45-48 雾 / 51-67 雨 / 71-86 雪 / 95-99 雷雨）；
+/// `UINT32_MAX` 表示未知。下一次取曲目单时按「天气 + 本地时段」选关键词。
+void da_music_set_weather_code(DaShell *shell, uint32_t code);
+/// 用户手选播放氛围：0 自动（跟随天气/时段） 1 专注 2 放松 3 入睡。
+void da_music_set_mood(DaShell *shell, uint32_t mood);
+/// 丢掉当前曲目单并按最新氛围/天气立即重拉一批。
+void da_music_reload(DaShell *shell);
+/// 单曲循环：开启后自然播完只重播当前曲目，且不计入「自然衰老」播放统计。
+void da_music_set_repeat_one(DaShell *shell, bool enabled);
+bool da_music_repeat_one(DaShell *shell);
 /// MusicState: 0 空闲 1 加载 2 播放 3 暂停 4 错误。
 uint32_t da_music_state(DaShell *shell);
 /// MusicError: 0 无 1 未配置 client_id 2 API 3 网络 4 限流 5 解码。

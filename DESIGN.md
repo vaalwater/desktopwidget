@@ -428,10 +428,13 @@ assets/
 | 项 | 设计 |
 |---|---|
 | 认证 | `client_id` 由 `DA_JAMENDO_CLIENT_ID` / `JAMENDO_CLIENT_ID` 注入，读不到时回落到 `~/Library/Application Support/DesktopAssistant/jamendo_client_id`；无需 OAuth（公开 API），不内置凭证 |
-| 拉取 | 未认证应用的 `tracks` 检索索引（order/tags/search/featured）会静默返回空集，故走 `playlists?namesearch=ambient\|chillout\|relaxation\|lounge\|soundtrack` → `playlists/tracks?id=`；查询词与 offset 每次刷新轮换，本地去重 + 随机洗牌后取 50 首；歌单链路全空时退回不带检索参数的 `tracks` 基础分页 |
+| 拉取 | 未认证应用的 `tracks` 检索索引（order/tags/search/featured）会静默返回空集，故走 `playlists?namesearch=` → `playlists/tracks?id=`；关键词池 17 个：ambient / chillout / relaxation / lounge / soundtrack / piano / nature / meditation / lofi / classical / acoustic / jazz / downtempo / bossa / sleep / newage / guitar（均已实测能展开出曲目），取曲目时按「WMO 天气码 + 本地时段」各选 5 个（雨雷→ambient·meditation·piano·lofi，雪→piano·classical·ambient·newage，雾→ambient·meditation·nature·newage·downtempo，阴→lounge·chillout·lofi·acoustic·guitar；晴再分时段：清晨 nature·acoustic·guitar，白天 piano·lofi·lounge·bossa，傍晚 lounge·jazz·bossa·downtempo·guitar，夜间 meditation·ambient·lofi·newage·sleep）。每批取 10 个歌单、每词 2 个，`page` 轮转起点，保证不同批次覆盖不同词。天气码由壳刷新天气时经 `da_music_set_weather_code` 推进 core，小时由 core 读本地时钟；查询词与 offset 每次刷新轮换，本地去重 + 随机洗牌后取 50 首；歌单链路全空时退回不带检索参数的 `tracks` 基础分页。**调用节奏**：仅在内存曲目单为空时拉一次（冷启动/切氛围 reload），切歌与暂停不触发 API；一批约 15 次请求（5 次歌单检索 + ≤10 次展开，兜底再 +1）。结果按「关键词组」落盘 `~/Library/Application Support/DesktopAssistant/jamendo_station.json`，6 小时 TTL、跨启动复用（命中 0 次 API），失败时退回同组旧缓存；检索游标也随缓存持久化，只在真正走网络时推进 |
 | 播放 | 流式下载 → 8s PCM 环形缓冲（攒够 5s 开播）→ bus C |
 | 缓存 | 已播放曲目前 2MB 落 `cache/jamendo/`，下次秒开 |
 | 署名 | UI 常驻 "艺术家 · 曲名 · CC 协议"，并从 `license_ccurl` / `shareurl` 原样展示 |
+| 球面展示 | 音乐可见（loading/playing/paused）时，球面上方出现一行「曲名 + ⏮ ⏯ ⏭」，只有三个按钮吃点击（其余区域仍穿透给拖拽/点球弹菜单）；天气两行整体下移 18pt 让位 |
+| 音频联动 | 播放真正开始的那一下把背景音效推到 0（一次性边沿触发，暂停/续播不反向恢复）；用户之后自己调高音量或取消静音就保持打开，不再被音乐关闭 |
+| 播放氛围 | 菜单「播放氛围」= 自动（跟随天气/时段）/ 专注 / 放松 / 入睡，持久化 `daMusicMood`；非自动档经 `da_music_set_mood` 推给 core、盖过天气与时段（专注 piano·classical·lofi·ambient·downtempo，放松 lounge·chillout·acoustic·bossa·guitar，入睡 sleep·meditation·ambient·newage·piano）；切换时丢弃旧曲目单重拉一批（暂停时只换列表、保持暂停）；暂停是显式播放意图：后台加载线程只在 `intent=true` 时才把状态推到 Playing，暂停期间缓冲就绪或曲末完成都不会自动恢复 |
 | 失败 | 404/解码失败 → 跳过该曲并记 warn，连续 3 次 → 显示错误文案；限流或无凭证直接提示对应错误 |
 
 ---

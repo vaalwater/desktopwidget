@@ -7,10 +7,11 @@ description = "三总线混音 + miniaudio 六景程序化环境床（溪流/风
 
 [features]
 default = ["audio"]
-audio = ["dep:miniaudio", "dep:ureq", "dep:serde_json"]
+audio = ["dep:miniaudio", "dep:ureq", "dep:serde_json", "dep:chrono"]
 
 [dependencies]
 anyhow = { workspace = true }
+chrono = { workspace = true, optional = true }
 da-types = { path = "../da-types" }
 miniaudio = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

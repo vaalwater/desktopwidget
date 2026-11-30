@@ -93,7 +93,7 @@
 | P3-4 | 署名与授权说明 UI（艺人 + CC 协议常驻显示） | shell-mac | P3-2 | 1 | 每首曲目都能看到署名 |
 | P3-5 | 异常路径：限流 / 404 / 超时 | audio | P3-2 | 0.5 | 有重试与提示 |
 
-> 当前状态（2026-11-30）：P3-1～P3-5 已在 macOS 闭环（流式播放 / 前 2MB 缓存 / 署名 / 媒体键与 Now Playing / 失败降级），C ABI 升到 v6。真实 client id 已接通：`tracks` 的 order/tags/search 检索索引对该应用静默返回空集，曲库改走 `playlists?namesearch=` → `playlists/tracks?id=`，实测一次拉到 37～50 首带 CC 协议与 mp32 直链的曲目；`client_id` 支持环境变量与 `~/Library/Application Support/DesktopAssistant/jamendo_client_id` 配置文件，credential 不入库。剩余：媒体键人工实听验收。
+> 当前状态（2026-11-30）：P3-1～P3-5 已在 macOS 闭环（流式播放 / 前 2MB 缓存 / 署名 / 媒体键与 Now Playing / 失败降级），C ABI 升到 v6。真实 client id 已接通：`tracks` 的 order/tags/search 检索索引对该应用静默返回空集，曲库改走 `playlists?namesearch=` → `playlists/tracks?id=`，实测一次拉到 37～50 首带 CC 协议与 mp32 直链的曲目；`client_id` 支持环境变量与 `~/Library/Application Support/DesktopAssistant/jamendo_client_id` 配置文件，credential 不入库。球面新增「曲名 + 上一首/播放暂停/下一首」一行（天气两行下移让位），播放开始那一下自动把背景音效推到 0、用户可自行恢复。关键词池扩到 17 个（ambient / chillout / relaxation / lounge / soundtrack / piano / nature / meditation / lofi / classical / acoustic / jazz / downtempo / bossa / sleep / newage / guitar），取曲目时按「WMO 天气码 + 本地时段」各选 5 个（雨天 ambient·meditation·piano、雪天 piano·ambient、雾天 ambient·meditation·nature、阴天 lounge·chillout；晴天再分清晨/白天/傍晚/夜间）；天气码由壳刷新天气时经 `da_music_set_weather_code` 推进 core，小时由 core 读本地时钟；菜单「播放氛围」可手选 自动/专注/放松/入睡（`da_music_set_mood`），非自动档盖过天气/时段。曲目单按关键词组磁盘缓存 6h（`jamendo_station.json`，含音频直链），冷启动命中 0 次 API；游标只在真正联网时推进；切氛围走 `da_music_reload` 立即重拉（暂停时只换列表保持暂停）；播放意图改为显式，加载线程不再越过暂停自动开播，曲末自动下一首仅在真正播放中触发。顺手修掉 macOS 26 上 `beginReceivingRemoteControlEvents` 选择器抛异常导致媒体键注册静默失效的问题。剩余：媒体键人工实听验收。
 >
 > 授权边界：v1 限定**个人非商业**使用；一旦收费或对外分发，必须先与 Jamendo 谈商业许可，或换自有授权曲库。
 

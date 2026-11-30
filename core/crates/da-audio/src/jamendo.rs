@@ -11,6 +11,7 @@
 
 use da_types::{MusicError, MusicState, Track};
 use miniaudio::{Decoder, DecoderConfig, Format, FramesMut};
+use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -23,13 +24,85 @@ const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 const CHANNELS_U32: u32 = 2;
 const API_BASE: &str = "https://api.jamendo.com/v3.0/";
-/// 环境曲目单：按这些关键词检索歌单，再展开成曲目。
-const STATION_QUERIES: [&str; 5] = ["ambient", "chillout", "relaxation", "lounge", "soundtrack"];
-const PLAYLISTS_PER_QUERY: u32 = 3;
-const MAX_PLAYLISTS: usize = 8;
+/// 可选关键词池（都走歌单 `namesearch`）。实际用哪几个由「天气 + 时段」决定。
+/// 每个词都已用真实 client id 核实过能展开出曲目（个别歌单为空，靠 offset 轮换换到有歌的）。
+const STATION_KEYWORDS: [&str; 17] = [
+    "ambient",
+    "chillout",
+    "relaxation",
+    "lounge",
+    "soundtrack",
+    "piano",
+    "nature",
+    "meditation",
+    "lofi",
+    "classical",
+    "acoustic",
+    "jazz",
+    "downtempo",
+    "bossa",
+    "sleep",
+    "newage",
+    "guitar",
+];
+/// 天气未知（壳还没拿到天气）时用这个值。
+pub const WEATHER_UNKNOWN: u32 = u32::MAX;
+/// 播放氛围：自动（跟随天气/时段）、专注、放松、入睡。
+pub const MOOD_AUTO: u32 = 0;
+pub const MOOD_FOCUS: u32 = 1;
+pub const MOOD_RELAX: u32 = 2;
+pub const MOOD_SLEEP: u32 = 3;
+const PLAYLISTS_PER_QUERY: u32 = 2;
+const MAX_PLAYLISTS: usize = 10;
 const TRACKS_PER_PLAYLIST: u32 = 25;
 const MAX_STATION_TRACKS: usize = 50;
 const MIN_TRACK_SECS: u32 = 45;
+/// 曲目单磁盘缓存有效期（6 小时）。同一「氛围 + 天气 + 时段」组合直接读盘，不再打 API。
+const STATION_CACHE_TTL_SECS: i64 = 6 * 3600;
+
+// ---- 自然衰老播放：按天记次，热度指数衰减，热曲降权 ----
+/// 热度半衰期（天）：N 天前的 1 次播放只折算成 0.5^(N/7) 次。
+const AGE_HALF_LIFE_DAYS: i64 = 7;
+/// 热度降权系数：热度 1 的曲目权重是全新曲目的 1/(1+k)。
+const AGE_WEIGHT_K: f64 = 0.55;
+
+/// 按 WMO 天气码与本地时段挑一组关键词。
+///
+/// 天气优先（雨/雪/雾/阴各自定调），晴天再按时段；未知天气等同晴天。
+/// 关键词只从 [`STATION_KEYWORDS`] 里取，顺序就是展开歌单的优先级。
+fn station_queries(weather: u32, hour: u32, mood: u32) -> Vec<&'static str> {
+    // 用户手选的氛围优先级最高；自动档才看天气与时段。
+    match mood {
+        MOOD_FOCUS => return vec!["piano", "classical", "lofi", "ambient", "downtempo"],
+        MOOD_RELAX => return vec!["lounge", "chillout", "acoustic", "bossa", "guitar"],
+        MOOD_SLEEP => return vec!["sleep", "meditation", "ambient", "newage", "piano"],
+        _ => {}
+    }
+    if matches!(weather, 51..=57 | 61..=67 | 80..=82 | 95..=99) {
+        // 雨 / 雷雨：安静、内省，不要节奏感强的 lounge。
+        return vec!["ambient", "meditation", "piano", "lofi", "relaxation"];
+    }
+    if matches!(weather, 71..=77 | 85..=86) {
+        // 雪：清亮、留白。
+        return vec!["piano", "classical", "ambient", "meditation", "newage"];
+    }
+    if matches!(weather, 45 | 48) {
+        // 雾：偏空间感与环境音。
+        return vec!["ambient", "meditation", "nature", "newage", "downtempo"];
+    }
+    if matches!(weather, 1..=3) {
+        // 阴 / 多云：放松但不至于太静。
+        return vec!["lounge", "chillout", "lofi", "acoustic", "guitar"];
+    }
+
+    // 晴（含未知）：按时段。
+    match hour {
+        5..=8 => vec!["nature", "acoustic", "guitar", "piano", "classical"],
+        9..=16 => vec!["piano", "lofi", "lounge", "bossa", "acoustic"],
+        17..=21 => vec!["lounge", "jazz", "bossa", "downtempo", "guitar"],
+        _ => vec!["meditation", "ambient", "lofi", "newage", "sleep"],
+    }
+}
 
 const RING_SECONDS: usize = 8;
 const READY_SECONDS: usize = 5;
@@ -47,16 +120,41 @@ pub struct JamendoClient {
     agent: ureq::Agent,
     /// 每次刷新换一个检索页，让「重开」或「放完一轮」能换到另一批歌单。
     cursor: Arc<AtomicU32>,
+    /// 壳推过来的 WMO 天气码，决定这一轮用哪组关键词。
+    weather: Arc<AtomicU32>,
+    /// 用户手选的播放氛围（0 自动 / 1 专注 / 2 放松 / 3 入睡），非 0 时盖过天气与时段。
+    mood: Arc<AtomicU32>,
 }
 
 impl JamendoClient {
     pub fn from_env() -> Option<Self> {
         let id = client_id_from_env().or_else(client_id_from_file)?;
+        let cursor = cached_cursor().unwrap_or(0);
         Some(Self {
             client_id: id,
             agent: ureq::Agent::new_with_defaults(),
-            cursor: Arc::new(AtomicU32::new(0)),
+            cursor: Arc::new(AtomicU32::new(cursor)),
+            weather: Arc::new(AtomicU32::new(WEATHER_UNKNOWN)),
+            mood: Arc::new(AtomicU32::new(MOOD_AUTO)),
         })
+    }
+
+    /// 壳每次刷新天气时调用；下一次取曲目单时生效。
+    pub fn set_weather(&self, code: u32) {
+        self.weather.store(code, Ordering::Relaxed);
+    }
+
+    pub fn weather(&self) -> u32 {
+        self.weather.load(Ordering::Relaxed)
+    }
+
+    /// 用户手选的播放氛围；下一次取曲目单时生效。
+    pub fn set_mood(&self, mood: u32) {
+        self.mood.store(mood.min(MOOD_SLEEP), Ordering::Relaxed);
+    }
+
+    pub fn mood(&self) -> u32 {
+        self.mood.load(Ordering::Relaxed)
     }
 
     fn get_json(&self, url: &str) -> Result<serde_json::Value, MusicError> {
@@ -77,16 +175,63 @@ impl JamendoClient {
     }
 
     /// 取一个环境曲目单：检索若干氛围歌单，再展开成曲目。
+    /// 取一批曲目：先看 6 小时磁盘缓存，命中就 0 次 API；失败时退回同组合的旧缓存。
     pub fn fetch_tracks(&self) -> Result<Vec<Track>, MusicError> {
+        let hour = {
+            use chrono::Timelike;
+            chrono::Local::now().hour()
+        };
+        let queries = station_queries(self.weather(), hour, self.mood());
+        let key = queries.join("+");
+        if let Some(tracks) = self.cached_tracks(&key, true) {
+            if std::env::var_os("DA_MUSIC_DEBUG").is_some() {
+                eprintln!("jamendo: 命中曲目缓存（{} 首，key={key}）", tracks.len());
+            }
+            return Ok(tracks);
+        }
+        // 只有真正走网络时才推进游标：缓存命中不会把页号白白推高。
         let page = self.cursor.fetch_add(1, Ordering::Relaxed);
+        if std::env::var_os("DA_MUSIC_DEBUG").is_some() {
+            eprintln!(
+                "jamendo: 第 {page} 页 weather={} hour={hour} mood={} 关键词={queries:?}",
+                self.weather(),
+                self.mood()
+            );
+        }
+        match self.fetch_tracks_network(page, &queries) {
+            Ok(tracks) => {
+                self.store_tracks(&key, page, &tracks);
+                Ok(tracks)
+            }
+            Err(err) => {
+                // 网络/限流时宁可用旧缓存先放，也不把播放器卡死。
+                if let Some(tracks) = self.cached_tracks(&key, false) {
+                    if std::env::var_os("DA_MUSIC_DEBUG").is_some() {
+                        eprintln!("jamendo: 拉取失败，退回旧缓存（{} 首）", tracks.len());
+                    }
+                    return Ok(tracks);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn fetch_tracks_network(
+        &self,
+        page: u32,
+        queries: &[&'static str],
+    ) -> Result<Vec<Track>, MusicError> {
         let mut first_err = None;
         let mut playlist_ids = Vec::new();
-        for (i, query) in STATION_QUERIES.iter().enumerate() {
+        // 从 page 对应的关键词开始轮转，保证不同批次、不同时段都会换到不同关键词。
+        let n = queries.len().max(1);
+        for k in 0..n {
             if playlist_ids.len() >= MAX_PLAYLISTS {
                 break;
             }
+            let query = queries[(page as usize + k) % n];
             // 每个查询用不同页偏移，换批次时能拿到别的歌单。
-            let offset = ((page as usize + i) * PLAYLISTS_PER_QUERY as usize) % 30;
+            let offset = ((page as usize + k) * PLAYLISTS_PER_QUERY as usize) % 30;
             match self.playlist_ids(query, offset as u32) {
                 Ok(mut ids) => playlist_ids.append(&mut ids),
                 Err(err) => {
@@ -129,6 +274,40 @@ impl JamendoClient {
         shuffle(&mut tracks, next_seed(page));
         tracks.truncate(MAX_STATION_TRACKS);
         Ok(tracks)
+    }
+
+    /// `fresh_only=false` 允许超期缓存（网络失败兜底）。
+    fn cached_tracks(&self, key: &str, fresh_only: bool) -> Option<Vec<Track>> {
+        let raw = std::fs::read_to_string(station_cache_path()?).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        if value["key"].as_str()? != key {
+            return None;
+        }
+        if fresh_only {
+            let fetched_at = value["fetched_at"].as_i64()?;
+            if now_secs() - fetched_at > STATION_CACHE_TTL_SECS {
+                return None;
+            }
+        }
+        let tracks: Vec<Track> = serde_json::from_value(value["tracks"].clone()).ok()?;
+        (!tracks.is_empty()).then_some(tracks)
+    }
+
+    fn store_tracks(&self, key: &str, page: u32, tracks: &[Track]) {
+        let Some(path) = station_cache_path() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let value = serde_json::json!({
+            "fetched_at": now_secs(),
+            "key": key,
+            "page": page,
+            "cursor": self.cursor.load(Ordering::Relaxed),
+            "tracks": tracks,
+        });
+        if let Err(err) = std::fs::write(&path, value.to_string()) {
+            eprintln!("da_audio: 写曲目缓存失败 {err}");
+        }
     }
 
     fn playlist_ids(&self, query: &str, offset: u32) -> Result<Vec<String>, MusicError> {
@@ -257,13 +436,146 @@ fn client_id_from_env() -> Option<String> {
 }
 
 /// 没用终端启动 `.app` 时环境变量拿不到，所以也认一个本地配置文件。
-fn client_id_from_file() -> Option<String> {
+fn app_support_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let path = PathBuf::from(home)
-        .join("Library")
-        .join("Application Support")
-        .join("DesktopAssistant")
-        .join("jamendo_client_id");
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("DesktopAssistant"),
+    )
+}
+
+/// 曲目单缓存：`~.../DesktopAssistant/jamendo_station.json`。
+fn station_cache_path() -> Option<PathBuf> {
+    Some(app_support_dir()?.join("jamendo_station.json"))
+}
+
+/// 跨启动恢复检索游标，缓存过期时不会每次都从第 0 页重来。
+fn cached_cursor() -> Option<u32> {
+    let raw = std::fs::read_to_string(station_cache_path()?).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value["cursor"].as_u64().map(|v| v as u32)
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 播放历史：`track id -> (本地日期序号 -> 当日播放次数)`。
+#[derive(Default, Clone)]
+struct PlayHistory {
+    days: HashMap<String, HashMap<i64, u32>>,
+}
+
+/// 本地日期序号（用日期而不是秒，跨天自然翻页，不受时长影响）。
+fn local_day() -> i64 {
+    // 本地零点起算的天序号：加上本地 UTC 偏移后再按 86400 整除，
+    // 这样每次都是本地 0 点翻页（不是 UTC 8 点）。
+    let now = chrono::Local::now();
+    (now.timestamp() + now.offset().local_minus_utc() as i64) / 86_400
+}
+
+fn play_history_path() -> Option<PathBuf> {
+    Some(app_support_dir()?.join("jamendo_play_history.json"))
+}
+
+impl PlayHistory {
+    fn load() -> Self {
+        let Some(path) = play_history_path() else {
+            return Self::default();
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Self::default();
+        };
+        let Some(object) = value.as_object() else {
+            return Self::default();
+        };
+        let days = object
+            .iter()
+            .filter_map(|(id, per_day)| {
+                let map = per_day.as_object()?.iter().filter_map(|(day, count)| {
+                    Some((day.parse::<i64>().ok()?, count.as_u64()? as u32))
+                }).collect::<HashMap<_, _>>();
+                Some((id.clone(), map))
+            })
+            .collect();
+        Self { days }
+    }
+
+    fn save(&self) {
+        let Some(path) = play_history_path() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut object = serde_json::Map::new();
+        for (id, per_day) in &self.days {
+            let inner: serde_json::Map<String, serde_json::Value> = per_day
+                .iter()
+                .map(|(day, count)| (day.to_string(), serde_json::json!(count)))
+                .collect();
+            object.insert(id.clone(), serde_json::Value::Object(inner));
+        }
+        if let Err(err) = std::fs::write(&path, serde_json::Value::Object(object).to_string()) {
+            eprintln!("da_audio: 写播放历史失败 {err}");
+        }
+    }
+
+    fn note(&mut self, id: &str, day: i64) {
+        *self.days.entry(id.to_string()).or_default().entry(day).or_insert(0) += 1;
+    }
+
+    /// 当前热度：每天的次数按 0.5^(距今天数 / 半衰期) 折算求和。
+    fn heat(&self, id: &str, today: i64) -> f64 {
+        let Some(per_day) = self.days.get(id) else { return 0.0 };
+        per_day.iter().map(|(&day, &count)| {
+            let age = (today - day).max(0) as f64;
+            count as f64 * 0.5_f64.powf(age / AGE_HALF_LIFE_DAYS as f64)
+        }).sum()
+    }
+
+    /// 选定曲目的权重：热度越高权重越低，但永不为 0（老歌仍有机会被随机到）。
+    fn weight(&self, id: &str, today: i64) -> f64 {
+        1.0 / (1.0 + self.heat(id, today) * AGE_WEIGHT_K)
+    }
+}
+
+/// 用 xorshift 生成一个 [0,1) 的随机数；不引入 rand 依赖。
+fn unit_random(seed: &mut u64) -> f64 {
+    let mut x = *seed | 1;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *seed = x;
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// 按权重轮盘赌选一个下标。weights 必须非空且全为正。
+fn weighted_pick(weights: &[f64], seed: u64) -> usize {
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 || weights.len() == 1 {
+        return 0;
+    }
+    let mut state = seed | 1;
+    let target = unit_random(&mut state) * total;
+    let mut acc = 0.0;
+    for (i, weight) in weights.iter().enumerate() {
+        acc += *weight;
+        if target < acc {
+            return i;
+        }
+    }
+    weights.len() - 1
+}
+
+fn client_id_from_file() -> Option<String> {
+    let path = app_support_dir()?.join("jamendo_client_id");
     let text = std::fs::read_to_string(path).ok()?;
     let id = text.trim().to_string();
     (!id.is_empty()).then_some(id)
@@ -562,10 +874,16 @@ pub struct MusicShared {
     state: AtomicU8,
     error: AtomicU8,
     playing: AtomicBool,
+    /// 用户是否想要播放。暂停 = false；后台加载线程不许越过它把 playing 置真。
+    intent: AtomicBool,
     ring: Arc<PcmRing>,
     epoch: AtomicU64,
     cancel: Mutex<Arc<AtomicBool>>,
     failures: AtomicU32,
+    /// 自然衰老播放历史（持久化到磁盘）。
+    history: Mutex<PlayHistory>,
+    /// 单曲循环：开启时自然播完只重播当前曲目，且不计播放次数。
+    repeat_one: AtomicBool,
 }
 
 impl MusicShared {
@@ -576,12 +894,56 @@ impl MusicShared {
             state: AtomicU8::new(MusicState::Idle as u8),
             error: AtomicU8::new(MusicError::None as u8),
             playing: AtomicBool::new(false),
+            intent: AtomicBool::new(false),
             ring: Arc::new(PcmRing::new()),
             epoch: AtomicU64::new(0),
             cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             failures: AtomicU32::new(0),
+            history: Mutex::new(PlayHistory::load()),
+            repeat_one: AtomicBool::new(false),
         }
     }
+
+    pub fn set_repeat_one(&self, value: bool) {
+        self.repeat_one.store(value, Ordering::Relaxed);
+    }
+
+    pub fn repeat_one(&self) -> bool {
+        self.repeat_one.load(Ordering::Relaxed)
+    }
+
+    /// 自然播完一首：单曲循环或列表仅一首时不记次，否则给当前曲目计一次并落盘。
+    fn note_natural_finish(&self) {
+        if self.repeat_one() || self.track_count() <= 1 {
+            return;
+        }
+        let Some(track) = self.current_track() else { return };
+        if let Ok(mut history) = self.history.lock() {
+            history.note(&track.id, local_day());
+            history.save();
+        }
+    }
+
+    /// 自然播完后的下一首：按热度权重轮盘赌选；手动 next/prev 不走这里。
+    fn next_weighted_index(&self) -> usize {
+        let count = self.track_count();
+        if count <= 1 {
+            return 0;
+        }
+        let today = local_day();
+        let Ok(history) = self.history.lock() else {
+            return (self.index() + 1) % count;
+        };
+        let Ok(tracks) = self.tracks.read() else {
+            return (self.index() + 1) % count;
+        };
+        let weights: Vec<f64> = tracks.iter().map(|t| history.weight(&t.id, today)).collect();
+        let seed = (now_secs() as u64)
+            ^ (self.index() as u64).rotate_left(17)
+            ^ (std::process::id() as u64).rotate_left(31);
+        weighted_pick(&weights, seed)
+    }
+
 
     pub fn state(&self) -> MusicState {
         match self.state.load(Ordering::Relaxed) {
@@ -608,6 +970,14 @@ impl MusicShared {
         self.playing.load(Ordering::Relaxed)
     }
 
+    fn intent(&self) -> bool {
+        self.intent.load(Ordering::Relaxed)
+    }
+
+    fn set_intent(&self, value: bool) {
+        self.intent.store(value, Ordering::Relaxed);
+    }
+
     pub fn index(&self) -> usize {
         self.index.load(Ordering::Relaxed) as usize
     }
@@ -623,6 +993,15 @@ impl MusicShared {
 
     fn has_tracks(&self) -> bool {
         self.track_count() > 0
+    }
+
+    fn clear_tracks(&self) {
+        if let Ok(mut guard) = self.tracks.write() {
+            guard.clear();
+        }
+        self.index.store(0, Ordering::Relaxed);
+        self.reset_failures();
+        self.ring.reset();
     }
 
     fn set_state(&self, state: MusicState) {
@@ -680,15 +1059,21 @@ impl MusicShared {
 
 enum Command {
     PlayPause,
+    /// 用户手动点下一首：线性 +1，不记次。
     Next,
+    /// 曲目自然播完后的自动推进：按热度加权选曲，且给刚播完的曲目记次。
+    NextAuto,
     Prev,
     Stop,
+    /// 丢掉内存曲目单、重新按当前氛围/天气取一批（切氛围立即生效用）。
+    Reload,
 }
 
 /// Jamendo 播放器。控制调用是异步的，下载与解码在独立线程完成。
 pub struct MusicPlayer {
     shared: Arc<MusicShared>,
     client: Option<JamendoClient>,
+    mood: Arc<AtomicU32>,
     cache_dir: Arc<RwLock<PathBuf>>,
     tx: Option<Sender<Command>>,
     _worker: Option<JoinHandle<()>>,
@@ -697,7 +1082,11 @@ pub struct MusicPlayer {
 impl MusicPlayer {
     pub fn new() -> Self {
         let shared = Arc::new(MusicShared::new());
-        let client = JamendoClient::from_env();
+        let mood = Arc::new(AtomicU32::new(MOOD_AUTO));
+        let mut client = JamendoClient::from_env();
+        if let Some(c) = client.as_mut() {
+            c.mood = Arc::clone(&mood);
+        }
         if client.is_none() {
             shared.set_error(MusicError::NoClientId);
         }
@@ -714,6 +1103,7 @@ impl MusicPlayer {
         Self {
             shared,
             client,
+            mood,
             cache_dir,
             tx: Some(tx),
             _worker: Some(worker),
@@ -726,6 +1116,18 @@ impl MusicPlayer {
 
     pub fn has_client_id(&self) -> bool {
         self.client.is_some()
+    }
+
+    /// 天气码随 client 的 `Arc` 共享给下载线程，下一次取曲目单时生效。
+    pub fn set_weather(&self, code: u32) {
+        if let Some(client) = &self.client {
+            client.set_weather(code);
+        }
+    }
+
+    /// 用户手选氛围，同样在下一次取曲目单时生效。
+    pub fn set_mood(&self, mood: u32) {
+        self.mood.store(mood.min(MOOD_SLEEP), Ordering::Relaxed);
     }
 
     pub fn set_cache_dir(&self, path: impl Into<PathBuf>) {
@@ -742,12 +1144,22 @@ impl MusicPlayer {
         let _ = self.tx.as_ref().map(|tx| tx.send(Command::Next));
     }
 
+    /// 曲目自然播完后由核心调用：记次 + 加权选下一首。
+    pub fn next_auto(&self) {
+        let _ = self.tx.as_ref().map(|tx| tx.send(Command::NextAuto));
+    }
+
     pub fn prev(&self) {
         let _ = self.tx.as_ref().map(|tx| tx.send(Command::Prev));
     }
 
     pub fn stop(&self) {
         let _ = self.tx.as_ref().map(|tx| tx.send(Command::Stop));
+    }
+
+    /// 曲目单作废并立刻重拉（切播放氛围时用）。
+    pub fn reload(&self) {
+        let _ = self.tx.as_ref().map(|tx| tx.send(Command::Reload));
     }
 }
 
@@ -768,23 +1180,56 @@ fn worker_loop(
     while let Ok(command) = rx.recv() {
         match command {
             Command::Stop => {
+                shared.set_intent(false);
                 shared.cancel_active();
                 shared.playing.store(false, Ordering::Relaxed);
                 shared.set_state(MusicState::Idle);
             }
             Command::PlayPause => {
-                if shared.is_playing() {
+                // 意图按「当前是否在播或在为我加载」反推，避免加载中按暂停被当成再开一次。
+                let want_play = !(shared.is_playing()
+                    || (shared.intent() && shared.state() == MusicState::Loading));
+                shared.set_intent(want_play);
+                if !want_play {
                     shared.playing.store(false, Ordering::Relaxed);
-                    shared.set_state(MusicState::Paused);
+                    if shared.state() != MusicState::Loading {
+                        shared.set_state(MusicState::Paused);
+                    }
+                } else if shared.state() == MusicState::Loading {
+                    // 已有加载在跑，等缓冲就绪后按 intent 自动开播。
                 } else if shared.state() == MusicState::Error || !shared.has_tracks() {
-                    spawn_load(&shared, &client, &cache_dir, true);
+                    spawn_load(&shared, &client, &cache_dir);
                 } else {
                     shared.playing.store(true, Ordering::Relaxed);
                     shared.set_state(MusicState::Playing);
                 }
             }
-            Command::Next => step(&shared, &client, &cache_dir, 1),
-            Command::Prev => step(&shared, &client, &cache_dir, -1),
+            Command::Reload => {
+                // 切氛围不改变播放意图：暂停时重拉完仍保持暂停。
+                shared.cancel_active();
+                shared.clear_tracks();
+                spawn_load(&shared, &client, &cache_dir);
+            }
+            Command::Next => {
+                shared.set_intent(true);
+                step(&shared, &client, &cache_dir, 1);
+            }
+            Command::NextAuto => {
+                shared.note_natural_finish();
+                shared.set_intent(true);
+                if shared.repeat_one() {
+                    // 单曲循环：不换曲目，直接重播当前；note_natural_finish 已跳过记次。
+                    spawn_load(&shared, &client, &cache_dir);
+                } else {
+                    let next = shared.next_weighted_index();
+                    shared.index.store(next as u64, Ordering::Relaxed);
+                    spawn_load(&shared, &client, &cache_dir);
+                }
+            }
+            Command::Prev => {
+                shared.set_intent(true);
+                step(&shared, &client, &cache_dir, -1);
+            }
         }
     }
 }
@@ -797,21 +1242,20 @@ fn step(shared: &Arc<MusicShared>, client: &Option<JamendoClient>, cache_dir: &A
         0
     };
     shared.index.store(next as u64, Ordering::Relaxed);
-    spawn_load(shared, client, cache_dir, true);
+    spawn_load(shared, client, cache_dir);
 }
 
 fn spawn_load(
     shared: &Arc<MusicShared>,
     client: &Option<JamendoClient>,
     cache_dir: &Arc<RwLock<PathBuf>>,
-    autoplay: bool,
 ) {
     let (epoch, cancel) = shared.begin_load();
     let worker_shared = Arc::clone(shared);
     let worker_client = client.clone();
     let worker_dir = Arc::clone(cache_dir);
     thread::spawn(move || {
-        load_current(worker_shared, worker_client, worker_dir, epoch, cancel, autoplay);
+        load_current(worker_shared, worker_client, worker_dir, epoch, cancel);
     });
 }
 
@@ -844,7 +1288,7 @@ fn fail_track(
         "da_audio: Jamendo 曲目失败 {:?}，跳到下一首 ({}/{})",
         err, failures, MAX_TRACK_FAILURES
     );
-    spawn_load(shared, client, cache_dir, true);
+    spawn_load(shared, client, cache_dir);
 }
 
 fn load_current(
@@ -853,7 +1297,6 @@ fn load_current(
     cache_dir: Arc<RwLock<PathBuf>>,
     epoch: u64,
     cancel: Arc<AtomicBool>,
-    autoplay: bool,
 ) {
     let Some(client) = client else {
         if shared.is_current(epoch) {
@@ -984,13 +1427,19 @@ fn load_current(
         }
         if !started && shared.ring.available() >= READY_SAMPLES {
             started = true;
-            shared.playing.store(true, Ordering::Relaxed);
-            shared.set_state(MusicState::Playing);
+            if shared.intent() {
+                shared.playing.store(true, Ordering::Relaxed);
+                shared.set_state(MusicState::Playing);
+            } else {
+                // 用户在缓冲期间按了暂停：不越过意图自动开播。
+                shared.playing.store(false, Ordering::Relaxed);
+                shared.set_state(MusicState::Paused);
+            }
         }
     }
 
     shared.ring.mark_done();
-    if !started && autoplay && shared.is_current(epoch) && !cancel.load(Ordering::Relaxed) {
+    if !started && shared.intent() && shared.is_current(epoch) && !cancel.load(Ordering::Relaxed) {
         shared.playing.store(true, Ordering::Relaxed);
         shared.set_state(MusicState::Playing);
     }
@@ -1005,6 +1454,12 @@ mod tests {
         assert_eq!(MusicState::Idle as u8, 0);
         assert_eq!(MusicState::Playing as u8, 2);
         assert_eq!(MusicError::NoClientId as u8, 1);
+    }
+
+    #[test]
+    fn station_cache_sits_next_to_client_id() {
+        let path = station_cache_path().expect("有 HOME");
+        assert!(path.ends_with("DesktopAssistant/jamendo_station.json"));
     }
 
     #[test]
@@ -1029,6 +1484,42 @@ mod tests {
     }
 
     #[test]
+    fn play_history_decays_by_day() {
+        let mut history = PlayHistory::default();
+        let today = 20_000;
+        history.note("hot", today);
+        history.note("hot", today);
+        history.note("hot", today - 7);
+        history.note("fresh", today);
+
+        // 今天 2 次 + 7 天前 1 次（半衰期 7 天折算成 0.5）= 2.5
+        assert!((history.heat("hot", today) - 2.5).abs() < 1e-6);
+        assert!((history.heat("fresh", today) - 1.0).abs() < 1e-6);
+        assert_eq!(history.heat("unknown", today), 0.0);
+        // 热曲权重低于新曲，但永不为 0。
+        assert!(history.weight("hot", today) < history.weight("fresh", today));
+        assert!(history.weight("hot", today) > 0.0);
+    }
+
+    #[test]
+    fn weighted_pick_stays_in_range_and_favors_light() {
+        let weights = [0.1, 0.9, 0.5];
+        for seed in 0..64u64 {
+            let picked = weighted_pick(&weights, seed);
+            assert!(picked < 3);
+        }
+        // 极小权重仍可能被选中（永不为 0 的原则）。
+        let mut saw_first = false;
+        for seed in 0..512u64 {
+            if weighted_pick(&[0.001, 1.0], seed) == 0 {
+                saw_first = true;
+                break;
+            }
+        }
+        assert!(saw_first, "权重再低也要保留被选中的机会");
+    }
+
+    #[test]
     fn shuffle_is_a_permutation() {
         let mut tracks: Vec<Track> = (0..20)
             .map(|i| Track {
@@ -1040,6 +1531,47 @@ mod tests {
         let mut ids: Vec<u32> = tracks.iter().map(|t| t.id.parse().unwrap()).collect();
         ids.sort_unstable();
         assert_eq!(ids, (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mood_overrides_weather_and_hour() {
+        assert_eq!(station_queries(63, 12, MOOD_FOCUS), vec!["piano", "classical", "lofi", "ambient", "downtempo"]);
+        assert_eq!(station_queries(0, 2, MOOD_RELAX)[0], "lounge");
+        assert_eq!(station_queries(0, 12, MOOD_SLEEP)[0], "sleep");
+        // 自动档才落回天气/时段。
+        assert_eq!(station_queries(0, 12, MOOD_AUTO)[0], "piano");
+    }
+
+    #[test]
+    fn weather_and_hour_pick_keywords() {
+        // 未知天气先落到时段分支。
+        let night = station_queries(WEATHER_UNKNOWN, 2, MOOD_AUTO);
+        assert!(night.contains(&"meditation") && night.contains(&"sleep"), "{night:?}");
+        let dawn = station_queries(0, 7, MOOD_AUTO);
+        assert_eq!(dawn[0], "nature");
+        let day = station_queries(0, 12, MOOD_AUTO);
+        assert_eq!(day[0], "piano");
+        let evening = station_queries(0, 19, MOOD_AUTO);
+        assert_eq!(evening[0], "lounge");
+
+        // 天气优先于时段。
+        assert_eq!(station_queries(63, 12, MOOD_AUTO)[0], "ambient", "雨天不排 lounge");
+        assert_eq!(station_queries(73, 19, MOOD_AUTO)[0], "piano", "雪天");
+        assert_eq!(station_queries(45, 12, MOOD_AUTO)[0], "ambient", "雾");
+        assert_eq!(station_queries(3, 2, MOOD_AUTO)[0], "lounge", "阴天");
+    }
+
+    #[test]
+    fn station_queries_stay_inside_the_keyword_pool() {
+        for code in [WEATHER_UNKNOWN, 0, 1, 2, 3, 45, 51, 61, 71, 80, 85, 95] {
+            for hour in 0..24 {
+                let queries = station_queries(code, hour, MOOD_AUTO);
+                assert!(!queries.is_empty());
+                for q in &queries {
+                    assert!(STATION_KEYWORDS.contains(q), "{q} 不在关键词池里");
+                }
+            }
+        }
     }
 
     /// 真连 Jamendo。默认忽略，手动跑：
