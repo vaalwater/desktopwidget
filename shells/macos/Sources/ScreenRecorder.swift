@@ -1750,7 +1750,10 @@ final class ScreenRecordingHotKey {
                 nil,
                 &hotKeyID
             )
-            guard status == noErr, hotKeyID.signature == OSType(0x44415352) else { return status }
+            guard status == noErr else { return status }
+            // 只认自己的签名：同进程里还有截屏热键的处理器，
+            // 这里若把别人的事件当成"已处理"，截屏热键就永远不会触发。
+            guard hotKeyID.signature == OSType(0x44415352) else { return OSStatus(eventNotHandledErr) }
             let owner = Unmanaged<ScreenRecordingHotKey>.fromOpaque(userData).takeUnretainedValue()
             DispatchQueue.main.async { owner.onTrigger?() }
             return noErr

@@ -2031,7 +2031,7 @@ final class LongScreenshotRunner {
             status("检测到拖拽型页面，尝试拖动…")
             dragTarget(dx: dx, dy: dy)
             if captureAndAppend(expectedDx: dx, expectedDy: dy) {
-                status("已切换到拖拽模式 · Esc 完成")
+                status("已切换到拖拽模式")
             } else {
                 status("拖动未产生位移 · 可改用手动滚动")
             }
@@ -2068,15 +2068,15 @@ final class LongScreenshotRunner {
                 activeHold = scrollingEnabled ? .scrollRight : nil
             case .releaseScroll:
                 activeHold = nil  // 松手暂停，不结束
-                status("已暂停滚动 · 再按方向键继续 · Esc 完成")
+                status("已暂停滚动 · 再按方向键继续")
             case .stop:
                 scrollingEnabled = false
                 activeHold = nil
                 actionPipe.clearHeld()
-                status("已暂停滚动 · 点 ▶ 继续 · Esc 完成")
+                status("已暂停滚动 · 点 ▶ 继续")
             case .resume:
                 scrollingEnabled = true
-                status("已继续滚动 · Esc 完成")
+                status("已继续滚动")
             case .toggleManual:
                 manualMode.toggle()
                 activeHold = nil
@@ -2133,7 +2133,7 @@ final class LongScreenshotRunner {
                     if autoStagnant >= 2 {
                         manualMode = true
                         manualFingerprint = nil
-                        status("自动滚动未生效，请手动滚动窗口页面 · Esc 完成")
+                        status("自动滚动未生效，请手动滚动窗口页面")
                     } else {
                         status("画面未变化，继续尝试…")
                     }
@@ -2153,7 +2153,7 @@ final class LongScreenshotRunner {
                 guard fp != manualFingerprint else { continue }
                 usleep(1_000_000)  // 等惯性/拖动停下来
                 if captureAndAppend(manual: true) {
-                    status("已捕获新内容 · 继续滚动 · Esc 完成")
+                    status("已捕获新内容 · 继续滚动")
                 }
                 manualFingerprint = fp
                 continue
@@ -3878,7 +3878,7 @@ final class ScreenshotController {
             return
         }
         NSLog("screenshot: AX 已授权，开始长截屏 window=%d", window.id)
-        let hud = ScreenshotHUD(message: "请滚动窗口页面，程序自动拼接 · Esc 完成")
+        let hud = ScreenshotHUD(message: "请滚动窗口页面，程序自动拼接")
         let screen = NSScreen.screens.first { $0.frame.intersects(window.appKitBounds) }
         hud.onCancel = { [weak self] in
             self?.runner?.finish()
@@ -3890,7 +3890,7 @@ final class ScreenshotController {
             window: window, region: region, cursorStart: cursorStart, anchor: anchor
         )
         runner.onProgress = { [weak self] frame in
-            self?.hud?.update(message: "已拼接 \(frame) 段 · Esc 完成")
+            self?.hud?.update(message: "已拼接 \(frame) 段")
         }
         runner.onStatus = { [weak self] message in
             self?.hud?.update(message: message)
@@ -4444,6 +4444,8 @@ final class ScreenshotHotKeys {
                 &hotKeyID
             )
             guard status == noErr else { return status }
+            // 同理：截屏/长截屏的签名之外的按键事件必须放行，交给别的处理器。
+            guard hotKeyID.signature == OSType(0x44415348) else { return OSStatus(eventNotHandledErr) }
             let owner = Unmanaged<ScreenshotHotKeys>.fromOpaque(userData).takeUnretainedValue()
             DispatchQueue.main.async {
                 switch hotKeyID.id {

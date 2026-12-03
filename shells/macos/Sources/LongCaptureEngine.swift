@@ -144,7 +144,11 @@ final class LongCaptureEngine {
             }
         }
 
-        guard let first = stableFrame() else { return nil }
+        // 第一帧同时取滚动条：页面若因上一次中断停在半途（归位被自动隐藏的滚动条骗过），
+        // 后续「上一块落点 + 滚动条增量」的累加必须从这个起点算，否则整列会整体偏移。
+        guard let firstSettle = settledFrame(maxWait: 2.0) else { return nil }
+        let first = firstSettle.image
+        let startScroll = firstSettle.vBar?.scroll(viewport: CGFloat(first.height)) ?? 0
         append(first, at: CGPoint.zero)
         var anchor = first
         var originX = 0
@@ -169,7 +173,7 @@ final class LongCaptureEngine {
             // ============ 纵向：从列顶向下扫到底 ============
             var step = max(60, Int(viewport.height * 0.5 / moveScale))
             var unchanged = 0
-            var prevScroll: CGFloat = 0
+            var prevScroll: CGFloat = startScroll
             var smallStreak = 0
             status("正在纵向扫描第 \(columns + 1) 列 · 已拼接 \(tiles.count) 块")
             while !stopNow() {
@@ -235,6 +239,17 @@ final class LongCaptureEngine {
                             if debug {
                                 NSLog("engine: v-refine measure=%d prior=%d thumb=%d sad=%.2f",
                                       measured, stepPrior, Int(scroll.rounded()), measuredSad)
+                            }
+                        } else if clamped {
+                            // 贴底被夹住：thumb 的绝对位置带着「整页高度」系统误差，
+                            // 越靠下越大（底部实测偏 ~60px ≈ 一个行距），直接采信绝对位置
+                            // 会让最后一屏整体下移一行，拼出重复的半行。
+                            // 相邻两次的增量只差毫米级，所以这里改用「上一块落点 + 增量」。
+                            let delta = Int((scroll - prevScroll).rounded())
+                            placedY = originY + delta
+                            if debug {
+                                NSLog("engine: v-bottom-clamp 增量=%d 绝对=%.0f origin=%d",
+                                      delta, scroll, placedY)
                             }
                         } else if debug {
                             NSLog("engine: v-refine 无解，退 thumb=%.0f", scroll)
