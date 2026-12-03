@@ -254,6 +254,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hoverTimer: Timer?
     private var statusItem: NSStatusItem!
     private var settingsPanel: SettingsPanel!
+    private var screenshot: ScreenshotController!
+    private var screenshotHotKeys: ScreenshotHotKeys?
+    private var screenRecorder: ScreenRecorderController!
+    private var screenRecordingHotKey: ScreenRecordingHotKey?
+    private var recordMenuItem: NSMenuItem!
+    private var shortcutSettingsWindow: ShortcutSettingsWindowController?
+    private var regionShotItem: NSMenuItem?
+    private var longShotItem: NSMenuItem?
     private var weatherRows: [WeatherAudioRow] = []
     private var ambienceRow: AudioVolumeRow!
     private var musicVolumeRow: AudioVolumeRow!
@@ -314,6 +322,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 先让帧循环跑起来，再注册媒体键；MediaPlayer 初始化不应阻塞渲染。
         startTimers()
         startWeather()
+        setupScreenshot()
+        setupScreenRecorder()
         // 调试钩子：`DA_MENU_DUMP=1` 打印菜单结构并自测雨/风/水开关（回归用）。
         let dumpEnv = ProcessInfo.processInfo.environment["DA_MENU_DUMP"]
         if dumpEnv != nil {
@@ -322,7 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 for item in menu.items {
                     let state = item.state == .on ? "on" : "off"
                     let kind = item.view == nil ? "item" : "view"
-                    NSLog("menu: [%@] %@ state=%@ enabled=%d", kind, item.title, state, item.isEnabled ? 1 : 0)
+                    NSLog("menu: [%@] %@ state=%@ enabled=%d key=%@ mask=%lu", kind, item.title, state, item.isEnabled ? 1 : 0, item.keyEquivalent, item.keyEquivalentModifierMask.rawValue)
                     if let submenu = item.submenu {
                         for child in submenu.items {
                             let childState = child.state == .on ? "on" : "off"
@@ -657,6 +667,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         settingsItem.target = self
         menu.addItem(settingsItem)
+
+        let shortcutSettingsItem = NSMenuItem(
+            title: "快捷键设置…",
+            action: #selector(openShortcutSettings),
+            keyEquivalent: ""
+        )
+        shortcutSettingsItem.target = self
+        menu.addItem(shortcutSettingsItem)
+
+        // 截屏：矩形选取 / 滚动长截屏；快捷键 ⌃⌥4、⌃⌥5 由 Carbon 全局热键注册。
+        let screenshotRoot = NSMenuItem(title: "截屏", action: nil, keyEquivalent: "")
+        let screenshotMenu = NSMenu()
+
+        let regionItem = NSMenuItem(
+            title: "矩形截屏",
+            action: #selector(startRegionShot),
+            keyEquivalent: ""
+        )
+        regionItem.target = self
+        screenshotMenu.addItem(regionItem)
+        regionShotItem = regionItem
+
+        let longItem = NSMenuItem(
+            title: "滚动长截屏",
+            action: #selector(startLongShot),
+            keyEquivalent: ""
+        )
+        longItem.target = self
+        screenshotMenu.addItem(longItem)
+        longShotItem = longItem
+
+        screenshotMenu.addItem(.separator())
+        let folderItem = NSMenuItem(
+            title: "打开截屏文件夹",
+            action: #selector(openScreenshotFolder),
+            keyEquivalent: ""
+        )
+        folderItem.target = self
+        screenshotMenu.addItem(folderItem)
+
+        screenshotRoot.submenu = screenshotMenu
+        menu.addItem(screenshotRoot)
+
+        // 屏幕录制：一级菜单项，快捷键由可自定义的全局热键注册。
+        let recordItem = NSMenuItem(
+            title: "录屏",
+            action: #selector(startScreenRecording),
+            keyEquivalent: ""
+        )
+        recordItem.target = self
+        recordMenuItem = recordItem
+        applyRecordingItemShortcut()
+        menu.addItem(recordItem)
         menu.addItem(.separator())
 
         muteItem = NSMenuItem(title: "静音", action: #selector(toggleMute), keyEquivalent: "p")
@@ -1266,6 +1329,127 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openSettings() {
         settingsPanel?.show()
+    }
+
+    // MARK: - 截屏
+
+    /// 截屏能力放在壳里：选区覆盖窗 / TCC 权限 / screencapture / 滚动与标注都属系统集成。
+    private func setupScreenshot() {
+        screenshot = ScreenshotController(
+            hideBall: { [weak self] in
+                guard let self, !self.hidden else { return }
+                self.window.orderOut(nil)
+            },
+            showBall: { [weak self] in
+                guard let self, !self.hidden else { return }
+                self.window.orderFrontRegardless()
+            }
+        )
+
+        let hotKeys = ScreenshotHotKeys()
+        hotKeys.onRegion = { [weak self] in self?.startRegionShot() }
+        hotKeys.onLong = { [weak self] in self?.startLongShot() }
+        hotKeys.install()
+        screenshotHotKeys = hotKeys
+        applyDebugHotKeys(to: hotKeys)
+        refreshScreenshotMenuTitles()
+
+        screenshot.runDebugHooks()
+    }
+
+    @objc private func startRegionShot() {
+        screenshot?.beginRegionCapture()
+    }
+
+    @objc private func startLongShot() {
+        screenshot?.beginLongCapture()
+    }
+
+    /// 调试用：DA_SHOT_HOTKEYS="region:keycode:mods;long:keycode:mods"
+    private func applyDebugHotKeys(to hotKeys: ScreenshotHotKeys) {
+        guard let spec = ProcessInfo.processInfo.environment["DA_SHOT_HOTKEYS"] else { return }
+        for part in spec.split(separator: ";") {
+            let fields = part.split(separator: ":")
+            guard fields.count == 3,
+                  let keyCode = UInt32(fields[1]),
+                  let modifiers = UInt32(fields[2]) else { continue }
+            let combo = ScreenshotHotKeyCombo(keyCode: keyCode, modifiers: modifiers)
+            switch fields[0] {
+            case "region": _ = hotKeys.update(kind: .region, combo: combo)
+            case "long": _ = hotKeys.update(kind: .long, combo: combo)
+            default: break
+            }
+        }
+    }
+
+    private func refreshScreenshotMenuTitles() {
+        guard let hotKeys = screenshotHotKeys else { return }
+        regionShotItem?.title = "矩形截屏　\(hotKeys.regionCombo.display)"
+        regionShotItem?.keyEquivalent = ""
+        longShotItem?.title = "滚动长截屏　\(hotKeys.longCombo.display)"
+        longShotItem?.keyEquivalent = ""
+    }
+
+    @objc private func openShortcutSettings() {
+        if shortcutSettingsWindow == nil {
+            let controller = ShortcutSettingsWindowController()
+            controller.onChange = { [weak self] in
+                self?.refreshScreenshotMenuTitles()
+                self?.applyRecordingItemShortcut()
+            }
+            shortcutSettingsWindow = controller
+        }
+        shortcutSettingsWindow?.screenshotHotKeys = screenshotHotKeys
+        shortcutSettingsWindow?.recordingHotKey = screenRecordingHotKey
+        shortcutSettingsWindow?.show()
+    }
+
+    /// 菜单项显示当前录屏快捷键；能原生展示的键走右侧快捷键列。
+    private func applyRecordingItemShortcut() {
+        guard let item = recordMenuItem else { return }
+        let combo = screenRecordingHotKey?.combo ?? ScreenRecordingHotKey.storedCombo
+        if let key = combo.recordingKeyEquivalent {
+            item.title = "录屏"
+            item.keyEquivalent = key
+            item.keyEquivalentModifierMask = combo.menuModifierMask
+        } else {
+            item.title = "录屏　\(combo.display)"
+            item.keyEquivalent = ""
+            item.keyEquivalentModifierMask = []
+        }
+    }
+
+    @objc private func openScreenshotFolder() {
+        screenshot?.openScreenshotFolder()
+    }
+
+    // MARK: - 录屏
+
+    private func setupScreenRecorder() {
+        screenRecorder = ScreenRecorderController(
+            hideBall: { [weak self] in
+                guard let self, !self.hidden else { return }
+                self.window.orderOut(nil)
+            },
+            showBall: { [weak self] in
+                guard let self, !self.hidden else { return }
+                self.window.orderFrontRegardless()
+            }
+        )
+
+        let hotKey = ScreenRecordingHotKey()
+        hotKey.onTrigger = { [weak self] in self?.startScreenRecording() }
+        hotKey.install()
+        screenRecordingHotKey = hotKey
+        applyRecordingItemShortcut()
+
+        // 上次异常退出可能留下临时录屏，启动时清掉超过一小时的残留。
+        RecordingStorage.purgeStaleFiles()
+        screenRecorder.runDebugHooks()
+    }
+
+    @objc private func startScreenRecording() {
+        screenRecorder?.beginRecording()
     }
 
     @objc private func recenterBall() {
