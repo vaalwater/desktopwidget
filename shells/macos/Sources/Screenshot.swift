@@ -200,6 +200,42 @@ enum WindowPicker {
         let cg = ScreenshotGeometry.cgPoint(fromAppKit: point)
         return windows(excludingPID: pid).first { $0.bounds.contains(cg) }
     }
+
+    /// 当前 z 序里紧挨在该窗之上（更靠前）的那一扇，用于 hover 临时提窗后还原。
+    static func windowAbove(_ window: PickerWindow) -> PickerWindow? {
+        let list = windows(excludingPID: getpid())
+        guard let index = list.firstIndex(where: { $0.id == window.id }), index > 0 else { return nil }
+        return list[index - 1]
+    }
+
+    /// 提到所在 app 的最前。AXRaise 只改 z 序、不激活 app，
+    /// 覆盖层在 .screenSaver 层仍压在上面，所以不会打断选择。
+    @discardableResult
+    static func raise(_ window: PickerWindow) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let app = AXUIElementCreateApplication(window.pid)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+              let axWindows = value as? [AXUIElement] else { return false }
+        for ax in axWindows {
+            var posValue: CFTypeRef?
+            var sizeValue: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(ax, kAXPositionAttribute as CFString, &posValue) == .success,
+                  AXUIElementCopyAttributeValue(ax, kAXSizeAttribute as CFString, &sizeValue) == .success,
+                  let pv = posValue, let sv = sizeValue else { continue }
+            var point = CGPoint.zero
+            var size = CGSize.zero
+            guard AXValueGetValue(pv as! AXValue, .cgPoint, &point),
+                  AXValueGetValue(sv as! AXValue, .cgSize, &size) else { continue }
+            if abs(point.x - window.bounds.origin.x) <= 2,
+               abs(point.y - window.bounds.origin.y) <= 2,
+               abs(size.width - window.bounds.width) <= 2,
+               abs(size.height - window.bounds.height) <= 2 {
+                return AXUIElementPerformAction(ax, kAXRaiseAction as CFString) == .success
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - 选区覆盖窗
@@ -268,6 +304,9 @@ final class ScreenshotSelectionOverlay {
     private var dragOrigin: NSPoint?
     private var hovered: PickerWindow?
     private var pickedWindow: PickerWindow?
+    /// hover 时被临时提到最前的窗口，以及它原本上面那一扇（离开时还原）。
+    private var raisedWindow: PickerWindow?
+    private var raisedRestore: PickerWindow?
     private var windowDragOrigin: NSPoint?
     /// 已选窗，且本轮按下落在该窗内（区分「刚点选窗体」与「对已选窗体操作」）。
     private var windowArmed = false
@@ -443,7 +482,22 @@ final class ScreenshotSelectionOverlay {
         let picked = WindowPicker.window(at: point, excludingPID: getpid())
         if picked?.id != hovered?.id {
             hovered = picked
+            syncRaisedWindow(picked)
             refresh()
+        }
+    }
+
+    /// hover 到哪个窗就把它临时提到最前，鼠标移开（或换到别的窗）时还原原 z 序。
+    private func syncRaisedWindow(_ target: PickerWindow?) {
+        if raisedWindow?.id == target?.id { return }
+        if let back = raisedRestore { WindowPicker.raise(back) }
+        raisedWindow = nil
+        raisedRestore = nil
+        guard let target, target.id != pickedWindow?.id else { return }
+        let above = WindowPicker.windowAbove(target)
+        if WindowPicker.raise(target) {
+            raisedWindow = target
+            raisedRestore = above
         }
     }
 
@@ -461,6 +515,7 @@ final class ScreenshotSelectionOverlay {
     }
 
     private func closeOverlays() {
+        if pickedWindow?.id != raisedWindow?.id { syncRaisedWindow(nil) }
         for monitor in mouseMonitors { NSEvent.removeMonitor(monitor) }
         mouseMonitors.removeAll()
         for window in windows { window.orderOut(nil) }
@@ -1576,6 +1631,8 @@ private final class ScreenshotActionPipe {
     private var monitors: [Any] = []
     private var heldKeyCode: UInt16?
     private var heldScroll: ScreenshotRegionFrame.Action?
+    /// Esc 的即时回调：扫描线程靠它立刻收手，不必等队列被轮询到。
+    var onEscape: (() -> Void)?
 
     func post(_ action: ScreenshotRegionFrame.Action) {
         lock.lock()
@@ -1644,7 +1701,8 @@ private final class ScreenshotActionPipe {
     @discardableResult
     private func handleKeyDown(_ event: NSEvent) -> Bool {
         if event.keyCode == 53 {
-            post(.finish)  // Esc：直接结束并生成
+            onEscape?()    // 先置停止位：引擎每 90ms 就会看到，不用等这一步的队列
+            post(.finish)  // Esc：结束并生成
             return true
         }
         guard let scroll = Self.scrollAction(for: event.keyCode),
@@ -1713,6 +1771,21 @@ final class LongScreenshotRunner {
     /// 框选区域在窗口内的位置（窗口点坐标，左上原点）；整窗截屏时为 nil
     private let cropSourceRect: CGRect?
     private var cancelled = false
+    /// Esc 置位后扫描线程立即退出；与动作队列解耦，避免"按了没反应"。
+    private let stopFlagLock = NSLock()
+    private var stopFlag = false
+
+    private func requestStop() {
+        stopFlagLock.lock()
+        stopFlag = true
+        stopFlagLock.unlock()
+    }
+
+    private var stopRequested: Bool {
+        stopFlagLock.lock()
+        defer { stopFlagLock.unlock() }
+        return stopFlag
+    }
     private let actionPipe = ScreenshotActionPipe()
     private var regionFrame: ScreenshotRegionFrame?
 
@@ -1759,6 +1832,7 @@ final class LongScreenshotRunner {
 
     func run(completion: @escaping (Outcome) -> Void) {
         // 键盘监听必须在主线程安装，运行期再卸掉。
+        actionPipe.onEscape = { [weak self] in self?.requestStop() }
         actionPipe.installKeyboard()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -1853,7 +1927,7 @@ final class LongScreenshotRunner {
                 },
                 shouldStop: { [weak self] in
                     guard let self else { return true }
-                    if self.cancelled { return true }
+                    if self.cancelled || self.stopRequested { return true }
                     if let action = self.actionPipe.takeNow(),
                        action == .finish || action == .cancel {
                         return true
@@ -2016,7 +2090,7 @@ final class LongScreenshotRunner {
         }
 
         while !ended {
-            if cancelled { ended = true; break }
+            if cancelled || stopRequested { ended = true; break }
 
             if autoSteps > 0 {
                 // autoDx/autoDy 就是期望的图像位移（负数 = 页面向下/向左）
@@ -2956,8 +3030,8 @@ final class ScreenshotHUD {
         titleLabel.textColor = .labelColor
         effect.addSubview(titleLabel)
 
-        detailLabel = NSTextField(labelWithString: "方向键/按钮滚动 · 松手暂停 · Esc 完成")
-        detailLabel.frame = NSRect(x: 20, y: 34, width: 240, height: 16)
+        detailLabel = NSTextField(labelWithString: "截屏中请不要操作该窗口 · Esc 结束")
+        detailLabel.frame = NSRect(x: 20, y: 34, width: 250, height: 16)
         detailLabel.font = .systemFont(ofSize: 11)
         detailLabel.textColor = .secondaryLabelColor
         effect.addSubview(detailLabel)
