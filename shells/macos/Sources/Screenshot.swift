@@ -3140,21 +3140,81 @@ enum ScreenshotStorage {
 
 // MARK: - 标注画布
 
-final class ScreenshotAnnotationCanvas: NSView, NSTextFieldDelegate {
+/// 标注（画笔 / 文字 / 方框 / 圆）的数据与画法抽在这里：
+/// 截图预览和手动拼接的「摆放画布」共用同一份，保证两边画出来一模一样。
+struct ScreenshotAnnotation {
     enum Tool: Int {
         case rectangle, ellipse, pen, text
     }
 
-    struct Annotation {
-        var tool: Tool
-        var start: CGPoint
-        var end: CGPoint
-        var points: [CGPoint]
-        var text: String
-        var color: NSColor
-        var lineWidth: CGFloat
-        var fontSize: CGFloat
+    var tool: Tool
+    var start: CGPoint
+    var end: CGPoint
+    var points: [CGPoint]
+    var text: String
+    var color: NSColor
+    var lineWidth: CGFloat
+    var fontSize: CGFloat
+
+    /// 坐标是"图像像素 / 左上原点"，scale 是显示缩放
+    func draw(scale: CGFloat) {
+        color.setStroke()
+        color.setFill()
+
+        switch tool {
+        case .rectangle:
+            let path = NSBezierPath(rect: scaledRect(scale: scale))
+            path.lineWidth = max(1, lineWidth * scale)
+            path.stroke()
+
+        case .ellipse:
+            let path = NSBezierPath(ovalIn: scaledRect(scale: scale))
+            path.lineWidth = max(1, lineWidth * scale)
+            path.stroke()
+
+        case .pen:
+            guard points.count > 1 else { return }
+            let path = NSBezierPath()
+            path.move(to: CGPoint(x: points[0].x * scale, y: points[0].y * scale))
+            for point in points.dropFirst() {
+                path.line(to: CGPoint(x: point.x * scale, y: point.y * scale))
+            }
+            path.lineWidth = max(1, lineWidth * scale)
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.stroke()
+
+        case .text:
+            guard !text.isEmpty else { return }
+            let font = NSFont.systemFont(ofSize: max(2, fontSize * scale), weight: .semibold)
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
+            shadow.shadowBlurRadius = 3 * scale
+            shadow.shadowOffset = NSSize(width: 0, height: -1 * scale)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color,
+                .shadow: shadow,
+            ]
+            (text as NSString).draw(
+                at: NSPoint(x: start.x * scale, y: start.y * scale),
+                withAttributes: attrs
+            )
+        }
     }
+
+    private func scaledRect(scale: CGFloat) -> NSRect {
+        let minX = min(start.x, end.x) * scale
+        let minY = min(start.y, end.y) * scale
+        let width = abs(end.x - start.x) * scale
+        let height = abs(end.y - start.y) * scale
+        return NSRect(x: minX, y: minY, width: width, height: height)
+    }
+}
+
+final class ScreenshotAnnotationCanvas: NSView, NSTextFieldDelegate {
+    typealias Tool = ScreenshotAnnotation.Tool
+    typealias Annotation = ScreenshotAnnotation
 
     let image: NSImage
     let pixelWidth: CGFloat
@@ -3209,72 +3269,11 @@ final class ScreenshotAnnotationCanvas: NSView, NSTextFieldDelegate {
         ))
 
         for annotation in annotations {
-            drawAnnotation(annotation, scale: displayScale)
+            annotation.draw(scale: displayScale)
         }
         if let draft {
-            drawAnnotation(draft, scale: displayScale)
+            draft.draw(scale: displayScale)
         }
-    }
-
-    private func drawAnnotation(_ annotation: Annotation, scale: CGFloat) {
-        annotation.color.setStroke()
-        annotation.color.setFill()
-
-        switch annotation.tool {
-        case .rectangle:
-            let rect = scaledRect(annotation, scale: scale)
-            let path = NSBezierPath(rect: rect)
-            path.lineWidth = max(1, annotation.lineWidth * scale)
-            path.stroke()
-
-        case .ellipse:
-            let rect = scaledRect(annotation, scale: scale)
-            let path = NSBezierPath(ovalIn: rect)
-            path.lineWidth = max(1, annotation.lineWidth * scale)
-            path.stroke()
-
-        case .pen:
-            guard annotation.points.count > 1 else { return }
-            let path = NSBezierPath()
-            path.move(to: CGPoint(
-                x: annotation.points[0].x * scale,
-                y: annotation.points[0].y * scale
-            ))
-            for point in annotation.points.dropFirst() {
-                path.line(to: CGPoint(x: point.x * scale, y: point.y * scale))
-            }
-            path.lineWidth = max(1, annotation.lineWidth * scale)
-            path.lineCapStyle = .round
-            path.stroke()
-
-        case .text:
-            guard !annotation.text.isEmpty else { return }
-            let font = NSFont.systemFont(ofSize: max(2, annotation.fontSize * scale), weight: .semibold)
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
-            shadow.shadowBlurRadius = 3 * scale
-            shadow.shadowOffset = NSSize(width: 0, height: -1 * scale)
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: annotation.color,
-                .shadow: shadow,
-            ]
-            (annotation.text as NSString).draw(
-                at: NSPoint(
-                    x: annotation.start.x * scale,
-                    y: annotation.start.y * scale
-                ),
-                withAttributes: attrs
-            )
-        }
-    }
-
-    private func scaledRect(_ annotation: Annotation, scale: CGFloat) -> NSRect {
-        let minX = min(annotation.start.x, annotation.end.x) * scale
-        let minY = min(annotation.start.y, annotation.end.y) * scale
-        let width = abs(annotation.end.x - annotation.start.x) * scale
-        let height = abs(annotation.end.y - annotation.start.y) * scale
-        return NSRect(x: minX, y: minY, width: width, height: height)
     }
 
     // MARK: 鼠标
@@ -3488,7 +3487,7 @@ final class ScreenshotAnnotationCanvas: NSView, NSTextFieldDelegate {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = flipped
         for annotation in annotations {
-            drawAnnotation(annotation, scale: 1)
+            annotation.draw(scale: 1)
         }
         NSGraphicsContext.restoreGraphicsState()
         context.cgContext.restoreGState()

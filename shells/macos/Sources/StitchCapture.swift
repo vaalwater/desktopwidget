@@ -244,6 +244,34 @@ final class StitchSegment {
         return ctx.makeImage()
     }
 
+    /// 删掉某一块（检视窗"删除块"用）。中间块删掉不影响后面块的绝对偏移。
+    @discardableResult
+    func remove(at index: Int) -> StitchFrame? {
+        guard frames.indices.contains(index) else { return nil }
+        thumbnailDirty = true
+        return frames.remove(at: index)
+    }
+
+    /// 在给定区域里挑一块"百分之百有内容"的样本（和某一帧的交集里取最大的一块）。
+    /// 定位中心时拿它做配准：斜纹空档是不透明但没内容的，混进去会把对位带偏。
+    func coveredSubrect(of rect: CGRect) -> CGRect? {
+        var best = CGRect.null
+        for frame in frames {
+            let f = CGRect(
+                x: frame.offset.x, y: frame.offset.y,
+                width: CGFloat(frame.image.width), height: CGFloat(frame.image.height)
+            )
+            let inter = f.intersection(rect)
+            guard inter.width >= 1, inter.height >= 1 else { continue }
+            if best.isNull || inter.width * inter.height > best.width * best.height {
+                best = inter
+            }
+        }
+        guard !best.isNull, best.width >= 24, best.height >= 24 else { return nil }
+        let snapped = best.integral
+        return (snapped.width >= 24 && snapped.height >= 24) ? snapped : nil
+    }
+
     /// 最新一块在段内图里的位置（视图坐标，原点左下），检视窗用它画虚线框。
     func latestFrameRectInContent() -> CGRect? {
         guard let frame = frames.last else { return nil }
@@ -314,6 +342,24 @@ final class StitchSession {
             segments.removeLast()
         }
         return true
+    }
+
+    /// 多段合并成一张（每段一张整图，按段顺序纵向摞），返回每段的顶边 y（像素，左上原点）。
+    /// 摆放画布只负责"摆"，段内按自己的真实偏移拼好，不做跨段自动合边。
+    func composeAll() -> (images: [CGImage], tops: [CGFloat])? {
+        var images: [CGImage] = []
+        for segment in segments {
+            guard let image = segment.compose() else { return nil }
+            images.append(image)
+        }
+        guard !images.isEmpty else { return nil }
+        var tops: [CGFloat] = []
+        var y: CGFloat = 0
+        for image in images {
+            tops.append(y)
+            y += CGFloat(image.height)
+        }
+        return (images, tops)
     }
 }
 
@@ -386,6 +432,16 @@ final class StitchCameraController {
     private var ghostLock: (axis: Int, sign: CGFloat)?
     /// 上一次快门的配准结果，供状态栏/检视窗展示
     private var lastMatch: StitchMatch?
+
+    /// 拖动过程中的"现在按快门能不能成"实时判断
+    struct LiveCheck {
+        var ok: Bool
+        var text: String
+    }
+
+    private(set) var liveCheck: LiveCheck?
+    private var liveMisses = 0
+    private var liveTimer: Timer?
 
     /// 鬼影取哪一截内容：默认取上一张的边缘一条；
     /// "中心"功能可以让用户从缩略图里指定一块（内容不在边上时靠这个）
@@ -465,6 +521,7 @@ final class StitchCameraController {
     // MARK: 生命周期
 
     func show() {
+        startLiveProbe()
         relayout()
         refreshStatus()
         panel.orderFrontRegardless()
@@ -484,6 +541,8 @@ final class StitchCameraController {
         closed = true
         flashTimer?.invalidate()
         flashTimer = nil
+        liveTimer?.invalidate()
+        liveTimer = nil
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let dragMonitor { NSEvent.removeMonitor(dragMonitor) }
@@ -991,9 +1050,31 @@ final class StitchCameraController {
         }
         let scale = CGFloat(full.width) / max(target.bounds.width, 1)
         captureScale = scale
+
+        // 用户说"对上了"不算数，还得验：只取"实心"那块做样本（斜纹空档不参与），
+        // 和当前画面同一位置比，位移应当接近 0。差得远就拦住并说清往哪挪。
+        var snap = CGPoint.zero
+        var verified = false
+        if let sample = session.current.coveredSubrect(of: rect),
+           let picked = cropFromCanvas(sample),
+           let currentSample = cropped.cropping(to: CGRect(
+               x: sample.minX - rect.minX, y: sample.minY - rect.minY,
+               width: sample.width, height: sample.height
+           )) {
+            let check = verifyCenterAlign(picked: picked, current: currentSample)
+            guard check.ok else {
+                showHint(check.message ?? "这块内容对不上 · 挪一点再按")
+                view.needsDisplay = true
+                return
+            }
+            snap = CGPoint(x: check.dx, y: check.dy)
+            verified = true
+        }
+
         // 位置由用户的对齐给出：这块鬼影就来自画布的这个位置，所以当前这一屏
-        // 的真实位置就是它。这是"内容定位"，不是"猜位移"。
-        session.current.append(StitchFrame(image: cropped, offset: rect.origin, frameRect: frameScreen))
+        // 的真实位置就是它（再减掉验证出来的那一点偏差，等于吸附校准）。
+        let landed = CGPoint(x: rect.origin.x - snap.x, y: rect.origin.y - snap.y)
+        session.current.append(StitchFrame(image: cropped, offset: landed, frameRect: frameScreen))
         lastShotFrame = frameScreen
         contentDragTotal = .zero
         contentDragStart = nil
@@ -1015,6 +1096,8 @@ final class StitchCameraController {
                 format: "已对齐 · 这块有 %.0f%% 是空档，已用有内容的部分对位",
                 (1 - covered) * 100
             ))
+        } else if verified && hypot(snap.x, snap.y) >= 2 {
+            showHint(String(format: "已对齐 · 吸附校准了 %.0f px", hypot(snap.x, snap.y)))
         } else {
             showHint("已对齐 · 这一块按你选的位置落下")
         }
@@ -1171,6 +1254,8 @@ final class StitchCameraController {
         pickedGhost = nil
         pickCanvas = nil
         lastGhostDest = nil
+        liveCheck = nil
+        liveMisses = 0
         if let last = session.current.last {
             ghost = StitchCameraController.grayscale(last.image)
             lastShotFrame = last.frameRect == .zero ? frameScreen : last.frameRect
@@ -1890,27 +1975,58 @@ final class StitchCameraController {
         let latest = session.current.frames.count > 1
             ? session.current.latestFrameRectInContent()
             : nil
+        let bounds = session.current.contentBounds
+        let blocks = session.current.frames.map { frame in
+            CGRect(
+                x: frame.offset.x - bounds.minX,
+                y: bounds.height - (frame.offset.y - bounds.minY) - CGFloat(frame.image.height),
+                width: CGFloat(frame.image.width), height: CGFloat(frame.image.height)
+            )
+        }
         StitchInspector.show(
             image: composed,
             latest: latest,
-            title: "第 \(session.current.index)/\(session.segmentCount) 段 · 已拼 \(session.current.frames.count) 块"
+            title: "第 \(session.current.index)/\(session.segmentCount) 段 · 已拼 \(session.current.frames.count) 块",
+            blocks: blocks,
+            onDelete: { [weak self] index in
+                self?.retakeFrame(at: index)
+            }
         )
     }
 
     func complete() {
-        if session.totalFrames <= 1 {
-            let alert = NSAlert()
-            alert.messageText = "仅一张，已取消拼接"
-            alert.informativeText = "多拍几块再点完成，或者直接用矩形截屏。"
-            alert.runModal()
-            finish(nil)
+        guard session.totalFrames > 0 else {
+            showHint("先拍一张再完成")
             return
         }
+        if session.totalFrames == 1 && session.segmentCount == 1 {
+            showHint("只有一张 · 再拍一块才能拼（或直接矩形截屏）")
+            return
+        }
+        // 相机框先收掉：接着要么出图，要么进摆放画布，别让它一直压着画面
+        hideCameraUIForExport()
+
+        if session.segmentCount > 1 {
+            guard let all = session.composeAll() else {
+                finish(nil)
+                return
+            }
+            StitchArrange.present(images: all.images) { [weak self] image in
+                guard let self else { return }
+                if let image {
+                    self.finish(image)
+                } else {
+                    // 摆放里点了取消：把相机框放回来继续拍
+                    self.showCameraUIAfterExport()
+                }
+            }
+            return
+        }
+
         guard let composed = session.current.compose() else {
             finish(nil)
             return
         }
-        // M1 只输出当前段；多段编排在 M8 接进来
         finish(NSImage(cgImage: composed, size: NSSize(
             width: composed.width, height: composed.height
         )))
@@ -1973,6 +2089,212 @@ final class StitchCameraController {
         (ghost != nil, lastShotFrame ?? .zero)
     }
 
+    // MARK: 落块前校验 / 实时判断 / 删块 / 收框
+
+    struct CenterAlignCheck {
+        var ok: Bool
+        var dx: CGFloat
+        var dy: CGFloat
+        var confidence: Double
+        var message: String?
+    }
+
+    /// 用户说"内容对上了"之后还得验一遍：拿选中那块和当前画面同一位置比，
+    /// 真对上了位移应当接近 0。差得远就拦住，别把歪的块装进去。
+    func verifyCenterAlign(picked: CGImage, current: CGImage) -> CenterAlignCheck {
+        guard let match = StitchRegister.match(previous: picked, current: current, prior: .none) else {
+            return CenterAlignCheck(ok: false, dx: 0, dy: 0, confidence: 0,
+                                    message: "这块内容对不上 · 把鬼影压到内容上再按")
+        }
+        let dist = (match.dx * match.dx + match.dy * match.dy).squareRoot()
+        // 纯色/空白块本来就没法配准：放行，让用户自己判断
+        if StitchRegister.lowInformation(current) {
+            return CenterAlignCheck(ok: true, dx: CGFloat(match.dx), dy: CGFloat(match.dy),
+                                    confidence: match.confidence, message: nil)
+        }
+        if match.confidence < 0.45 {
+            return CenterAlignCheck(ok: false, dx: CGFloat(match.dx), dy: CGFloat(match.dy),
+                                    confidence: match.confidence,
+                                    message: "这块内容看不清 · 让鬼影和内容对得更实一点")
+        }
+        if dist > 10 {
+            let sideX = match.dx > 0 ? "往左" : "往右"
+            let sideY = match.dy > 0 ? "往上" : "往下"
+            return CenterAlignCheck(
+                ok: false, dx: CGFloat(match.dx), dy: CGFloat(match.dy), confidence: match.confidence,
+                message: String(format: "还差 %.0f px：%@、%@ 挪一点再按", dist, sideX, sideY)
+            )
+        }
+        return CenterAlignCheck(ok: true, dx: CGFloat(match.dx), dy: CGFloat(match.dy),
+                                confidence: match.confidence, message: nil)
+    }
+
+    /// 拖动时每 0.2s 猜一次"这一块按下去配得上吗"，只读抓帧、不改任何状态。
+    /// 面板一直压在同一窗口上，所以这里拍到的是窗口本身的像素。
+    func startLiveProbe() {
+        guard liveTimer == nil else { return }
+        // 必须挂 .common：鼠标拖动期间主 runloop 在 eventTracking mode，
+        // scheduledTimer 只会进 default mode，一帧都不走。
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+            self?.probeLive()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        liveTimer = timer
+        probeLive()
+    }
+
+    /// 角标只跟鬼影同生同灭：有内容在动就确保判断在跑，但绝不"停手就收"。
+    func bumpLiveProbe() {
+        startLiveProbe()
+    }
+
+    func stopLiveProbe() {
+        liveTimer?.invalidate()
+        liveTimer = nil
+        if liveCheck != nil {
+            liveCheck = nil
+            view.needsDisplay = true
+        }
+    }
+
+    /// 只看鬼影那一条：鬼影图在这条位置上的像素 vs 实时画面同一位置的像素。
+    /// 拿整屏跟上一张比量的是"这一屏变了多少"，鬼影对上了反而分数低。
+    private func probeGhostBand(current: CGImage) -> (ok: Bool, percent: Double, distance: Double)? {
+        // 没有鬼影要画 = 相对位移已经归零，内容正好对上就是 100%
+        guard let layout = ghostLayout() else { return (true, 100, 0) }
+        let frame = frameInWindow
+        let band = layout.dest.intersection(frame)
+        guard band.width >= 32, band.height >= 24,
+              layout.dest.width > 1, layout.dest.height > 1 else { return nil }
+
+        let imageH = CGFloat(layout.image.height)
+        let kx = layout.source.width / layout.dest.width
+        let ky = layout.source.height / layout.dest.height
+        let topInset = layout.dest.maxY - band.maxY
+        let leftInset = band.minX - layout.dest.minX
+        let srcX = layout.source.minX + leftInset * kx
+        let srcTopBottom = layout.source.maxY - topInset * ky
+        let srcW = band.width * kx
+        let srcH = band.height * ky
+        let srcTopLeftY = imageH - srcTopBottom
+        guard srcW >= 32, srcH >= 24,
+              let template = layout.image.cropping(to: CGRect(
+                  x: srcX, y: srcTopLeftY, width: srcW, height: srcH
+              )) else { return nil }
+
+        let sx = CGFloat(current.width) / max(frame.width, 1)
+        let sy = CGFloat(current.height) / max(frame.height, 1)
+        let crop = CGRect(
+            x: (band.minX - frame.minX) * sx,
+            y: (frame.maxY - band.maxY) * sy,
+            width: band.width * sx,
+            height: band.height * sy
+        )
+        guard let sample = current.cropping(to: crop.integral) else { return nil }
+
+        guard let match = StitchRegister.match(previous: template, current: sample, prior: .none) else {
+            return (false, 0, 999)
+        }
+        let dist = (match.dx * match.dx + match.dy * match.dy).squareRoot()
+        let percent = max(0, min(100, (1 - dist / 64) * 100))
+        let ok = match.confidence >= 0.45 && dist <= 6
+        return (ok, percent, dist)
+    }
+
+    private func probeLive() {
+        guard !closed else { return }
+        // 有鬼影就有角标，没鬼影立刻收掉。注意不能要求 ghostLayout() 非空：
+        // 对上之后相对位移归零，边缘鬼影本来就不画了，绿色 100% 得留着。
+        guard ghost != nil, session.current.last != nil else {
+            if liveCheck != nil {
+                liveCheck = nil
+                view.needsDisplay = true
+            }
+            return
+        }
+        guard let full = StitchWindowCapture.window(target.id),
+              let cropped = StitchWindowCapture.crop(
+                full, windowBounds: target.bounds, screenRect: frameScreen
+              ) else { return }
+
+        if centerMode == .picking {
+            guard let rect = currentPickComposedRect(),
+                  let sample = session.current.coveredSubrect(of: rect),
+                  let picked = cropFromCanvas(sample),
+                  let currentSample = cropped.cropping(to: CGRect(
+                      x: sample.minX - rect.minX, y: sample.minY - rect.minY,
+                      width: min(sample.width, CGFloat(cropped.width)),
+                      height: min(sample.height, CGFloat(cropped.height))
+                  )) else {
+                liveCheck = LiveCheck(ok: false, text: "这块没什么内容可对")
+                view.needsDisplay = true
+                return
+            }
+            let check = verifyCenterAlign(picked: picked, current: currentSample)
+            let dist = (check.dx * check.dx + check.dy * check.dy).squareRoot()
+            liveCheck = check.ok
+                ? LiveCheck(ok: true, text: String(format: "已对上 · 偏 %.0f px，可以按", dist))
+                : LiveCheck(ok: false, text: check.message ?? "对不上")
+        } else {
+            guard let probe = probeGhostBand(current: cropped) else {
+                // 这一帧算不出来：留着上次结论别闪；连着多次都不行才换成"等待"
+                liveMisses += 1
+                if liveMisses >= 5 {
+                    liveCheck = LiveCheck(ok: false, text: "等待画面…")
+                    view.needsDisplay = true
+                }
+                return
+            }
+            liveMisses = 0
+            if probe.ok {
+                liveCheck = LiveCheck(
+                    ok: true, text: String(format: "鬼影对齐 %.0f%% · 可以按", probe.percent)
+                )
+            } else if probe.distance >= 999 {
+                liveCheck = LiveCheck(ok: false, text: "鬼影没对上 · 把那条内容挪到鬼影下面")
+            } else {
+                liveCheck = LiveCheck(
+                    ok: false,
+                    text: String(format: "鬼影对齐 %.0f%% · 还差 %.0f px", probe.percent, probe.distance)
+                )
+            }
+        }
+        view.needsDisplay = true
+    }
+
+    /// 检视窗里点某一块 = 删掉重拍：撤掉这一块，收干净基准，让用户重新定中心。
+    func retakeFrame(at index: Int) {
+        guard session.current.frames.indices.contains(index),
+              session.current.remove(at: index) != nil else { return }
+        pickCanvas = nil
+        StitchInspector.close()
+        resetShotBaseline()
+        if session.current.isEmpty {
+            ghost = nil
+            lastShotFrame = frameScreen
+            showHint("这一段清空了 · 重新框一块开始拍")
+        } else {
+            showHint("已删除这一块 · 请重新校对中心：把页面拖到鬼影重合，再点「已对齐」")
+            beginCenterPick()
+        }
+        refreshStatus()
+        view.needsDisplay = true
+    }
+
+    /// 导出前把取景框收掉（保留控制器，导出还要用它）
+    private func hideCameraUIForExport() {
+        stopLiveProbe()
+        panel.orderOut(nil)
+    }
+
+    private func showCameraUIAfterExport() {
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        panel.makeFirstResponder(view)
+        startLiveProbe()
+        view.needsDisplay = true
+    }
+
     // MARK: 状态文案
 
     func refreshStatus() {
@@ -2027,7 +2349,10 @@ final class StitchCameraController {
         ) { [weak self] event in
             let type = event.type
             let point = NSEvent.mouseLocation
-            DispatchQueue.main.async { self?.handleContentDrag(type: type, point: point) }
+            DispatchQueue.main.async {
+                self?.handleContentDrag(type: type, point: point)
+                self?.bumpLiveProbe()
+            }
         }
 
         // 页面缩放是做不到的：抓到用户在缩放（⌘+滚轮 / 捏合）就把这句话说清楚，
@@ -2035,7 +2360,10 @@ final class StitchCameraController {
         zoomMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.scrollWheel, .magnify]
         ) { [weak self] event in
-            guard let self, self.isZoomAttempt(event) else { return }
+            guard let self else { return }
+            // 滚动页面也算"内容在动"：这条路径上没有 leftMouseDown，得单独刷
+            DispatchQueue.main.async { self.bumpLiveProbe() }
+            guard self.isZoomAttempt(event) else { return }
             DispatchQueue.main.async { self.noteZoomAttempt() }
         }
     }
@@ -2187,6 +2515,7 @@ final class StitchCameraView: NSView {
         drawGhost(controller)
         drawStatus(controller)
         drawBoard(controller)
+        drawLiveBadge(controller)
         if controller.isFlashing {
             NSColor.white.withAlphaComponent(0.08).setFill()
             controller.frameInWindow.fill()
@@ -2219,7 +2548,11 @@ final class StitchCameraView: NSView {
         )
         NSGraphicsContext.restoreGraphicsState()
 
-        NSColor.white.withAlphaComponent(0.7).setStroke()
+        if controller.liveCheck?.ok == true {
+            NSColor.systemGreen.withAlphaComponent(0.95).setStroke()
+        } else {
+            NSColor.white.withAlphaComponent(0.7).setStroke()
+        }
         let edge = NSBezierPath(rect: layout.dest.intersection(controller.frameInWindow))
         edge.lineWidth = 1
         edge.stroke()
@@ -2238,6 +2571,39 @@ final class StitchCameraView: NSView {
         guide.stroke()
 
         drawGhostLock(controller)
+    }
+
+    /// 拖动中的实时判断："现在按下去能不能成"，对上了就变绿
+    private func drawLiveBadge(_ controller: StitchCameraController) {
+        guard let live = controller.liveCheck else { return }
+        let frame = controller.frameInWindow
+        let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        let text = live.text as NSString
+        let size = text.size(withAttributes: [.font: font])
+        var box = NSRect(
+            x: frame.minX + 10, y: frame.maxY - size.height - 16,
+            width: size.width + 16, height: size.height + 8
+        )
+        if box.maxX > frame.maxX - 8 { box.size.width = frame.maxX - 8 - box.minX }
+        (live.ok
+            ? NSColor.systemGreen.withAlphaComponent(0.9)
+            : NSColor.black.withAlphaComponent(0.62)).setFill()
+        NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5).fill()
+        text.draw(
+            at: NSPoint(x: box.minX + 8, y: box.minY + 4),
+            withAttributes: [.font: font, .foregroundColor: NSColor.white]
+        )
+
+        // 普通拼接：对上了给快门套个绿环，等于"可以按了"
+        guard live.ok, controller.centerMode == .off else { return }
+        let buttons = StitchCameraController.buttonRects(in: controller.boardInWindow)
+        guard buttons.count > 1 else { return }
+        let ring = NSBezierPath(
+            roundedRect: buttons[1].insetBy(dx: -3, dy: -3), xRadius: 8, yRadius: 8
+        )
+        ring.lineWidth = 2
+        NSColor.systemGreen.withAlphaComponent(0.95).setStroke()
+        ring.stroke()
     }
 
     /// 鬼影角上的小锁：钉住 / 解锁
@@ -2572,6 +2938,26 @@ final class StitchCameraView: NSView {
             )
         }
 
+        // 段数直接挂在"分段"按钮右上角：一眼看出攒了几段
+        let segments = controller.sessionForDisplay.segmentCount
+        if segments > 1, rects.count > 2 {
+            let font = NSFont.systemFont(ofSize: 10, weight: .bold)
+            let text = "\(segments)" as NSString
+            let size = text.size(withAttributes: [.font: font])
+            let side = max(size.width + 8, 14)
+            let badge = NSRect(
+                x: rects[2].maxX - side * 0.35,
+                y: rects[2].maxY - side * 0.65,
+                width: side, height: side
+            )
+            NSColor.systemTeal.withAlphaComponent(0.95).setFill()
+            NSBezierPath(ovalIn: badge).fill()
+            text.draw(
+                at: NSPoint(x: badge.midX - size.width / 2, y: badge.midY - size.height / 2),
+                withAttributes: [.font: font, .foregroundColor: NSColor.white]
+            )
+        }
+
         drawThumbnail(controller)
     }
 
@@ -2749,6 +3135,11 @@ final class StitchCameraView: NSView {
         controller.continueDrag(to: NSEvent.mouseLocation)
     }
 
+    override func scrollWheel(with event: NSEvent) {
+        // 指针压在我们窗口上时全局监听收不到这条：本地补一下对角标的刷新
+        controller?.bumpLiveProbe()
+    }
+
     override func mouseUp(with event: NSEvent) {
         guard let controller else { return }
         if controller.centerMode == .picking {
@@ -2771,6 +3162,7 @@ final class StitchCameraView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard let controller else { return }
+        controller.bumpLiveProbe()
         let point = convert(event.locationInWindow, from: nil)
         if controller.centerMode == .picking {
             // 三角区只看框内；框外的悬停一律清掉，免得预览乱跳
@@ -2802,9 +3194,14 @@ final class StitchCameraView: NSView {
 enum StitchInspector {
     private static var panel: StitchInspectorPanel?
 
-    static func show(image: CGImage, latest: CGRect?, title: String) {
+    static func show(
+        image: CGImage, latest: CGRect?, title: String,
+        blocks: [CGRect] = [], onDelete: ((Int) -> Void)? = nil
+    ) {
         panel?.close()
-        let next = StitchInspectorPanel(image: image, latest: latest, title: title)
+        let next = StitchInspectorPanel(
+            image: image, latest: latest, title: title, blocks: blocks, onDelete: onDelete
+        )
         panel = next
         next.show()
     }
@@ -2853,8 +3250,17 @@ final class StitchInspectorPanel: NSObject {
     private var zoomBar: NSView?
     private var zoomButtons: [NSButton] = []
 
-    init(image: CGImage, latest: CGRect?, title: String) {
+    private var deleteButton: NSButton?
+    private var onDelete: ((Int) -> Void)?
+    private var view: StitchInspectorView!
+    private var baseTitle: String = "拼接结果"
+
+    init(
+        image: CGImage, latest: CGRect?, title: String,
+        blocks: [CGRect] = [], onDelete: ((Int) -> Void)? = nil
+    ) {
         imageSize = NSSize(width: CGFloat(image.width), height: CGFloat(image.height))
+        self.onDelete = onDelete
         let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 800)
         let barHeight: CGFloat = 36
         // 弹出来别占满屏：图再大也只给屏幕的 72%（上限 1180×780），其余靠缩放看
@@ -2886,6 +3292,11 @@ final class StitchInspectorPanel: NSObject {
         let view = StitchInspectorView(frame: NSRect(origin: .zero, size: imageSize))
         view.image = image
         view.latest = latest
+        view.blocks = blocks
+        view.onDeleteBlock = { [weak self] index in
+            self?.onDelete?(index)
+        }
+        self.view = view
         scroll.documentView = view
 
         let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
@@ -2941,7 +3352,20 @@ final class StitchInspectorPanel: NSObject {
             zoomButtons.append(button)
         }
 
+        // 删除块：开了以后点哪块删哪块，删完要求重新定中心
+        let delete = NSButton(title: "删除块", target: self, action: #selector(toggleDelete(_:)))
+        delete.bezelStyle = .rounded
+        delete.controlSize = .small
+        delete.setButtonType(.toggle)
+        delete.font = NSFont.systemFont(ofSize: 12)
+        delete.translatesAutoresizingMaskIntoConstraints = false
+        delete.widthAnchor.constraint(equalToConstant: 74).isActive = true
+        bar.addSubview(delete)
+        deleteButton = delete
+
         NSLayoutConstraint.activate([
+            delete.trailingAnchor.constraint(equalTo: stack.leadingAnchor, constant: -8),
+            delete.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
             label.widthAnchor.constraint(greaterThanOrEqualToConstant: 46),
             label.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
             label.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
@@ -2978,7 +3402,8 @@ final class StitchInspectorPanel: NSObject {
             self?.recomputeFit()
         }
 
-        window.title = title + " · 已拼 \(image.width)×\(image.height)px"
+        baseTitle = title + " · 已拼 \(image.width)×\(image.height)px"
+        window.title = baseTitle
         window.contentView = container
         window.isReleasedWhenClosed = false
         // 工具条按钮组本身约 240pt 宽，加倍率文字和边距约 320。
@@ -3118,6 +3543,22 @@ final class StitchInspectorPanel: NSObject {
         updateLabel()
     }
 
+    @objc private func toggleDelete(_ sender: NSButton) {
+        let on = sender.state == .on
+        view.deleteMode = on
+        if on {
+            window.title = "删块模式 · 点一下要删掉的那块 · 删完要重新定位中心"
+            if let label = zoomLabel {
+                label.stringValue = "删除模式 · 删完要重新定位中心"
+            }
+            NSCursor.crosshair.set()
+        } else {
+            window.title = baseTitle
+            updateLabel()
+            NSCursor.arrow.set()
+        }
+    }
+
     @objc private func zoomIn(_ sender: Any?) { setScale(scroll.magnification * 1.4) }
     @objc private func zoomOut(_ sender: Any?) { setScale(scroll.magnification / 1.4) }
     @objc private func actualSize(_ sender: Any?) { setScale(1) }
@@ -3179,15 +3620,52 @@ final class StitchInspectorView: NSView {
     private var panStart: NSPoint?
     private var panOrigin: NSPoint?
 
+    /// 每一块在视图里的位置（和 image 同坐标系，原点左下）
+    var blocks: [CGRect] = [] { didSet { needsDisplay = true } }
+    /// 删除模式：点块 = 删掉这块
+    var deleteMode = false { didSet { needsDisplay = true } }
+    var onDeleteBlock: ((Int) -> Void)?
+    private var hoveredBlock: Int?
+    private var pressPoint: NSPoint = .zero
+
     override var isFlipped: Bool { false }
 
     override func resetCursorRects() {
-        addCursorRect(bounds, cursor: .openHand)
+        addCursorRect(bounds, cursor: deleteMode ? .crosshair : .openHand)
+    }
+
+    private func block(at point: NSPoint) -> Int? {
+        for (i, rect) in blocks.enumerated().reversed() where rect.contains(point) {
+            return i
+        }
+        return nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds, options: [.mouseMoved, .activeInKeyWindow], owner: self, userInfo: nil
+        ))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard deleteMode else { return }
+        let index = block(at: convert(event.locationInWindow, from: nil))
+        if index != hoveredBlock {
+            hoveredBlock = index
+            needsDisplay = true
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 {
+        if event.clickCount == 2, !deleteMode {
             onDoubleClick?()
+            return
+        }
+        pressPoint = convert(event.locationInWindow, from: nil)
+        if deleteMode {
+            // 点一下就要删：拖开一点算误触，不删
             return
         }
         panStart = event.locationInWindow
@@ -3208,9 +3686,17 @@ final class StitchInspectorView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if deleteMode {
+            let point = convert(event.locationInWindow, from: nil)
+            guard hypot(point.x - pressPoint.x, point.y - pressPoint.y) < 4,
+                  let index = block(at: point) else { return }
+            hoveredBlock = nil
+            onDeleteBlock?(index)
+            return
+        }
         panStart = nil
         panOrigin = nil
-        NSCursor.openHand.set()
+        if !deleteMode { NSCursor.openHand.set() }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -3222,6 +3708,22 @@ final class StitchInspectorView: NSView {
         guard let image else { return }
         NSGraphicsContext.current?.imageInterpolation = .high
         NSImage(cgImage: image, size: bounds.size).draw(in: bounds)
+
+        if deleteMode {
+            // 每块画淡虚线框，鼠标底下那块高亮成青色，点下去就删它
+            for (i, rect) in blocks.enumerated() {
+                let path = NSBezierPath(rect: rect)
+                path.lineWidth = 2 / max(window?.backingScaleFactor ?? 1, 1)
+                path.setLineDash([6, 4], count: 2, phase: 0)
+                if i == hoveredBlock {
+                    NSColor.systemTeal.withAlphaComponent(0.95).setStroke()
+                } else {
+                    NSColor.white.withAlphaComponent(0.55).setStroke()
+                }
+                path.stroke()
+            }
+            return
+        }
 
         guard let latest else { return }
         let path = NSBezierPath(rect: latest)
@@ -3715,6 +4217,114 @@ enum StitchSelfTest {
             failures.append("端到端素材构造失败")
         }
 
+        // 6.6 落块前校验：原地放行，偏 60px 拦住
+        if let canvas = StitchRegisterSelfTest.texture(width: 320, height: 280, seed: 7),
+           let ref = canvas.cropping(to: CGRect(x: 40, y: 40, width: 120, height: 100)) {
+            let same = StitchRegister.match(previous: ref, current: ref, prior: .none)
+            let distSame = same.map { ($0.dx * $0.dx + $0.dy * $0.dy).squareRoot() } ?? 999
+            check("同一块内容放行", same != nil && distSame <= 10)
+            if let shifted = canvas.cropping(to: CGRect(x: 100, y: 40, width: 120, height: 100)),
+               let off = StitchRegister.match(previous: ref, current: shifted, prior: .none) {
+                let dist = (off.dx * off.dx + off.dy * off.dy).squareRoot()
+                check("偏 60px 会被拦住", dist > 10)
+            } else {
+                failures.append("偏移样本比不出来")
+            }
+        } else {
+            failures.append("造不出校验样本")
+        }
+
+        // 6.7 删块 + 多段合并
+        if let tile = StitchRegisterSelfTest.texture(width: 120, height: 80, seed: 9) {
+            let seg = StitchSegment(index: 1)
+            seg.append(StitchFrame(image: tile, offset: CGPoint(x: 0, y: 0), frameRect: .zero))
+            seg.append(StitchFrame(image: tile, offset: CGPoint(x: 0, y: 100), frameRect: .zero))
+            seg.append(StitchFrame(image: tile, offset: CGPoint(x: 0, y: 200), frameRect: .zero))
+            check("删中间那块", seg.remove(at: 1) != nil && seg.frames.count == 2)
+            check("删完后面的块还在原位", seg.frames.last?.offset.y == 200)
+            check("实心样本落在有内容的块里",
+                  seg.coveredSubrect(of: CGRect(x: 0, y: 150, width: 120, height: 100)) != nil)
+
+            let multi = StitchSession()
+            multi.current.append(StitchFrame(image: tile, offset: .zero, frameRect: .zero))
+            multi.startNewSegment()
+            multi.current.append(StitchFrame(image: tile, offset: .zero, frameRect: .zero))
+            if let all = multi.composeAll() {
+                check("两段各出一张图", all.images.count == 2)
+                check("第二段顶边落在第一段高度处", all.tops.last == 80)
+            } else {
+                failures.append("多段合并不出图")
+            }
+        } else {
+            failures.append("造不出多段样本")
+        }
+
+        // 6.8 摆放画布 + 6.9 画布上的画笔 / 文字
+        if let a = StitchRegisterSelfTest.texture(width: 120, height: 80, seed: 3),
+           let b = StitchRegisterSelfTest.texture(width: 100, height: 60, seed: 4) {
+            let arrange = StitchArrangeView(images: [a, b])
+            check("摆放画布两块都在", arrange.items.count == 2)
+            check("摆放画布四周留了余地",
+                  arrange.bounds.height > 140 && arrange.bounds.width > 120)
+            if let composed = arrange.compose() {
+                check("摆放合成按包围盒出图", composed.width == 120 && composed.height == 140)
+            } else {
+                failures.append("摆放画布合不出图")
+            }
+
+            arrange.debugAddAnnotation(ScreenshotAnnotation(
+                tool: .pen,
+                start: CGPoint(x: 230, y: 310), end: CGPoint(x: 330, y: 310),
+                points: [CGPoint(x: 230, y: 310), CGPoint(x: 330, y: 310)],
+                text: "", color: .systemRed, lineWidth: 8, fontSize: 30
+            ))
+            arrange.debugAddAnnotation(ScreenshotAnnotation(
+                tool: .text,
+                start: CGPoint(x: 232, y: 336), end: CGPoint(x: 232, y: 336),
+                points: [], text: "标注", color: .systemBlue, lineWidth: 8, fontSize: 24
+            ))
+            check("标注都记上了", arrange.annotations.count == 2)
+            if let composed = arrange.compose() {
+                let rep = NSBitmapImageRep(cgImage: composed)
+                if let data = rep.bitmapData {
+                    let bpr = rep.bytesPerRow
+                    let spp = rep.samplesPerPixel
+                    var redPixels = 0
+                    var bluePixels = 0
+                    for y in 0..<rep.pixelsHigh {
+                        for x in 0..<rep.pixelsWide {
+                            let p = data + y * bpr + x * spp
+                            guard spp >= 3 else { continue }
+                            let r = Int(p[0]), g = Int(p[1]), b = Int(p[2])
+                            if r > 150 && g < 110 && b < 110 { redPixels += 1 }
+                            if b > 120 && r < 120 { bluePixels += 1 }
+                        }
+                    }
+                    NSLog("stitch-selftest: 标注像素 红=%d 蓝=%d (spp=%d)", redPixels, bluePixels, spp)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: "/tmp/stitch/selftest-annotate.png"))
+                    }
+                    check("画笔进了合成图", redPixels > 400)
+                    check("文字进了合成图", bluePixels > 60)
+                } else {
+                    failures.append("标注合成读不出像素")
+                }
+            }
+            // 画布自适应：把两块收拢，画布要跟着缩，不能只长不缩
+            let before = arrange.bounds.height
+            arrange.debugSetItemRect(1, CGRect(x: 220, y: 240, width: 100, height: 60))
+            arrange.debugRefitCanvas()
+            check("段收拢后画布跟着缩", arrange.bounds.height < before)
+            check("缩完还包得住内容", arrange.bounds.height >= 60)
+
+            arrange.undoLastAnnotation()
+            check("撤销只撤最后一条", arrange.annotations.count == 1)
+            arrange.clearAnnotations()
+            check("清空标注", arrange.annotations.isEmpty)
+        } else {
+            failures.append("造不出摆放样本")
+        }
+
         if failures.isEmpty {
             NSLog("stitch-selftest: 全部通过")
             return true
@@ -3855,6 +4465,55 @@ extension StitchSmokeTest {
             x: bounds.minX + bounds.width * 0.08, y: bounds.minY + bounds.height * 0.08,
             width: bounds.width * 0.5, height: bounds.height * 0.5
         )
+        // 摆放画布 + 标注的界面自检：拼两块，画一笔、写一句，拍下来看
+        if ProcessInfo.processInfo.environment["DA_STITCH_UI_DEMO"] == "arrange" {
+            func tile(_ title: String, _ color: NSColor) -> CGImage? {
+                let size = NSSize(width: 520, height: 300)
+                let image = NSImage(size: size, flipped: false) { rect in
+                    color.setFill()
+                    rect.fill()
+                    NSColor.white.setFill()
+                    NSRect(x: 0, y: rect.height - 60, width: rect.width, height: 60).fill()
+                    (title as NSString).draw(
+                        at: NSPoint(x: 20, y: rect.height - 46),
+                        withAttributes: [
+                            .font: NSFont.systemFont(ofSize: 26, weight: .semibold),
+                            .foregroundColor: NSColor.black,
+                        ]
+                    )
+                    return true
+                }
+                var rect = NSRect(origin: .zero, size: size)
+                return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+            }
+            if let a = tile("第一段", NSColor(calibratedRed: 0.82, green: 0.90, blue: 0.97, alpha: 1)),
+               let b = tile("第二段", NSColor(calibratedRed: 0.96, green: 0.92, blue: 0.84, alpha: 1)) {
+                let panel = StitchArrangePanel(images: [a, b]) { _ in }
+                panel.show()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+                let canvas = panel.debugCanvas
+                canvas.debugAddAnnotation(ScreenshotAnnotation(
+                    tool: .pen,
+                    start: CGPoint(x: 260, y: 330), end: CGPoint(x: 460, y: 330),
+                    points: (0...20).map { CGPoint(x: 260 + Double($0) * 10, y: 330 + sin(Double($0)) * 12) },
+                    text: "", color: .systemRed, lineWidth: 7, fontSize: 30
+                ))
+                canvas.debugAddAnnotation(ScreenshotAnnotation(
+                    tool: .text,
+                    start: CGPoint(x: 260, y: 372), end: CGPoint(x: 260, y: 372),
+                    points: [], text: "这里标一下", color: .systemRed, lineWidth: 7, fontSize: 28
+                ))
+                canvas.needsDisplay = true
+                RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+                StitchSelfTest.captureScreen(to: savePath)
+                NSLog("stitch-ui: 摆放+标注 已存 %@ 标注=%d", savePath, canvas.annotations.count)
+                exit(0)
+            }
+            NSLog("stitch-ui: 造不出摆放样本")
+            exit(1)
+        }
+
+
         let controller = StitchCameraController(target: target, initialFrame: half)
         controller.show()
         RunLoop.current.run(until: Date().addingTimeInterval(0.6))
@@ -3991,4 +4650,754 @@ extension StitchCaptureManager {
             controller?.shutter()
         }
     }
+}
+// MARK: - 多段摆放（人工拖拽，不做自动合边）
+
+enum StitchArrange {
+    private static var panel: StitchArrangePanel?
+
+    static func present(images: [CGImage], onDone: @escaping (NSImage?) -> Void) {
+        panel?.close()
+        panel = nil
+        let next = StitchArrangePanel(images: images) { image in
+            panel = nil
+            guard let image else {
+                onDone(nil)
+                return
+            }
+            onDone(NSImage(cgImage: image, size: NSSize(
+                width: image.width, height: image.height
+            )))
+        }
+        panel = next
+        next.show()
+    }
+
+    static func close() {
+        let current = panel
+        panel = nil
+        current?.close()
+    }
+}
+
+final class StitchArrangeView: NSView, NSTextFieldDelegate {
+    private(set) var items: [(image: CGImage, rect: CGRect)] = []
+    private var dragIndex: Int?
+    private var dragOffset: NSPoint = .zero
+    private var panStart: NSPoint?
+    private var panOrigin: NSPoint?
+    private var hoverIndex: Int?
+    private var trackingAreaRef: NSTrackingArea?
+
+    /// 画布四周的余地：一上来就贴边的话，往左/下一拖就被裁掉一半
+    private static let canvasMargin: CGFloat = 220
+    /// 画布最小尺寸：内容很少时也别缩成一条
+    private static let minCanvasWidth: CGFloat = 480
+    private static let minCanvasHeight: CGFloat = 360
+
+    // MARK: 标注（和截图预览复用同一套 ScreenshotAnnotation）
+
+    /// 拖动摆段 / 画笔 / 文字，三种模式互斥
+    enum AnnotateTool: Int {
+        case drag, pen, text
+    }
+
+    var annotateTool: AnnotateTool = .drag {
+        didSet {
+            guard annotateTool != oldValue else { return }
+            commitTextField()
+            window?.invalidateCursorRects(for: self)
+            needsDisplay = true
+        }
+    }
+
+    var strokeColor: NSColor = .systemRed
+    var strokeWidth: CGFloat = 8
+    var fontSize: CGFloat = 30
+    private(set) var annotations: [ScreenshotAnnotation] = []
+    private var draft: ScreenshotAnnotation?
+    private var textField: NSTextField?
+    private var textAnchor: CGPoint = .zero
+
+    /// 标注点存的是"左上原点"的坐标（画布本身是左下原点），画和合成时再翻一下
+    private func topPoint(_ point: NSPoint) -> CGPoint {
+        CGPoint(x: point.x, y: bounds.height - point.y)
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: annotateTool == .drag ? .openHand : .crosshair)
+    }
+
+    init(images: [CGImage]) {
+        let widest: Int = images.map { $0.width }.max() ?? 1
+        let tallest: Int = images.reduce(0) { $0 + $1.height }
+        let contentWidth: CGFloat = CGFloat(max(1, widest))
+        let contentHeight: CGFloat = CGFloat(max(1, tallest))
+        let margin: CGFloat = StitchArrangeView.canvasMargin
+        super.init(frame: NSRect(
+            x: 0, y: 0,
+            width: contentWidth + margin * 2, height: contentHeight + margin * 2
+        ))
+        var y = CGFloat(contentHeight) + margin
+        for image in images {
+            let h = CGFloat(image.height), w = CGFloat(image.width)
+            items.append((image, CGRect(x: margin, y: y - h, width: w, height: h)))
+            y -= h
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) 未实现") }
+
+    override var isFlipped: Bool { false }
+
+    /// 画布始终"刚好"包住内容 + 四周 220 余地：
+    /// 拖到边上就撑大，把段收拢回来就跟着缩小（以前只长不缩，收完还留一大片空白）。
+    /// 内容整体平移多少，滚动原点就同步挪多少，所以屏幕上看不出跳动。
+    private func refitCanvas() {
+        guard !items.isEmpty else { return }
+        let margin = StitchArrangeView.canvasMargin
+        var minX = CGFloat.greatestFiniteMagnitude
+        var minY = CGFloat.greatestFiniteMagnitude
+        var maxX = -CGFloat.greatestFiniteMagnitude
+        var maxY = -CGFloat.greatestFiniteMagnitude
+        for item in items {
+            minX = min(minX, item.rect.minX)
+            minY = min(minY, item.rect.minY)
+            maxX = max(maxX, item.rect.maxX)
+            maxY = max(maxY, item.rect.maxY)
+        }
+        // 标注也算内容：画布缩到标注外面会把字裁掉
+        for annotation in annotations {
+            for box in annotationBoxes(annotation) {
+                minX = min(minX, box.minX)
+                minY = min(minY, box.minY)
+                maxX = max(maxX, box.maxX)
+                maxY = max(maxY, box.maxY)
+            }
+        }
+
+        let shiftX = margin - minX
+        let shiftY = margin - minY
+        let needWidth = max(StitchArrangeView.minCanvasWidth, (maxX - minX) + margin * 2)
+        let needHeight = max(StitchArrangeView.minCanvasHeight, (maxY - minY) + margin * 2)
+        guard abs(shiftX) > 0.5 || abs(shiftY) > 0.5
+            || abs(needWidth - bounds.width) > 0.5
+            || abs(needHeight - bounds.height) > 0.5 else { return }
+
+        if abs(shiftX) > 0.5 || abs(shiftY) > 0.5 {
+            for i in items.indices {
+                items[i].rect = items[i].rect.offsetBy(dx: shiftX, dy: shiftY)
+            }
+            shiftAnnotations(dx: shiftX, dy: shiftY)
+            // 内容整体挪了，滚动位置同步挪，用户看到的位置不动
+            if let scroll = enclosingScrollView {
+                var origin = scroll.contentView.bounds.origin
+                origin.x += shiftX
+                origin.y += shiftY
+                scroll.contentView.scroll(to: origin)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
+        setFrameSize(NSSize(width: needWidth, height: needHeight))
+    }
+
+    /// 标注在画布上的包围盒（左上原点坐标）
+    private func annotationBoxes(_ annotation: ScreenshotAnnotation) -> [CGRect] {
+        switch annotation.tool {
+        case .pen:
+            guard let first = annotation.points.first else { return [] }
+            var box = CGRect(origin: first, size: .zero)
+            for point in annotation.points.dropFirst() {
+                box = box.union(CGRect(origin: point, size: .zero))
+            }
+            let pad = max(4, annotation.lineWidth)
+            return [box.insetBy(dx: -pad, dy: -pad)]
+        case .text:
+            guard !annotation.text.isEmpty else { return [] }
+            let font = NSFont.systemFont(ofSize: max(2, annotation.fontSize), weight: .semibold)
+            let size = (annotation.text as NSString).size(withAttributes: [.font: font])
+            return [CGRect(x: annotation.start.x, y: annotation.start.y,
+                           width: size.width + 4, height: size.height + 4)]
+        case .rectangle, .ellipse:
+            let box = CGRect(
+                x: min(annotation.start.x, annotation.end.x),
+                y: min(annotation.start.y, annotation.end.y),
+                width: abs(annotation.end.x - annotation.start.x),
+                height: abs(annotation.end.y - annotation.start.y)
+            )
+            return [box]
+        }
+    }
+
+    /// 画布平移时标注跟着走（标注存的是画布坐标）
+    private func shiftAnnotations(dx: CGFloat, dy: CGFloat) {
+        for i in annotations.indices {
+            annotations[i].start.x += dx
+            annotations[i].start.y += dy
+            annotations[i].end.x += dx
+            annotations[i].end.y += dy
+            annotations[i].points = annotations[i].points.map {
+                CGPoint(x: $0.x + dx, y: $0.y + dy)
+            }
+        }
+        if var current = draft {
+            current.start.x += dx
+            current.start.y += dy
+            current.end.x += dx
+            current.end.y += dy
+            current.points = current.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
+            draft = current
+        }
+        if textField != nil {
+            textAnchor.x += dx
+            textAnchor.y += dy
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingAreaRef { removeTrackingArea(trackingAreaRef) }
+        let area = NSTrackingArea(
+            rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow],
+            owner: self, userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    func hitIndex(_ point: NSPoint) -> Int? {
+        for (i, item) in items.enumerated().reversed() where item.rect.contains(point) {
+            return i
+        }
+        return nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if annotateTool != .drag {
+            // 标注模式：不再拖段，先把正在编辑的文字收掉，再落笔/落字
+            window?.makeFirstResponder(self)
+            commitTextField()
+            let anchor = topPoint(point)
+            switch annotateTool {
+            case .pen:
+                draft = ScreenshotAnnotation(
+                    tool: .pen, start: anchor, end: anchor, points: [anchor],
+                    text: "", color: strokeColor,
+                    lineWidth: strokeWidth, fontSize: fontSize
+                )
+                needsDisplay = true
+            case .text:
+                beginText(at: anchor, viewPoint: point)
+            case .drag:
+                break
+            }
+            return
+        }
+        guard let index = hitIndex(point) else {
+            // 空白处按住 = 平移画布：放大以后边角看不到，全靠这个拖
+            panStart = event.locationInWindow
+            panOrigin = enclosingScrollView?.contentView.bounds.origin
+            NSCursor.closedHand.set()
+            return
+        }
+        dragIndex = index
+        dragOffset = NSPoint(
+            x: point.x - items[index].rect.minX, y: point.y - items[index].rect.minY
+        )
+        // 拖谁就把谁提到最上层，压在别的段上面
+        let item = items.remove(at: index)
+        items.append(item)
+        dragIndex = items.count - 1
+        needsDisplay = true
+        NSCursor.closedHand.set()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if let panStart, let panOrigin, let scroll = enclosingScrollView {
+            let now = event.locationInWindow
+            let mag = max(scroll.magnification, 0.001)
+            let origin = NSPoint(
+                x: panOrigin.x - (now.x - panStart.x) / mag,
+                y: panOrigin.y - (now.y - panStart.y) / mag
+            )
+            scroll.contentView.scroll(to: origin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            return
+        }
+        if var current = draft {
+            let point = convert(event.locationInWindow, from: nil)
+            let anchor = topPoint(point)
+            if current.tool == .pen {
+                if let last = current.points.last,
+                   hypot(anchor.x - last.x, anchor.y - last.y) < 1.2 {
+                    return
+                }
+                current.points.append(anchor)
+            } else {
+                current.end = anchor
+            }
+            draft = current
+            needsDisplay = true
+            return
+        }
+        guard let index = dragIndex, items.indices.contains(index) else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        var rect = items[index].rect
+        rect.origin = NSPoint(x: point.x - dragOffset.x, y: point.y - dragOffset.y)
+        items[index].rect = rect
+        refitCanvas()
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if let current = draft {
+            draft = nil
+            if current.tool == .pen, current.points.count > 1 {
+                annotations.append(current)
+            }
+            needsDisplay = true
+            return
+        }
+        panStart = nil
+        panOrigin = nil
+        dragIndex = nil
+        if annotateTool == .drag { NSCursor.openHand.set() }
+        needsDisplay = true
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let index = hitIndex(convert(event.locationInWindow, from: nil))
+        if index != hoverIndex {
+            hoverIndex = index
+            needsDisplay = true
+        }
+    }
+
+    // MARK: 文字（和截图预览一样的浮层输入）
+
+    private func beginText(at anchor: CGPoint, viewPoint: NSPoint) {
+        let fieldHeight = max(24, fontSize * 1.4)
+        let fieldWidth = min(420, max(140, bounds.width - viewPoint.x - 12))
+        let field = NSTextField(frame: NSRect(
+            x: max(0, viewPoint.x),
+            y: max(0, viewPoint.y - fieldHeight / 2),
+            width: fieldWidth,
+            height: fieldHeight
+        ))
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = .systemFont(ofSize: max(12, fontSize), weight: .semibold)
+        field.textColor = strokeColor
+        field.isEditable = true
+        field.delegate = self
+        field.target = self
+        field.action = #selector(textFieldAction(_:))
+        addSubview(field)
+        textField = field
+        textAnchor = anchor
+        window?.makeFirstResponder(field)
+    }
+
+    @objc private func textFieldAction(_ sender: NSTextField) {
+        commitTextField()
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        commitTextField()
+    }
+
+    func commitTextField() {
+        guard let field = textField else { return }
+        textField = nil
+        let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let color = field.textColor ?? strokeColor
+        let pointSize = field.font?.pointSize ?? fontSize
+        field.removeFromSuperview()
+        guard !text.isEmpty else {
+            needsDisplay = true
+            return
+        }
+        annotations.append(ScreenshotAnnotation(
+            tool: .text, start: textAnchor, end: textAnchor, points: [],
+            text: text, color: color, lineWidth: strokeWidth, fontSize: pointSize
+        ))
+        needsDisplay = true
+    }
+
+    func undoLastAnnotation() {
+        commitTextField()
+        guard !annotations.isEmpty else { return }
+        annotations.removeLast()
+        needsDisplay = true
+    }
+
+    func clearAnnotations() {
+        commitTextField()
+        annotations.removeAll()
+        draft = nil
+        needsDisplay = true
+    }
+
+    /// 自检用：挪某块到指定位置（走和拖动一样的流程）
+    func debugSetItemRect(_ index: Int, _ rect: CGRect) {
+        guard items.indices.contains(index) else { return }
+        items[index].rect = rect
+        refitCanvas()
+    }
+
+    /// 自检用：强制按内容重算画布
+    func debugRefitCanvas() { refitCanvas() }
+
+    /// 自检用：直接塞一条标注
+    func debugAddAnnotation(_ annotation: ScreenshotAnnotation) {
+        annotations.append(annotation)
+        needsDisplay = true
+    }
+
+    /// 按当前摆位合成一张（包围盒裁剪，越界的部分自然被裁掉）
+    func compose() -> CGImage? {
+        guard !items.isEmpty else { return nil }
+        var minX = CGFloat.greatestFiniteMagnitude
+        var minY = CGFloat.greatestFiniteMagnitude
+        var maxX = -CGFloat.greatestFiniteMagnitude
+        var maxY = -CGFloat.greatestFiniteMagnitude
+        let canvasH = bounds.height
+        for item in items {
+            let top = canvasH - item.rect.maxY
+            minX = min(minX, item.rect.minX)
+            minY = min(minY, top)
+            maxX = max(maxX, item.rect.maxX)
+            maxY = max(maxY, top + item.rect.height)
+        }
+        let width = Int((maxX - minX).rounded())
+        let height = Int((maxY - minY).rounded())
+        guard width > 0, height > 0 else { return nil }
+
+        // 画笔/方框用裸 CGContext 也能画，但文字（NSString.draw）在裸上下文里不出字，
+        // 所以整张合成走 NSBitmapImageRep + NSGraphicsContext，和截屏预览一个路子。
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ), let nsctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+
+        commitTextField()
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsctx
+        nsctx.imageInterpolation = .high
+        NSColor.white.setFill()
+        NSRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)).fill()
+        for item in items {
+            let top = canvasH - item.rect.maxY
+            let dx = item.rect.minX - minX
+            let dy = top - minY
+            NSImage(cgImage: item.image, size: item.rect.size).draw(in: NSRect(
+                x: dx, y: CGFloat(height) - dy - item.rect.height,
+                width: item.rect.width, height: item.rect.height
+            ))
+        }
+
+        // 标注：存的是画布左上原点坐标，翻成位图坐标再画
+        if !annotations.isEmpty {
+            nsctx.cgContext.saveGState()
+            nsctx.cgContext.translateBy(x: 0, y: CGFloat(height))
+            nsctx.cgContext.scaleBy(x: 1, y: -1)
+            nsctx.cgContext.translateBy(x: -minX, y: -minY)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: nsctx.cgContext, flipped: true)
+            for annotation in annotations {
+                annotation.draw(scale: 1)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            nsctx.cgContext.restoreGState()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        let output = NSImage(size: NSSize(width: CGFloat(width), height: CGFloat(height)))
+        output.addRepresentation(rep)
+        var outRect = NSRect(origin: .zero, size: output.size)
+        return output.cgImage(forProposedRect: &outRect, context: nil, hints: nil)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSGraphicsContext.current?.imageInterpolation = .high
+        for (index, item) in items.enumerated() {
+            NSImage(cgImage: item.image, size: item.rect.size).draw(in: item.rect)
+            let active = index == dragIndex || index == hoverIndex
+            (active ? NSColor.systemTeal : NSColor.white).withAlphaComponent(active ? 0.95 : 0.35)
+                .setStroke()
+            let box = NSBezierPath(rect: item.rect)
+            box.lineWidth = active ? 2 : 1
+            box.stroke()
+        }
+
+        // 标注画在最上面：画布是左下原点，标注存的是左上原点，翻转后画
+        if !annotations.isEmpty || draft != nil {
+            NSGraphicsContext.saveGraphicsState()
+            let flip = NSAffineTransform()
+            flip.translateX(by: 0, yBy: bounds.height)
+            flip.scaleX(by: 1, yBy: -1)
+            flip.concat()
+            for annotation in annotations {
+                annotation.draw(scale: 1)
+            }
+            draft?.draw(scale: 1)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+}
+
+final class StitchArrangePanel: NSObject, NSWindowDelegate {
+    private let window: NSWindow
+    private let canvas: StitchArrangeView
+    private var onDone: ((CGImage?) -> Void)?
+    private var toolControl: NSSegmentedControl?
+    private var colorWell: NSColorWell?
+    private var undoButton: NSButton?
+    private var scroll: StitchZoomScrollView!
+    private var zoomLabel: NSTextField?
+    private var fitScale: CGFloat = 1
+
+    init(images: [CGImage], onDone: @escaping (CGImage?) -> Void) {
+        self.canvas = StitchArrangeView(images: images)
+        let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1280, height: 800)
+        let barHeight: CGFloat = 46
+        let maxWidth = min(visible.width * 0.8, 1200)
+        let maxHeight = min(visible.height * 0.8, 820)
+        let width = min(max(canvas.bounds.width + 40, 760), maxWidth)
+        let height = min(max(canvas.bounds.height + barHeight + 40, 480), maxHeight)
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered, defer: false
+        )
+        super.init()
+        self.onDone = onDone
+
+        window.title = "摆好再完成 · 自己拖，不做自动合边"
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        window.center()
+
+        let scroll = StitchZoomScrollView(
+            frame: NSRect(x: 0, y: 0, width: width, height: height - barHeight)
+        )
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.allowsMagnification = true
+        scroll.minMagnification = 0.05
+        scroll.maxMagnification = 4
+        scroll.backgroundColor = .windowBackgroundColor
+        scroll.drawsBackground = true
+        scroll.documentView = canvas
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        scroll.autoresizingMask = [.width, .height]
+        container.addSubview(scroll)
+
+        let bar = NSView(frame: NSRect(x: 0, y: height - barHeight, width: width, height: barHeight))
+        bar.autoresizingMask = [.width, .minYMargin]
+        container.addSubview(bar)
+
+        let hint = NSTextField(labelWithString: "拖动摆段 · 画笔/文字可直接标注 · 叠压处上层盖下层（越靠后越上）")
+        hint.font = NSFont.systemFont(ofSize: 11)
+        hint.textColor = .secondaryLabelColor
+        hint.lineBreakMode = .byTruncatingTail
+        hint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        hint.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(hint)
+
+        // 标注工具：和截屏预览同一套（画笔 / 文字），落笔即所见，完成时一起导出
+        let toolControl = NSSegmentedControl(
+            labels: ["拖动", "画笔", "文字"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(toolChanged(_:))
+        )
+        toolControl.selectedSegment = 0
+        toolControl.segmentStyle = .rounded
+        toolControl.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(toolControl)
+        self.toolControl = toolControl
+
+        let colorWell = NSColorWell(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+        colorWell.color = .systemRed
+        colorWell.target = self
+        colorWell.action = #selector(colorChanged(_:))
+        colorWell.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(colorWell)
+        self.colorWell = colorWell
+
+        let undo = NSButton(title: "撤销标注", target: self, action: #selector(undoAnnotationTapped))
+        undo.bezelStyle = .rounded
+        undo.controlSize = .small
+        undo.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(undo)
+        self.undoButton = undo
+
+        // 缩放：－ 100% ＋ 适应，和检视窗操作一致
+        let zoomLabel = NSTextField(labelWithString: "100%")
+        zoomLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        zoomLabel.textColor = .secondaryLabelColor
+        zoomLabel.alignment = .center
+        zoomLabel.translatesAutoresizingMaskIntoConstraints = false
+        zoomLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 40).isActive = true
+        bar.addSubview(zoomLabel)
+        self.zoomLabel = zoomLabel
+
+        let zoomOut = NSButton(title: "－", target: self, action: #selector(zoomOutTapped))
+        let zoomIn = NSButton(title: "＋", target: self, action: #selector(zoomInTapped))
+        let actual = NSButton(title: "1:1", target: self, action: #selector(actualSizeTapped))
+        let fit = NSButton(title: "适应", target: self, action: #selector(fitTapped))
+        for button in [zoomOut, actual, zoomIn, fit] {
+            button.bezelStyle = .rounded
+            button.controlSize = .small
+            button.font = NSFont.systemFont(ofSize: 12)
+            button.translatesAutoresizingMaskIntoConstraints = false
+            if button === zoomOut || button === zoomIn {
+                button.widthAnchor.constraint(equalToConstant: 34).isActive = true
+            }
+            bar.addSubview(button)
+        }
+
+        let done = NSButton(title: "完成", target: self, action: #selector(finishTapped))
+        done.bezelStyle = .rounded
+        done.keyEquivalent = "\r"
+        done.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(done)
+
+        let cancel = NSButton(title: "取消", target: self, action: #selector(cancelTapped))
+        cancel.bezelStyle = .rounded
+        cancel.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(cancel)
+
+        NSLayoutConstraint.activate([
+            toolControl.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 12),
+            toolControl.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            colorWell.leadingAnchor.constraint(equalTo: toolControl.trailingAnchor, constant: 8),
+            colorWell.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            colorWell.widthAnchor.constraint(equalToConstant: 22),
+            colorWell.heightAnchor.constraint(equalToConstant: 22),
+            undo.leadingAnchor.constraint(equalTo: colorWell.trailingAnchor, constant: 8),
+            undo.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            hint.leadingAnchor.constraint(equalTo: undo.trailingAnchor, constant: 12),
+            hint.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+
+            // 缩放组贴右侧按钮之前
+            fit.trailingAnchor.constraint(equalTo: cancel.leadingAnchor, constant: -10),
+            fit.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            zoomIn.trailingAnchor.constraint(equalTo: fit.leadingAnchor, constant: -6),
+            zoomIn.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            zoomLabel.trailingAnchor.constraint(equalTo: zoomIn.leadingAnchor, constant: -6),
+            zoomLabel.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            actual.trailingAnchor.constraint(equalTo: zoomLabel.leadingAnchor, constant: -6),
+            actual.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            zoomOut.trailingAnchor.constraint(equalTo: actual.leadingAnchor, constant: -6),
+            zoomOut.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            cancel.trailingAnchor.constraint(equalTo: done.leadingAnchor, constant: -8),
+            done.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -12),
+            done.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            cancel.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            hint.trailingAnchor.constraint(lessThanOrEqualTo: zoomOut.leadingAnchor, constant: -10),
+        ])
+
+        window.contentView = container
+        self.scroll = scroll
+        recomputeFit(scroll)
+        scroll.magnification = fitScale
+        scroll.onMagnify = { [weak self] in
+            guard let self else { return }
+            self.recomputeFit(scroll)
+            self.updateZoomLabel()
+        }
+        updateZoomLabel()
+    }
+
+    private func recomputeFit(_ scroll: StitchZoomScrollView) {
+        let viewport = scroll.contentView.bounds.size
+        guard viewport.width > 1, viewport.height > 1 else { return }
+        let fit = min(
+            viewport.width / max(canvas.bounds.width, 1),
+            viewport.height / max(canvas.bounds.height, 1)
+        )
+        fitScale = max(0.05, min(fit, 1))
+    }
+
+    private func updateZoomLabel() {
+        zoomLabel?.stringValue = "\(Int((scroll.magnification * 100).rounded()))%"
+    }
+
+    private func setScale(_ value: CGFloat) {
+        // 走 scroll.zoom(around:)，鼠标不指向某点时以可视区中心为准，缩放不跑偏
+        let target = min(scroll.maxMagnification, max(scroll.minMagnification, value))
+        guard abs(target - scroll.magnification) > 0.001 else { return }
+        let factor = target / max(scroll.magnification, 0.0001)
+        let center = NSPoint(
+            x: scroll.contentView.bounds.width / 2,
+            y: scroll.contentView.bounds.height / 2
+        )
+        scroll.zoom(by: factor, around: center)
+        updateZoomLabel()
+    }
+
+    @objc private func zoomInTapped() { setScale(scroll.magnification * 1.25) }
+    @objc private func zoomOutTapped() { setScale(scroll.magnification / 1.25) }
+    @objc private func actualSizeTapped() { setScale(1) }
+    @objc private func fitTapped() {
+        recomputeFit(scroll)
+        setScale(fitScale)
+    }
+
+    func show() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.recomputeFit(self.scroll)
+            self.setScale(self.fitScale)
+            self.window.makeFirstResponder(self.canvas)
+        }
+    }
+
+    func close() {
+        onDone = nil
+        window.delegate = nil
+        window.orderOut(nil)
+        window.close()
+    }
+
+    @objc private func toolChanged(_ sender: NSSegmentedControl) {
+        canvas.annotateTool = StitchArrangeView.AnnotateTool(rawValue: sender.selectedSegment) ?? .drag
+        // 切到标注模式后让画布拿到键盘焦点，文字输入才顺手
+        window.makeFirstResponder(canvas)
+    }
+
+    @objc private func colorChanged(_ sender: NSColorWell) {
+        canvas.strokeColor = sender.color
+    }
+
+    @objc private func undoAnnotationTapped() {
+        canvas.undoLastAnnotation()
+    }
+
+    @objc private func finishTapped() {
+        let composed = canvas.compose()
+        let callback = onDone
+        close()
+        callback?(composed)
+    }
+
+    @objc private func cancelTapped() {
+        let callback = onDone
+        close()
+        callback?(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        StitchArrange.close()
+    }
+
+    var debugCanvas: StitchArrangeView { canvas }
 }
