@@ -65,6 +65,8 @@ swiftc -O -swift-version 5 \
   "$HERE/Sources/Weather.swift" \
   "$HERE/Sources/WeatherForecastRow.swift" \
   "$HERE/Sources/WeatherOverlay.swift" \
+  "$HERE/Sources/PetController.swift" \
+  "$HERE/Sources/WindowScanner.swift" \
   "$HERE/Sources/MusicOverlay.swift" \
   "$HERE/Sources/Screenshot.swift" \
   "$HERE/Sources/StitchCapture.swift" \

@@ -149,6 +149,10 @@ pub struct Offscreen {
 }
 
 impl Offscreen {
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
     pub fn new(
         device: &wgpu::Device,
         blitter: &Blitter,
@@ -206,7 +210,10 @@ impl Offscreen {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            // COPY_SRC 只为离屏 dump（`DA_PET_DUMP` / 回归截图）而加，不参与上屏。
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     }

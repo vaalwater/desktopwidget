@@ -8,3 +8,10 @@ outputs/
 
 # ambience 解码临时缓存（make_loops.py 中间产物）
 assets/ambience/.pcm/
+
+# 调试临时目录
+.temp/
+**/.temp/
+
+# 宠物素材截图（工作过程产物）
+pet/shots/

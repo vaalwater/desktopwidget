@@ -110,6 +110,69 @@ int32_t da_city_name(uint32_t index, char *out, size_t cap);
 /// 与给定坐标最近的城市的索引；-1 表示没有。
 int32_t da_city_nearest(float lat, float lon);
 
+/// ---- 宠物（ABI 7）----
+/// 宠物画布：球画布之外的第二块 surface，共用 shell 的 device/queue。
+/// `w/h` 传像素尺寸，`backing` 传 pt→px 倍率（宠物窗固定 96pt）。
+/// 失败返回 NULL（降级：球内动物照常，拖出这一次回滚）。
+typedef struct DaView DaView;
+DaView *da_pet_view_new(DaShell *shell, void *layer, uint32_t w, uint32_t h, float backing);
+/// 0 成功；1 surface lost（已自动重配）；2 其他。
+int32_t da_pet_view_render(DaShell *shell, DaView *view);
+void da_pet_view_resize(DaShell *shell, DaView *view, uint32_t w, uint32_t h);
+/// **必须先于面板/layer 释放**。
+void da_pet_view_free(DaView *view);
+
+/// 球内命中（q 坐标，[-1,1]，y 向上）：1 = 在动物身上。
+int32_t da_pet_ball_hit(DaShell *shell, float qx, float qy);
+/// 桌面命中（屏幕全局 pt，左下原点）：1 = 在动物身上。
+int32_t da_pet_hit(DaShell *shell, float x, float y);
+/// 球内按下：1 = 吃下这次手势（壳不要再拖窗口）。
+int32_t da_pet_ball_begin_drag(DaShell *shell, float qx, float qy);
+/// 球内拖动：返回 1 表示越过出球阈值，该调 da_pet_detach。
+int32_t da_pet_drag_ball(DaShell *shell, float qx, float qy);
+/// 交接出球，x/y 为脚底锚点屏幕 pt。
+void da_pet_detach(DaShell *shell, float x, float y);
+/// 拖出后指针继续移动（手势仍归球窗）：更新桌面位置。1 = 已在桌面段。
+int32_t da_pet_follow(DaShell *shell, float x, float y);
+/// 球内拖着但没越阈值就松手：回滚到锚点。
+void da_pet_cancel_drag(DaShell *shell);
+int32_t da_pet_begin_drag(DaShell *shell, float x, float y);
+void da_pet_drag(DaShell *shell, float x, float y);
+/// canceled != 0 时只落位、不判定吸附。
+void da_pet_end_drag(DaShell *shell, float x, float y, int32_t canceled);
+/// 球内点一下：反应动作。
+void da_pet_click(DaShell *shell);
+/// 指针进入 / 离开宠物（只在变化时调用）：悬停期间循环播逗猫动作。
+void da_pet_hover(DaShell *shell, int32_t on);
+void da_pet_go_home(DaShell *shell);
+/// 「藏起来 1 小时」。
+void da_pet_hide(DaShell *shell);
+/// 右键「换一只」。
+void da_pet_cycle_kind(DaShell *shell);
+/// 桌面宠物 bbox（屏幕 pt，写入 x y w h）；不可见返回 0。
+int32_t da_pet_bbox(DaShell *shell, float *out);
+/// 脚底锚点屏幕 pt（写入 x y），宠窗摆位用。
+int32_t da_pet_pos(DaShell *shell, float *out);
+/// 每帧告知球心与半径（屏幕 pt）。
+void da_pet_set_ball(DaShell *shell, float cx, float cy, float radius);
+
+/// 球在屏幕左右半边决定入场方向：1 = 从右边入场向左走，0 = 从左入场，-1 = 随机。
+void da_pet_set_side(DaShell *shell, int from_right);
+/// 窗口候选：每窗口 x y w h（屏幕 pt，左下原点），n <= 64，只做拷贝。
+void da_pet_set_candidates(DaShell *shell, const float *xywh, uint32_t n);
+/// 桌面尺寸 48 / 64 / 80（pt）。
+void da_pet_set_scale(DaShell *shell, uint32_t px);
+void da_pet_set_enabled(DaShell *shell, int32_t on);
+int32_t da_pet_enabled(DaShell *shell);
+void da_pet_set_paused(DaShell *shell, int32_t paused);
+/// PetState 编号：0 空窗 1 入场 2 球内 3 出场 4 球内拖动 5 交接出球
+/// 6 桌面空闲 7 桌面拖动 8 漫游 9 停靠 10 回家 11 交接回球 12 隐藏。
+uint32_t da_pet_state(DaShell *shell);
+/// 动物编号：0 鹿 1 骆驼 2 海豚 3 蟹 4 鹅 5 猫。
+uint32_t da_pet_kind(DaShell *shell);
+/// 这一帧是否需要画宠窗（静止停帧）。
+int32_t da_pet_need_frame(DaShell *shell);
+
 #ifdef __cplusplus
 }
 #endif

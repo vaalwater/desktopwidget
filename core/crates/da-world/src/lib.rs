@@ -90,7 +90,12 @@ impl Renderer {
 
     /// 每帧一次 uniform 上传（`[f32; 32]`，128 字节）。
     pub fn update(&self, queue: &wgpu::Queue, descriptor: &WorldDescriptor) {
-        let data = descriptor.to_uniform();
+        self.update_uniform(queue, &descriptor.to_uniform());
+    }
+
+    /// 直接上传 32 个 f32，供 iOS 方形画布设置 `flags.x = 1`。
+    /// 布局必须与 `WorldDescriptor::to_uniform()` 完全一致。
+    pub fn update_uniform(&self, queue: &wgpu::Queue, data: &[f32; 32]) {
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&data[..]));
     }
 
@@ -122,5 +127,16 @@ impl Renderer {
     }
 }
 
+#[cfg(feature = "blit")]
 pub mod blit;
+#[cfg(feature = "pet2d")]
+pub mod pet;
+#[cfg(feature = "pet3d")]
+pub mod pet3d;
+
+#[cfg(feature = "blit")]
 pub use blit::{Blitter, Offscreen};
+#[cfg(feature = "pet2d")]
+pub use pet::PetRenderer;
+#[cfg(feature = "pet3d")]
+pub use pet3d::Pet3dRenderer;

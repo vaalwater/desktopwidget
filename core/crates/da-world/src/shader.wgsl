@@ -22,8 +22,10 @@ struct Uniforms {
     sky_top: vec4<f32>,
     sky_bottom: vec4<f32>,
     glow: vec4<f32>,
-    // 备用槽：x = 月亮方位角（度），y = 景色 id（0…5）
+    // 备用槽：x = 月亮方位角（度），y = 景色 id（0…5），z = hover，w = noon_alt
     extra: vec4<f32>,
+    // iOS 方形画布：x > 0.5 时关闭圆盘裁剪/描边/球内箭头，铺满方形视口。
+    flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -372,15 +374,20 @@ fn waterLayer(
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let q = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
     let r2 = dot(q, q);
+    let square = u.flags.x > 0.5; // iOS 方形画布：铺满整个视口
 
-    // 圆外全透明；边缘 1% 做抗锯齿。
-    if (r2 > 1.0) {
+    // 圆形模式：圆外全透明、边缘 1% 抗锯齿。
+    // 方形模式：不裁剪、不描边，直接用 q 作为场景坐标铺满画布。
+    if (!square && r2 > 1.0) {
         return vec4<f32>(0.0);
     }
-    let edge = 1.0 - smoothstep(0.988, 1.0, r2);
+    let circleEdge = 1.0 - smoothstep(0.988, 1.0, r2);
+    let edge = select(circleEdge, 1.0, square);
 
-    let z = sqrt(max(1.0 - r2, 0.0001));
-    let n = normalize(vec3<f32>(q, z));
+    let circleZ = sqrt(max(1.0 - r2, 0.0001));
+    let circleN = normalize(vec3<f32>(q, circleZ));
+    let z = select(circleZ, 1.0, square);
+    let n = select(circleN, vec3<f32>(q, 1.0), square);
 
     let day = clamp(u.daylight, 0.0, 1.0);
     // 小岛景（scene 3）走热带配色：青色天空 + 多边形云
@@ -1145,7 +1152,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // 直接画在球里，不吃 AppKit 控件；点击判定在 Swift 侧按同一组坐标做命中。
     let arrowL = chevronMask(q, -0.78, 1.0);
     let arrowR = chevronMask(q, 0.78, -1.0);
-    let arrowOn = max(arrowL, arrowR);
+    let arrowOn = select(max(arrowL, arrowR), 0.0, square); // iOS 用 SwiftUI 控件切换
     // 平时几乎看不见，指针进到球里淡出一层，指到箭头上再提亮一档。
     let hoverT = clamp(u.extra.z, 0.0, 2.0);
     let arrowA = 0.06 + 0.26 * clamp(hoverT, 0.0, 1.0) + 0.38 * clamp(hoverT - 1.0, 0.0, 1.0);
@@ -1153,16 +1160,16 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     col = mix(col, vec3<f32>(1.0, 1.0, 1.0), arrowOn * arrowA);
     col = col + vec3<f32>(0.85, 0.94, 1.0) * arrowGlow;
 
-    // ---- 平面圆盘：不做玻璃体积/反光/高光 ----
-    // 这里只留最外 1px 的柔和压暗，充当"圆盘边"；球内一律平涂，
-    // 所以太阳就是太阳、云就是云，不会被一圈高光读成"光斑/玻璃球"。
-    let discEdge = smoothstep(0.965, 1.0, r2);
-    col = col * (1.0 - discEdge * 0.10);
-    // 中性描边：约 1px 的灰线（0.45 灰，28% 混合），深色壁纸上是柔亮边、
-    // 浅色壁纸上是柔暗边 —— 灰度居中，所以两种底色都咬得住，不会像白边/黑边贴纸。
-    let rr = sqrt(r2);
-    let edgeLine = 1.0 - smoothstep(0.0020, 0.0060, abs(rr - 0.9910));
-    col = mix(col, vec3<f32>(0.38, 0.39, 0.42), edgeLine * 0.38);
+    if (!square) {
+        // ---- 平面圆盘：不做玻璃体积/反光/高光 ----
+        // 这里只留最外 1px 的柔和压暗，充当"圆盘边"；球内一律平涂。
+        let discEdge = smoothstep(0.965, 1.0, r2);
+        col = col * (1.0 - discEdge * 0.10);
+        // 中性描边：灰度居中，深/浅壁纸都咬得住，不像白边/黑边贴纸。
+        let rr = sqrt(r2);
+        let edgeLine = 1.0 - smoothstep(0.0020, 0.0060, abs(rr - 0.9910));
+        col = mix(col, vec3<f32>(0.38, 0.39, 0.42), edgeLine * 0.38);
+    }
 
 
     // ---- 雨 ----

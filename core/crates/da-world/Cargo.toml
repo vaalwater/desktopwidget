@@ -3,10 +3,22 @@ name = "da-world"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "wgpu 渲染：全屏 raymarch 球体，透明背景。iOS 构建需 --no-default-features 排除。"
+description = "wgpu 渲染：全屏 raymarch 球体，透明背景。iOS 构建用 --no-default-features --features scene,blit。"
+
+[features]
+default = ["scene", "blit", "pet2d", "pet3d"]
+scene = []
+blit = []
+pet2d = []
+pet3d = ["dep:png", "dep:serde_json"]
 
 [dependencies]
+png = { version = "0.18", optional = true }
 da-types = { path = "../da-types" }
 wgpu = { workspace = true }
 bytemuck = { workspace = true }
+serde_json = { workspace = true, optional = true }
 log = { workspace = true }
+
+[dev-dependencies]
+pollster = { workspace = true }

@@ -5,11 +5,13 @@
 
 pub mod env;
 pub mod music;
+pub mod pet;
 pub mod transfer;
 pub mod world;
 
 pub use env::{EnvironmentState, PrecipKind};
 pub use music::{MusicError, MusicState, Track};
+pub use pet::{PetKind, PetPose, PetState};
 pub use transfer::{Caps, Envelope, PayloadKind, PeerInfo, Platform};
 pub use world::WorldDescriptor;
 

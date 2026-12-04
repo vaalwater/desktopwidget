@@ -9,6 +9,9 @@
 use da_types::{EnvironmentState, PrecipKind, WorldDescriptor};
 use std::time::Instant;
 
+pub mod pet;
+pub use pet::{PetSim, Rect};
+
 /// 渲染目标的抽象（DESIGN §5.3）。
 ///
 /// 用 `usize` 而不是裸指针，保证 `Send + Sync`：壳把 `CAMetalLayer` 的地址传进来。
@@ -49,6 +52,8 @@ pub struct Core {
     elapsed: f32,
     paused: bool,
     scene: u8,
+    /// 球里的小动物 / 桌面宠物（纯逻辑，渲染只吃 `pose`）。
+    pet: PetSim,
     /// 指针悬停强度（0 无 / 1 球内 / 2 箭头上），只影响箭头透明度。
     hover: f32,
     /// 今天太阳最高高度角（度）：geo 变化时重算，shader 用它把正午日盘顶到球面高处。
@@ -128,6 +133,7 @@ impl Core {
             elapsed: 0.0,
             paused: false,
             scene: 0,
+            pet: PetSim::new(pet_seed()),
             hover: 0.0,
             noon_alt,
         })
@@ -139,7 +145,21 @@ impl Core {
             return;
         }
         self.elapsed += dt_ms as f32 / 1000.0;
+        // 宠物与球共用同一个时间源（开发文档 §2.2）。
+        let env = self.env.sample();
+        self.pet.set_light(&env);
+        self.pet.tick(dt_ms);
         // P1 会在这里做环境插值；现在每次采样是即时值，视觉上已经连续（daylight 是连续量）。
+    }
+
+    /// 宠物状态（只读）。渲染与命中都从这里取。
+    pub fn pet(&self) -> &PetSim {
+        &self.pet
+    }
+
+    /// 宠物状态（可变）。壳的输入事件走这里。
+    pub fn pet_mut(&mut self) -> &mut PetSim {
+        &mut self.pet
     }
 
     /// 当前环境状态（iOS 无渲染但也要用，例如收件时间戳）。
@@ -183,13 +203,15 @@ impl Core {
 
     pub fn set_scene(&mut self, scene: u8) {
         self.scene = scene % SCENE_COUNT;
+        self.pet.set_scene(self.scene);
     }
 
     /// 按箭头方向切景，`dir = -1` 上一景、`dir = 1` 下一景，首尾循环。
     pub fn step_scene(&mut self, dir: i8) {
         let n = SCENE_COUNT as i16;
         let cur = self.scene as i16;
-        self.scene = (cur + dir as i16).rem_euclid(n) as u8;
+        let next = (cur + dir as i16).rem_euclid(n) as u8;
+        self.set_scene(next);
     }
 
     /// 今天的日出/日落（本地小数小时），设置页的快捷按钮用。
@@ -217,6 +239,7 @@ impl Core {
     /// 锁屏 / 遮挡 / 全屏时暂停时间与渲染（DESIGN §10.1 `Suspended`）。
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
+        self.pet.set_paused(paused);
     }
 
     pub fn elapsed_seconds(&self) -> f32 {
@@ -227,6 +250,14 @@ impl Core {
     pub fn uptime_seconds(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
+}
+
+/// 宠物随机种子：`DA_PET_SEED` 可固定，便于回归。
+fn pet_seed() -> u64 {
+    std::env::var("DA_PET_SEED")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0x5EED_1A7E)
 }
 
 impl Default for Core {

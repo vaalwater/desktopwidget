@@ -8,7 +8,33 @@
 
 use std::ffi::{c_char, c_void};
 
+use da_types::pet::PetPose;
 use da_types::PrecipKind;
+
+/// 画布种类。决定用哪条管线、画什么。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewKind {
+    /// 球：场景 shader + 球内动物。
+    Ball,
+    /// 宠物窗：只有宠物。
+    Pet,
+}
+
+/// 一块画布。球与宠物窗各一个，共享 shell 的 device/queue。
+pub struct DaView {
+    kind: ViewKind,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    /// 球用场景渲染器；宠物窗用自己的 PetRenderer（独立 uniform，避免同帧相互覆盖）。
+    ball_renderer: Option<da_world::Renderer>,
+    pet_renderer: Option<da_world::PetRenderer>,
+    blitter: da_world::Blitter,
+    offscreen: da_world::Offscreen,
+    ss: u32,
+    size_px: (u32, u32),
+    /// 宠物窗的 pt→px 倍率（球画布不用）。
+    backing: f32,
+}
 
 /// 壳持有的全部状态。Swift 侧只拿不透明指针。
 pub struct DaShell {
@@ -17,15 +43,229 @@ pub struct DaShell {
     #[cfg(feature = "audio")]
     audio: Option<da_audio::AmbientEngine>,
     _instance: wgpu::Instance,
-    surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    config: wgpu::SurfaceConfiguration,
-    renderer: da_world::Renderer,
-    /// 超采样上屏：250pt@1x 只有 250px，细节会闪；先画 2× 再线性缩下来。
-    blitter: da_world::Blitter,
-    offscreen: da_world::Offscreen,
-    ss: u32,
+    /// 球画布。保留 `da_shell_render/resize` 语义，Swift 启动流程不变。
+    ball: Box<DaView>,
+    /// 球内动物（叠在场景之上）。与宠窗各自一份 uniform。
+    pet_renderer: da_world::PetRenderer,
+    /// 桌面段的真 3D 渲染器（Lane 3）。
+    pet3d: da_world::Pet3dRenderer,
+    /// `DA_PET_LOG=1` 时每秒打一行状态。
+    log_frames: u32,
+}
+
+impl DaView {
+    fn new(
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        kind: ViewKind,
+        layer: *mut c_void,
+        width: u32,
+        height: u32,
+        backing: f32,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+
+        anyhow::ensure!(!layer.is_null(), "CAMetalLayer 指针为空");
+        anyhow::ensure!(width > 0 && height > 0, "尺寸非法: {width}x{height}");
+
+        // Safety: Swift 保证指针是活的 CAMetalLayer；wgpu 会 retain 它，
+        // 且 surface 的生命周期不超过本 view（宠窗在面板释放前先 free）。
+        let surface: wgpu::Surface<'static> = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+        }
+        .context("CAMetalLayer 创建 wgpu surface 失败")?;
+
+        let (format, alpha_mode) = pick_surface_format(&surface.get_capabilities(adapter));
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(device, &config);
+
+        let blitter = da_world::Blitter::new(device, format);
+        let ss = super_sample();
+        let offscreen = da_world::Offscreen::new(device, &blitter, format, width, height, ss);
+        let (ball_renderer, pet_renderer) = match kind {
+            ViewKind::Ball => (Some(da_world::Renderer::new(device, format)), None),
+            ViewKind::Pet => (None, Some(da_world::PetRenderer::new(device, format))),
+        };
+
+        Ok(Self {
+            kind,
+            surface,
+            config,
+            ball_renderer,
+            pet_renderer,
+            blitter,
+            offscreen,
+            ss,
+            size_px: (width, height),
+            backing,
+        })
+    }
+
+    fn render_ball(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &da_types::WorldDescriptor,
+        // 球内动物用 **shell 那一份** PetRenderer（球画布自己没有）。
+        pet: Option<(&da_world::PetRenderer, &PetPose)>,
+        pet3d: Option<&mut da_world::Pet3dRenderer>,
+    ) -> i32 {
+        if let Some(renderer) = self.ball_renderer.as_ref() {
+            renderer.update(queue, world);
+        }
+
+        let frame = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(device, &self.config);
+                return 1;
+            }
+            Err(err) => {
+                eprintln!("da_shell: surface error: {err}");
+                return 2;
+            }
+        };
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        if let Some(renderer) = self.ball_renderer.as_ref() {
+            renderer.draw(device, queue, &self.offscreen.view);
+        }
+        // 球内动物：叠在场景之上、blit 之前，所以和球一起被超采样。
+        if let Some((renderer, pose)) = pet {
+            if pose.alpha > 0.004 {
+                let (ow, oh) = self.offscreen.size();
+                let mut painted = false;
+                if pose.motion <= 0.5 {
+                    if let Some(r3) = pet3d {
+                        // 球内：真 3D 但压成深色剪影，并裁进圆盘
+                        let r = ow as f32 * 0.5 * 0.985;
+                        painted = r3.draw(
+                            device,
+                            queue,
+                            &self.offscreen.view,
+                            ow,
+                            oh,
+                            pose,
+                            da_world::pet3d::Pet3dOpts {
+                                shadow: 0.9,
+                                mask: Some((ow as f32 * 0.5, oh as f32 * 0.5, r)),
+                                silhouette: true,
+                                clear_color: false,
+                            },
+                        );
+                    }
+                }
+                if !painted {
+                    renderer.update(queue, pose);
+                    renderer.draw(device, queue, &self.offscreen.view, false);
+                }
+            }
+        }
+        self.blitter
+            .draw(device, queue, &self.offscreen.bind_group, &view);
+        frame.present();
+        0
+    }
+
+    fn render_pet(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pose: &PetPose,
+        pet3d: Option<&mut da_world::Pet3dRenderer>,
+    ) -> i32 {
+        let frame = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(device, &self.config);
+                return 1;
+            }
+            Err(err) => {
+                eprintln!("da_pet_view: surface error: {err}");
+                return 2;
+            }
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let (ow, oh) = self.offscreen.size();
+        let mut painted = false;
+        if pose.motion > 0.5 {
+            if let Some(r3) = pet3d {
+                painted = r3.draw(
+                    device,
+                    queue,
+                    &self.offscreen.view,
+                    ow,
+                    oh,
+                    pose,
+                    da_world::pet3d::Pet3dOpts::default(),
+                );
+            }
+        }
+        if std::env::var("DA_PET3D_LOG").is_ok() {
+            eprintln!(
+                "pet3d: motion={:.2} kind={} alpha={:.2} act={} p={:.2} scale={:.1} origin={:?} off={}x{} painted={}",
+                pose.motion, pose.kind.index(), pose.alpha, pose.action, pose.act_p, pose.scale_px, pose.origin_px, ow, oh, painted
+            );
+        }
+        if !painted {
+            if let Some(renderer) = self.pet_renderer.as_ref() {
+                renderer.update(queue, pose);
+                renderer.draw(device, queue, &self.offscreen.view, true);
+            }
+        }
+        self.blitter
+            .draw(device, queue, &self.offscreen.bind_group, &view);
+        frame.present();
+        0
+    }
+
+    fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(device, &self.config);
+        self.offscreen
+            .ensure(device, &self.blitter, width, height, self.ss);
+        self.size_px = (width, height);
+    }
+}
+
+/// 两个窗口都要逐像素透明，所以统一走 PostMultiplied；不支持时退回第一个可选值。
+fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> (wgpu::TextureFormat, wgpu::CompositeAlphaMode) {
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|f| f.is_srgb())
+        .unwrap_or(caps.formats[0]);
+    let alpha_mode = if caps
+        .alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
+    {
+        wgpu::CompositeAlphaMode::PostMultiplied
+    } else {
+        caps.alpha_modes[0]
+    };
+    (format, alpha_mode)
 }
 
 impl DaShell {
@@ -51,19 +291,18 @@ impl DaShell {
             ..Default::default()
         });
 
-        // Safety: Swift 保证指针是活的 CAMetalLayer；wgpu 会 retain 它，
-        // 且 surface 的生命周期不超过壳（壳在 AppDelegate 里持有到退出）。
-        let surface: wgpu::Surface<'static> = unsafe {
+        // adapter 为了兼容球 surface 而选；宠窗复用同一个 adapter 查 caps（不重复请求）。
+        let probe: wgpu::Surface<'static> = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
         }
         .context("CAMetalLayer 创建 wgpu surface 失败")?;
-
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
+            compatible_surface: Some(&probe),
             force_fallback_adapter: false,
         }))
         .context("没有可用的 Metal adapter")?;
+        drop(probe);
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -75,95 +314,80 @@ impl DaShell {
         ))
         .context("请求 Metal device 失败")?;
 
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
-        let alpha_mode = if caps
-            .alpha_modes
-            .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
-        {
-            wgpu::CompositeAlphaMode::PostMultiplied
-        } else {
-            caps.alpha_modes[0]
-        };
-
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
+        let ball = DaView::new(
+            &instance,
+            &adapter,
+            &device,
+            ViewKind::Ball,
+            layer,
             width,
             height,
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-        };
-        surface.configure(&device, &config);
-
-        let renderer = da_world::Renderer::new(&device, format);
-        let blitter = da_world::Blitter::new(&device, format);
-        let ss = super_sample();
-        let offscreen = da_world::Offscreen::new(&device, &blitter, format, width, height, ss);
+            1.0,
+        )
+        .context("球画布创建失败")?;
+        let ball_format = ball.config.format;
+        let pet_renderer = da_world::PetRenderer::new(&device, ball_format);
+        let pet3d = da_world::Pet3dRenderer::new(&device, &queue, ball_format);
 
         Ok(Self {
             core,
             #[cfg(feature = "audio")]
             audio,
             _instance: instance,
-            surface,
+            adapter,
             device,
             queue,
-            config,
-            renderer,
-            blitter,
-            offscreen,
-            ss,
+            ball: Box::new(ball),
+            pet_renderer,
+            pet3d,
+            log_frames: 0,
         })
     }
 
+    /// 球内动物的姿态：只在可见时构造，`alpha = 0` 时返回 `None`（零合成开销）。
+    fn ball_pet_pose(&self) -> Option<PetPose> {
+        let pet = self.core.pet();
+        if pet.ball_alpha() <= 0.004 {
+            return None;
+        }
+        // 离屏是 ss 倍尺寸，姿态必须按离屏像素算，否则会画小一半并偏向左下。
+        let (w, _h) = self.ball.size_px;
+        Some(pet.pose_ball(w * self.ball.ss))
+    }
+
     fn render(&mut self) -> i32 {
-        self.renderer.update(&self.queue, &self.core.world());
-
-        let frame = match self.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.config);
-                return 1;
+        let world = self.core.world();
+        let pose = self.ball_pet_pose();
+        if std::env::var("DA_PET_LOG").is_ok() {
+            self.log_frames += 1;
+            if self.log_frames % 30 == 0 {
+                let pet = self.core.pet();
+                eprintln!(
+                    "pet: state={:?} act={:?} ball_alpha={:.2} pos={:?} desk={:?} pose={}",
+                    pet.state(),
+                    pet.action(),
+                    pet.ball_alpha(),
+                    pet.ball_pos(),
+                    pet.desk_pos(),
+                    pose.as_ref().map(|p| format!("o={:?} s={:.1} a={:.2}", p.origin_px, p.scale_px, p.alpha)).unwrap_or_default()
+                );
             }
-            Err(err) => {
-                eprintln!("da_shell: surface error: {err}");
-                return 2;
-            }
-        };
-
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        // 1) 画到 N 倍离屏  2) 双线性缩到 CAMetalLayer
-        self.renderer
-            .draw(&self.device, &self.queue, &self.offscreen.view);
-        self.blitter.draw(
-            &self.device,
-            &self.queue,
-            &self.offscreen.bind_group,
-            &view,
-        );
-        frame.present();
-        0
+        }
+        let DaShell {
+            device,
+            queue,
+            ball,
+            pet_renderer,
+            pet3d,
+            ..
+        } = self;
+        let pet = pose.as_ref().map(|p| (&*pet_renderer, p));
+        ball.render_ball(device, queue, &world, pet, Some(pet3d))
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
-        self.offscreen
-            .ensure(&self.device, &self.blitter, width, height, self.ss);
+        let DaShell { device, ball, .. } = self;
+        ball.resize(device, width, height);
     }
 }
 
@@ -179,7 +403,7 @@ fn super_sample() -> u32 {
 /// ABI 版本，Swift 侧可断言；改动函数签名时 +1。
 #[no_mangle]
 pub extern "C" fn da_abi_version() -> u32 {
-    6
+    7
 }
 
 /// 创建壳。失败返回空指针，并往 stderr 打原因。
@@ -731,13 +955,345 @@ pub extern "C" fn da_music_track_string(
 }
 
 /// 鼠标进入/离开球体：core 内部按 90ms 时间常数过渡，壳只需给出布尔值。
+/// ---- 宠物（C ABI v7）----
+///
+/// 分工：core 只管状态机与姿态；窗口创建、命中轮询、坐标换算、菜单都在壳里。
+/// 坐标约定：`q` 是球内归一化（[-1,1]，y 向上）；`x/y` 是 AppKit 全局 pt（左下原点）。
+
+/// 建宠物画布。`w/h` 是像素尺寸，`backing` 是 pt→px 倍率（宠物窗固定 96pt）。
+#[no_mangle]
+pub extern "C" fn da_pet_view_new(
+    shell: *mut DaShell,
+    layer: *mut c_void,
+    width: u32,
+    height: u32,
+    backing: f32,
+) -> *mut DaView {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return std::ptr::null_mut();
+    };
+    let backing = if backing.is_finite() && backing > 0.0 {
+        backing.clamp(1.0, 3.0)
+    } else {
+        1.0
+    };
+    match DaView::new(
+        &shell._instance,
+        &shell.adapter,
+        &shell.device,
+        ViewKind::Pet,
+        layer,
+        width,
+        height,
+        backing,
+    ) {
+        Ok(view) => Box::into_raw(Box::new(view)),
+        Err(err) => {
+            eprintln!("da_pet_view_new 失败: {err:#}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 画一帧宠物窗。0 成功 / 1 lost（已自动重配）/ 2 其他。
+#[no_mangle]
+pub extern "C" fn da_pet_view_render(shell: *mut DaShell, view: *mut DaView) -> i32 {
+    let (Some(shell), Some(view)) = (unsafe { shell.as_mut() }, unsafe { view.as_mut() }) else {
+        return -1;
+    };
+    let backing = view.backing;
+    let (w, h) = view.size_px;
+    let pose = shell.core.pet().pose_window(
+        (w as f32 / backing, h as f32 / backing),
+        backing,
+        view.ss as f32,
+    );
+    let DaShell { device, queue, .. } = shell;
+    view.render_pet(device, queue, &pose, Some(&mut shell.pet3d))
+}
+
+#[no_mangle]
+pub extern "C" fn da_pet_view_resize(shell: *mut DaShell, view: *mut DaView, width: u32, height: u32) {
+    let (Some(shell), Some(view)) = (unsafe { shell.as_mut() }, unsafe { view.as_mut() }) else {
+        return;
+    };
+    let DaShell { device, .. } = shell;
+    view.resize(device, width, height);
+}
+
+/// 释放宠物画布。**必须先于面板/layer 释放**，否则 wgpu 会拿到悬垂 layer。
+#[no_mangle]
+pub extern "C" fn da_pet_view_free(view: *mut DaView) {
+    if !view.is_null() {
+        // Safety: 指针来自 da_pet_view_new 的 Box::into_raw，且只释放一次。
+        drop(unsafe { Box::from_raw(view) });
+    }
+}
+
+/// 球内命中：1 = 在动物身上。
+#[no_mangle]
+pub extern "C" fn da_pet_ball_hit(shell: *mut DaShell, qx: f32, qy: f32) -> i32 {
+    unsafe { shell.as_ref() }
+        .map(|s| s.core.pet().hit_ball(qx, qy) as i32)
+        .unwrap_or(0)
+}
+
+/// 桌面命中（屏幕全局 pt）：1 = 在动物身上。
+#[no_mangle]
+pub extern "C" fn da_pet_hit(shell: *mut DaShell, x: f32, y: f32) -> i32 {
+    unsafe { shell.as_ref() }
+        .map(|s| s.core.pet().hit_desk(x, y) as i32)
+        .unwrap_or(0)
+}
+
+/// 球内开始拖动物：1 = 吃下这次手势（壳不应再拖窗口）。
+#[no_mangle]
+pub extern "C" fn da_pet_ball_begin_drag(shell: *mut DaShell, qx: f32, qy: f32) -> i32 {
+    unsafe { shell.as_mut() }
+        .map(|s| s.core.pet_mut().begin_ball_drag(qx, qy) as i32)
+        .unwrap_or(0)
+}
+
+/// 球内拖动中：返回 1 表示已越过出球阈值，壳该调 `da_pet_detach`。
+#[no_mangle]
+pub extern "C" fn da_pet_drag_ball(shell: *mut DaShell, qx: f32, qy: f32) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return 0;
+    };
+    let pet = shell.core.pet_mut();
+    pet.drag_ball(qx, qy);
+    pet.should_detach() as i32
+}
+
+/// 交接出球：`x/y` 是脚底锚点的屏幕 pt。之后 `da_pet_view_new` 由壳按需调用。
+#[no_mangle]
+pub extern "C" fn da_pet_detach(shell: *mut DaShell, x: f32, y: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().detach_to((x, y));
+    }
+}
+
+/// 拖出后指针仍在动（手势还归球窗）：更新桌面位置。1 = 已进入桌面段。
+#[no_mangle]
+pub extern "C" fn da_pet_follow(shell: *mut DaShell, x: f32, y: f32) -> i32 {
+    unsafe { shell.as_mut() }
+        .map(|s| s.core.pet_mut().follow_desk(x, y) as i32)
+        .unwrap_or(0)
+}
+
+/// 球内拖着但没越阈值就松手：回滚。
+#[no_mangle]
+pub extern "C" fn da_pet_cancel_drag(shell: *mut DaShell) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().cancel_ball_drag();
+    }
+}
+
+/// 桌面拖动开始：1 = 吃下。
+#[no_mangle]
+pub extern "C" fn da_pet_begin_drag(shell: *mut DaShell, x: f32, y: f32) -> i32 {
+    unsafe { shell.as_mut() }
+        .map(|s| s.core.pet_mut().begin_desk_drag(x, y) as i32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn da_pet_drag(shell: *mut DaShell, x: f32, y: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().drag_desk(x, y);
+        shell.core.pet_mut().follow_desk(x, y);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn da_pet_end_drag(shell: *mut DaShell, x: f32, y: f32, canceled: i32) {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return;
+    };
+    if canceled != 0 {
+        shell.core.pet_mut().follow_desk(x, y);
+        return;
+    }
+    shell.core.pet_mut().end_desk_drag(x, y);
+}
+
+#[no_mangle]
+pub extern "C" fn da_pet_click(shell: *mut DaShell) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().click();
+    }
+}
+
+/// 指针进入 / 离开宠物（壳每帧按 `da_pet_hit` 的结果上报，只在变化时调用）。
+#[no_mangle]
+pub extern "C" fn da_pet_hover(shell: *mut DaShell, on: i32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().set_hover(on != 0);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn da_pet_go_home(shell: *mut DaShell) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().go_home();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn da_pet_hide(shell: *mut DaShell) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().hide();
+    }
+}
+
+/// 右键「换一只」。
+#[no_mangle]
+pub extern "C" fn da_pet_cycle_kind(shell: *mut DaShell) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().cycle_kind();
+    }
+}
+
+/// 桌面宠物 bbox（屏幕 pt，`x y w h`）；不可见时返回 0。
+#[no_mangle]
+pub unsafe extern "C" fn da_pet_bbox(shell: *mut DaShell, out: *mut f32) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(shell) = (unsafe { shell.as_ref() }) else {
+        return 0;
+    };
+    let b = shell.core.pet().bbox();
+    unsafe {
+        *out.add(0) = b.x;
+        *out.add(1) = b.y;
+        *out.add(2) = b.w;
+        *out.add(3) = b.h;
+    }
+    (b.w > 0.0) as i32
+}
+
+/// 脚底锚点的屏幕 pt（宠窗摆位用）。
+#[no_mangle]
+pub unsafe extern "C" fn da_pet_pos(shell: *mut DaShell, out: *mut f32) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let Some(shell) = (unsafe { shell.as_ref() }) else {
+        return 0;
+    };
+    let p = shell.core.pet().desk_pos();
+    unsafe {
+        *out.add(0) = p.0;
+        *out.add(1) = p.1;
+    }
+    1
+}
+
+/// 壳每帧告知球心与半径（屏幕 pt）：吸附回家、漫游目标都靠它。
+#[no_mangle]
+pub extern "C" fn da_pet_set_ball(shell: *mut DaShell, cx: f32, cy: f32, radius: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        if cx.is_finite() && cy.is_finite() && radius.is_finite() && radius > 1.0 {
+            shell.core.pet_mut().set_ball((cx, cy), radius);
+        }
+    }
+}
+
+/// 球的左右偏好：`from_right != 0` 表示球在屏幕右半边，动物从右边入场向左走。
+/// 传 0 之外的负值（-1）表示回到随机。
+#[no_mangle]
+pub unsafe extern "C" fn da_pet_set_side(shell: *mut DaShell, from_right: i32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        let pref = match from_right {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        shell.core.pet_mut().set_side_pref(pref);
+    }
+}
+
+/// 窗口候选（每窗口 `x y w h`，屏幕 pt，左下原点），n ≤ 64。
+#[no_mangle]
+pub unsafe extern "C" fn da_pet_set_candidates(shell: *mut DaShell, xywh: *const f32, n: u32) {
+    if xywh.is_null() || n == 0 {
+        if let Some(shell) = unsafe { shell.as_mut() } {
+            shell.core.pet_mut().set_candidates(&[]);
+        }
+        return;
+    }
+    let n = (n as usize).min(64);
+    let raw = unsafe { std::slice::from_raw_parts(xywh, n * 4) };
+    let list: Vec<da_app::Rect> = raw
+        .chunks_exact(4)
+        .filter(|c| c.iter().all(|v| v.is_finite()))
+        .map(|c| da_app::Rect::new(c[0], c[1], c[2], c[3]))
+        .collect();
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().set_candidates(&list);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn da_pet_set_scale(shell: *mut DaShell, px: u32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().set_scale_pt(px as f32);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn da_pet_set_enabled(shell: *mut DaShell, on: i32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().set_enabled(on != 0);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn da_pet_enabled(shell: *mut DaShell) -> i32 {
+    unsafe { shell.as_ref() }
+        .map(|s| s.core.pet().enabled() as i32)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn da_pet_set_paused(shell: *mut DaShell, paused: i32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().set_paused(paused != 0);
+    }
+}
+
+/// 当前状态编号（见 `PetState::code`），壳据此决定宠窗显隐。
+#[no_mangle]
+pub extern "C" fn da_pet_state(shell: *mut DaShell) -> u32 {
+    unsafe { shell.as_ref() }
+        .map(|s| s.core.pet().state().code())
+        .unwrap_or(0)
+}
+
+/// 当前动物编号（0 鹿 … 5 猫）。
+#[no_mangle]
+pub extern "C" fn da_pet_kind(shell: *mut DaShell) -> u32 {
+    unsafe { shell.as_ref() }
+        .map(|s| s.core.pet().kind().index())
+        .unwrap_or(0)
+}
+
+/// 这一帧需不需要画宠物窗（静止停帧）。
+#[no_mangle]
+pub extern "C" fn da_pet_need_frame(shell: *mut DaShell) -> i32 {
+    unsafe { shell.as_ref() }
+        .map(|s| s.core.pet().wants_frame() as i32)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn abi_version_is_six() {
-        assert_eq!(da_abi_version(), 6);
+    fn abi_version_is_seven() {
+        assert_eq!(da_abi_version(), 7);
     }
 
     #[test]
@@ -750,6 +1306,36 @@ mod tests {
         da_shell_clear_weather(null);
         da_shell_set_paused(null, true);
         da_shell_free(null);
+
+        // 宠物导出：空指针一律 no-op / 0，绝不 panic 跨 FFI。
+        assert!(da_pet_view_new(null, std::ptr::null_mut(), 96, 96, 2.0).is_null());
+        assert_eq!(da_pet_view_render(null, std::ptr::null_mut()), -1);
+        da_pet_view_resize(null, std::ptr::null_mut(), 1, 1);
+        da_pet_view_free(std::ptr::null_mut());
+        assert_eq!(da_pet_ball_hit(null, 0.0, 0.0), 0);
+        assert_eq!(da_pet_hit(null, 0.0, 0.0), 0);
+        assert_eq!(da_pet_ball_begin_drag(null, 0.0, 0.0), 0);
+        assert_eq!(da_pet_drag_ball(null, 0.0, 0.0), 0);
+        da_pet_detach(null, 0.0, 0.0);
+        assert_eq!(da_pet_follow(null, 0.0, 0.0), 0);
+        da_pet_cancel_drag(null);
+        assert_eq!(da_pet_begin_drag(null, 0.0, 0.0), 0);
+        da_pet_drag(null, 0.0, 0.0);
+        da_pet_end_drag(null, 0.0, 0.0, 0);
+        da_pet_click(null);
+        da_pet_go_home(null);
+        da_pet_hide(null);
+        da_pet_cycle_kind(null);
+        da_pet_set_ball(null, 0.0, 0.0, 0.0);
+        unsafe { da_pet_set_side(null, 1) };
+        unsafe { da_pet_set_candidates(null, std::ptr::null(), 0) };
+        da_pet_set_scale(null, 64);
+        da_pet_set_enabled(null, 1);
+        assert_eq!(da_pet_enabled(null), 0);
+        da_pet_set_paused(null, 1);
+        assert_eq!(da_pet_state(null), 0);
+        assert_eq!(da_pet_kind(null), 0);
+        assert_eq!(da_pet_need_frame(null), 0);
 
         #[cfg(feature = "audio")]
         {

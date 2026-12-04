@@ -22,7 +22,13 @@ final class BallView: NSView {
     var onClick: (() -> Void)?
     /// 点在球左右两侧的白色箭头上：-1 = 上一景，+1 = 下一景。
     var onArrow: ((Int) -> Void)?
+    /// 球内小动物：按下返回 true 表示这次手势归宠物（不要再拖窗口）。
+    var onPetDown: ((NSPoint) -> Bool)?
+    var onPetDrag: ((NSPoint) -> Void)?
+    var onPetUp: ((NSPoint) -> Void)?
+    var onPetClick: ((NSPoint) -> Void)?
 
+    private var petGesture = false
     private var dragStartMouse: NSPoint?
     private var dragStartOrigin: NSPoint?
     private var moved = false
@@ -56,10 +62,19 @@ final class BallView: NSView {
     // MARK: 拖拽 / 点击
 
     override func mouseDown(with event: NSEvent) {
-        dragStartMouse = NSEvent.mouseLocation
+        let screen = NSEvent.mouseLocation
+        // 判定顺序：动物 > 箭头 > 空白（箭头是功能，动物是装饰，但动物在箭头前方）。
+        if let onPetDown, onPetDown(screen) {
+            petGesture = true
+            moved = false
+            dragStartMouse = screen
+            return
+        }
+        petGesture = false
+        dragStartMouse = screen
         dragStartOrigin = window?.frame.origin
         moved = false
-        arrowZone = arrowZoneAt(NSEvent.mouseLocation)
+        arrowZone = arrowZoneAt(screen)
     }
 
     /// 箭头热区：和 shader 里画的位置同口径（球半径归一化后的 q 坐标）。
@@ -77,6 +92,15 @@ final class BallView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if petGesture {
+            let screen = NSEvent.mouseLocation
+            if let m0 = dragStartMouse,
+               abs(screen.x - m0.x) > clickSlop || abs(screen.y - m0.y) > clickSlop {
+                moved = true
+            }
+            onPetDrag?(screen)
+            return
+        }
         guard let window,
               let m0 = dragStartMouse,
               let origin0 = dragStartOrigin
@@ -92,6 +116,17 @@ final class BallView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if petGesture {
+            let screen = NSEvent.mouseLocation
+            onPetUp?(screen)
+            // 没位移就是"点一下动物"：交给 core 做反应动作。
+            if !moved {
+                onPetClick?(screen)
+            }
+            petGesture = false
+            moved = false
+            return
+        }
         if !moved {
             if arrowZone != 0 {
                 onArrow?(arrowZone)
@@ -254,6 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hoverTimer: Timer?
     private var statusItem: NSStatusItem!
     private var settingsPanel: SettingsPanel!
+    private var pet: PetController?
     private var screenshot: ScreenshotController!
     private var screenshotHotKeys: ScreenshotHotKeys?
     private var screenRecorder: ScreenRecorderController!
@@ -262,6 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var shortcutSettingsWindow: ShortcutSettingsWindowController?
     private var regionShotItem: NSMenuItem?
     private var longShotItem: NSMenuItem?
+    private var stitchShotItem: NSMenuItem?
     private var weatherRows: [WeatherAudioRow] = []
     private var ambienceRow: AudioVolumeRow!
     private var musicVolumeRow: AudioVolumeRow!
@@ -318,9 +355,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.setActivationPolicy(.accessory)
         buildStatusItem()
         buildWindow()
+        announceBuild()
         guard startShell() else { return }
         // 先让帧循环跑起来，再注册媒体键；MediaPlayer 初始化不应阻塞渲染。
         startTimers()
+        pet = PetController(shell: { [weak self] in self?.shell }, ballWindow: window)
+        pet?.start()
         startWeather()
         setupScreenshot()
         setupScreenRecorder()
@@ -393,6 +433,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hoverTimer?.invalidate()
         musicTimer?.invalidate()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        pet?.shutdown()
+        pet = nil
         if let shell {
             da_shell_free(shell)
             self.shell = nil
@@ -421,6 +463,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ballView = BallView(frame: frame)
         ballView.onClick = { [weak self] in self?.popUpMenu() }
         ballView.onArrow = { [weak self] step in self?.stepScene(step) }
+        ballView.onPetDown = { [weak self] p in self?.pet?.ballMouseDown(p) ?? false }
+        ballView.onPetDrag = { [weak self] p in self?.pet?.ballMouseDragged(p) }
+        ballView.onPetUp = { [weak self] p in self?.pet?.ballMouseUp(p) }
+        ballView.onPetClick = { [weak self] p in self?.pet?.ballClick() }
         window.contentView = ballView
 
         weatherOverlay = WeatherOverlay(frame: frame)
@@ -549,6 +595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let dt = UInt32(max(1, min(100, elapsedMs)))
         da_shell_tick(shell, dt)
+        pet?.tick(dtMs: dt)
         let code = da_shell_render(shell)
         if !firstFrameLogged {
             firstFrameLogged = true
@@ -591,6 +638,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // MARK: - 菜单栏
+
+    /// 这一份二进制是什么时候编出来的：状态栏 toolTip 会带上它，
+    /// 免得"改完重启还是旧的"分不清到底是没重启还是跑的是另一个实例。
+    private func buildStamp() -> String {
+        let path = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        guard let date = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate]
+                as? Date else { return "未知" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
+    /// 启动时把版本和"是不是已经有旧实例在跑"说清楚
+    private func announceBuild() {
+        let stamp = buildStamp()
+        statusItem.button?.toolTip = "桌面小助理 · 构建 \(stamp)"
+        NSLog("da-build: 构建时间 %@ 进程 %d", stamp, ProcessInfo.processInfo.processIdentifier)
+        guard let id = Bundle.main.bundleIdentifier else { return }
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+        guard !others.isEmpty else { return }
+        // 不再弹模态窗打扰：多实例只写日志，版本信息挂在菜单栏 tooltip 上
+        NSLog("da-build: 已有 %d 个旧实例在跑，热键/界面可能仍归旧的管（构建 %@）", others.count, stamp)
+    }
 
     private func buildStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -697,6 +768,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         longItem.target = self
         screenshotMenu.addItem(longItem)
         longShotItem = longItem
+
+        let stitchItem = NSMenuItem(
+            title: "手动拼接",
+            action: #selector(startStitchShot),
+            keyEquivalent: ""
+        )
+        stitchItem.target = self
+        screenshotMenu.addItem(stitchItem)
+        stitchShotItem = stitchItem
 
         screenshotMenu.addItem(.separator())
         let folderItem = NSMenuItem(
@@ -844,6 +924,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 点球 / 右键球：在指针位置弹出同一份菜单（菜单栏是第二入口，这里是对等的第一入口）。
     private func popUpMenu() {
         guard let menu = statusItem.menu else { return }
+        pet?.attachMenuItems(to: menu)
         // 指针在球内时菜单会盖住球，先让它错开一点点，靠下左弹出
         let mouse = NSEvent.mouseLocation
         var at = NSPoint(x: mouse.x - 8, y: mouse.y + 6)
@@ -1349,6 +1430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let hotKeys = ScreenshotHotKeys()
         hotKeys.onRegion = { [weak self] in self?.startRegionShot() }
         hotKeys.onLong = { [weak self] in self?.startLongShot() }
+        hotKeys.onStitch = { [weak self] in self?.startStitchShot() }
         hotKeys.install()
         screenshotHotKeys = hotKeys
         applyDebugHotKeys(to: hotKeys)
@@ -1363,6 +1445,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func startLongShot() {
         screenshot?.beginLongCapture()
+    }
+
+    @objc private func startStitchShot() {
+        screenshot?.beginStitchCapture()
     }
 
     /// 调试用：DA_SHOT_HOTKEYS="region:keycode:mods;long:keycode:mods"
@@ -1388,6 +1474,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         regionShotItem?.keyEquivalent = ""
         longShotItem?.title = "滚动长截屏　\(hotKeys.longCombo.display)"
         longShotItem?.keyEquivalent = ""
+        stitchShotItem?.title = "手动拼接　\(hotKeys.stitchCombo.display)"
+        stitchShotItem?.keyEquivalent = ""
     }
 
     @objc private func openShortcutSettings() {
