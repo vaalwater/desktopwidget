@@ -288,7 +288,8 @@ final class ScreenshotSelectionView: NSView {
 }
 
 final class ScreenshotSelectionOverlay {
-    enum Mode { case region, window }
+    /// window = 点一下即整窗；windowFrame = 先点选窗口，再在窗口里拖出取景范围（手动拼接用）
+    enum Mode { case region, window, windowFrame }
 
     let mode: Mode
     var onRect: ((NSRect) -> Void)?
@@ -411,6 +412,15 @@ final class ScreenshotSelectionOverlay {
             closeOverlays()
             let callback = onWindow
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { callback?(picked, nil, point) }
+        case .windowFrame:
+            // 手动拼接：第一次按下只锁定窗口，随后由用户拖出自己的取景范围。
+            guard let picked = WindowPicker.window(at: point, excludingPID: getpid()) else { return }
+            pickedWindow = picked
+            hovered = picked
+            windowDragOrigin = point
+            windowRegion = NSRect(origin: point, size: .zero)
+            windowArmed = true
+            refresh()
         }
     }
 
@@ -424,7 +434,7 @@ final class ScreenshotSelectionOverlay {
                 width: abs(point.x - origin.x),
                 height: abs(point.y - origin.y)
             )
-        case .window:
+        case .window, .windowFrame:
             guard let origin = windowDragOrigin, let window = pickedWindow else { return }
             let raw = NSRect(
                 x: min(origin.x, point.x),
@@ -453,7 +463,7 @@ final class ScreenshotSelectionOverlay {
                 return
             }
             finish(rect: selection)
-        case .window:
+        case .window, .windowFrame:
             guard let picked = pickedWindow else { return }
             // 第一次点击只选窗体，保持覆盖层继续等第二次拖框/点击。
             guard windowArmed else {
@@ -476,7 +486,11 @@ final class ScreenshotSelectionOverlay {
     }
 
     func mouseMoved(to point: NSPoint) {
-        guard case .window = mode, !finished else { return }
+        switch mode {
+        case .region: return
+        case .window, .windowFrame: break
+        }
+        guard !finished else { return }
         // 已选窗体后不再跟随鼠标换高亮，避免画框过程中跳到别的窗。
         if pickedWindow != nil { return }
         let picked = WindowPicker.window(at: point, excludingPID: getpid())
@@ -565,7 +579,7 @@ final class ScreenshotSelectionOverlay {
                 drawHint(in: view)
             }
 
-        case .window:
+        case .window, .windowFrame:
             if let hovered {
                 let windowHole = local(hovered.appKitBounds)
                 let regionHole = local(windowRegion)
@@ -661,12 +675,23 @@ final class ScreenshotSelectionOverlay {
         }
     }
 
-    private func drawHint(in view: NSView) {
-        let text = mode == .region
-            ? "拖拽选择截屏区域　·　Esc 取消"
-            : (pickedWindow == nil
+    private var hintText: String {
+        switch mode {
+        case .region:
+            return "拖拽选择截屏区域　·　Esc 取消"
+        case .window:
+            return pickedWindow == nil
                 ? "① 单击选择要滚动的窗体　·　Esc 取消"
-                : "② 在窗体中拖拽框选区域（直接单击截整窗）　·　Esc 取消")
+                : "② 在窗体中拖拽框选区域（直接单击截整窗）　·　Esc 取消"
+        case .windowFrame:
+            return pickedWindow == nil
+                ? "① 单击选择要拼接的窗口　·　Esc 取消"
+                : "② 拖出取景范围，之后它就是这个相机　·　Esc 取消"
+        }
+    }
+
+    private func drawHint(in view: NSView) {
+        let text = hintText
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium),
             .foregroundColor: NSColor.white,
@@ -3865,6 +3890,26 @@ final class ScreenshotController {
         selection.show()
     }
 
+    // MARK: 手动拼接（相机取景框）
+
+    func beginStitchCapture() {
+        guard !busy else { return }
+        closeEditor()
+        guard ScreenshotPermission.ensureScreenCapture() else { return }
+        busy = true
+        hideBall()
+
+        StitchCaptureManager.begin { [weak self] image in
+            guard let self else { return }
+            self.busy = false
+            self.showBall()
+            guard let image else { return }
+            self.closeEditor()
+            self.autoSave(image)
+            self.openEditor(with: image)
+        }
+    }
+
     private func startLongCapture(
         window: PickerWindow, region: NSRect? = nil,
         cursorStart: NSPoint, anchor: NSPoint? = nil
@@ -4008,6 +4053,44 @@ final class ScreenshotController {
             let ok = ScreenshotStitchSelfTest.run()
             NSLog("shot-selftest: %@", ok ? "PASS" : "FAIL")
             exit(ok ? 0 : 1)
+        }
+
+        if env["DA_STITCH_REG_SELFTEST"] != nil {
+            let ok = StitchRegisterSelfTest.run()
+            NSLog("stitch-reg-selftest: %@", ok ? "PASS" : "FAIL")
+            exit(ok ? 0 : 1)
+        }
+
+        if env["DA_STITCH_SELFTEST"] != nil {
+            let ok = StitchSelfTest.run()
+            NSLog("stitch-selftest: %@", ok ? "PASS" : "FAIL")
+            exit(ok ? 0 : 1)
+        }
+
+        if env["DA_STITCH_INSPECTOR_TEST"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                StitchSelfTest.inspectorDemo(exitAfter: 6)
+            }
+        }
+
+        if let mode = env["DA_STITCH_UI_DEMO"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                StitchSmokeTest.uiDemo(windowID: nil, savePath: "/tmp/stitch/ui-\(mode).png")
+            }
+        }
+
+        if let spec = env["DA_STITCH_SMOKE"] {
+            // "windowID:输出路径:窗口归属关键字"，三者都可省
+            let parts = spec.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            let path = (parts.count > 1 && !parts[1].isEmpty)
+                ? parts[1]
+                : NSTemporaryDirectory() + "stitch-smoke.png"
+            let windowID = UInt32(parts[0]).map { CGWindowID($0) }
+            let owner = (parts.count > 2 && !parts[2].isEmpty) ? parts[2] : nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                let ok = StitchSmokeTest.run(savePath: path, windowID: windowID, ownerKeyword: owner)
+                exit(ok ? 0 : 1)
+            }
         }
 
         if env["DA_SHOT_TEST"] != nil {
@@ -4365,6 +4448,10 @@ struct ScreenshotHotKeyCombo: Codable, Equatable {
         keyCode: UInt32(kVK_ANSI_5),
         modifiers: UInt32(controlKey) | UInt32(optionKey)
     )
+    static let defaultStitch = ScreenshotHotKeyCombo(
+        keyCode: UInt32(kVK_ANSI_X),
+        modifiers: UInt32(shiftKey) | UInt32(cmdKey)
+    )
 
     var display: String {
         var text = ""
@@ -4403,25 +4490,30 @@ struct ScreenshotHotKeyCombo: Codable, Equatable {
 }
 
 final class ScreenshotHotKeys {
-    enum Kind { case region, long }
+    enum Kind { case region, long, stitch }
 
     private static let regionDefaultsKey = "da.screenshot.regionHotKey"
     private static let longDefaultsKey = "da.screenshot.longHotKey"
+    private static let stitchDefaultsKey = "da.screenshot.stitchHotKey"
 
     private var handler: EventHandlerRef?
     private var regionRef: EventHotKeyRef?
     private var longRef: EventHotKeyRef?
+    private var stitchRef: EventHotKeyRef?
     private var installed = false
 
     private(set) var regionCombo: ScreenshotHotKeyCombo
     private(set) var longCombo: ScreenshotHotKeyCombo
+    private(set) var stitchCombo: ScreenshotHotKeyCombo
 
     var onRegion: (() -> Void)?
     var onLong: (() -> Void)?
+    var onStitch: (() -> Void)?
 
     init() {
         regionCombo = ScreenshotHotKeys.load(ScreenshotHotKeys.regionDefaultsKey) ?? .defaultRegion
         longCombo = ScreenshotHotKeys.load(ScreenshotHotKeys.longDefaultsKey) ?? .defaultLong
+        stitchCombo = ScreenshotHotKeys.load(ScreenshotHotKeys.stitchDefaultsKey) ?? .defaultStitch
     }
 
     func install() {
@@ -4451,6 +4543,7 @@ final class ScreenshotHotKeys {
                 switch hotKeyID.id {
                 case 1: owner.onRegion?()
                 case 2: owner.onLong?()
+                case 3: owner.onStitch?()
                 default: break
                 }
             }
@@ -4468,6 +4561,7 @@ final class ScreenshotHotKeys {
 
         _ = register(regionCombo, identifier: 1, into: &regionRef)
         _ = register(longCombo, identifier: 2, into: &longRef)
+        _ = register(stitchCombo, identifier: 3, into: &stitchRef)
         installed = true
     }
 
@@ -4477,6 +4571,25 @@ final class ScreenshotHotKeys {
         switch kind {
         case .region: return setRegion(combo)
         case .long: return setLong(combo)
+        case .stitch: return setStitch(combo)
+        }
+    }
+
+    func setStitch(_ combo: ScreenshotHotKeyCombo) -> Bool {
+        let previous = stitchCombo
+        return swap(previous: previous, next: combo, key: ScreenshotHotKeys.stitchDefaultsKey) { [self] combo in
+            if let ref = stitchRef { UnregisterEventHotKey(ref) }
+            stitchRef = nil
+            var ref: EventHotKeyRef?
+            guard register(combo, identifier: 3, into: &ref) else {
+                var restore: EventHotKeyRef?
+                _ = register(previous, identifier: 3, into: &restore)
+                stitchRef = restore
+                return false
+            }
+            stitchRef = ref
+            stitchCombo = combo
+            return true
         }
     }
 

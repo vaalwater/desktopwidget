@@ -62,12 +62,13 @@ extension ScreenshotHotKeyCombo {
 
 final class ShortcutSettingsWindowController: NSObject {
     private enum Kind: Int, CaseIterable {
-        case region, long, recording
+        case region, long, stitch, recording
 
         var title: String {
             switch self {
             case .region: return "矩形截屏"
             case .long: return "滚动长截屏"
+            case .stitch: return "手动拼接"
             case .recording: return "矩形录屏"
             }
         }
@@ -76,6 +77,7 @@ final class ShortcutSettingsWindowController: NSObject {
             switch self {
             case .region: return "设置矩形截屏快捷键"
             case .long: return "设置长截屏快捷键"
+            case .stitch: return "设置手动拼接快捷键"
             case .recording: return "设置录屏快捷键"
             }
         }
@@ -99,7 +101,7 @@ final class ShortcutSettingsWindowController: NSObject {
     }
 
     private func buildWindow() -> NSWindow {
-        let contentRect = NSRect(x: 0, y: 0, width: 460, height: 286)
+        let contentRect = NSRect(x: 0, y: 0, width: 460, height: 330)
         let window = NSWindow(
             contentRect: contentRect,
             styleMask: [.titled, .closable],
@@ -116,17 +118,17 @@ final class ShortcutSettingsWindowController: NSObject {
 
         let header = NSTextField(labelWithString: "全局快捷键")
         header.font = .systemFont(ofSize: 13, weight: .semibold)
-        header.frame = NSRect(x: 28, y: 240, width: 300, height: 18)
+        header.frame = NSRect(x: 28, y: 284, width: 300, height: 18)
         content.addSubview(header)
 
         let hint = NSTextField(labelWithString: "App 在后台也能触发；点右侧快捷键可重新录制，Esc 取消。")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
-        hint.frame = NSRect(x: 28, y: 220, width: 400, height: 16)
+        hint.frame = NSRect(x: 28, y: 264, width: 400, height: 16)
         content.addSubview(hint)
 
         for (index, kind) in Kind.allCases.enumerated() {
-            let y = 166 - CGFloat(index) * 44
+            let y = 210 - CGFloat(index) * 44
 
             let label = NSTextField(labelWithString: kind.title)
             label.font = .systemFont(ofSize: 13)
@@ -160,6 +162,7 @@ final class ShortcutSettingsWindowController: NSObject {
         switch kind {
         case .region: return screenshotHotKeys?.regionCombo
         case .long: return screenshotHotKeys?.longCombo
+        case .stitch: return screenshotHotKeys?.stitchCombo
         case .recording: return recordingHotKey?.combo
         }
     }
@@ -178,6 +181,8 @@ final class ShortcutSettingsWindowController: NSObject {
             succeeded = screenshotHotKeys?.update(kind: .region, combo: combo) ?? false
         case .long:
             succeeded = screenshotHotKeys?.update(kind: .long, combo: combo) ?? false
+        case .stitch:
+            succeeded = screenshotHotKeys?.update(kind: .stitch, combo: combo) ?? false
         case .recording:
             succeeded = recordingHotKey?.update(combo: combo) ?? false
         }

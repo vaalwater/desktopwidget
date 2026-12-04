@@ -52,19 +52,61 @@ swiftc -O -swift-version 5 \
   -framework CoreLocation \
   -framework AudioToolbox \
   -framework AudioUnit \
+  -framework AVFoundation \
+  -framework AVKit \
   -framework IOSurface \
   -framework CoreVideo \
   -framework ServiceManagement \
+  -framework Carbon \
+  -framework ApplicationServices \
+  -framework ScreenCaptureKit \
   "$HERE/Sources/main.swift" \
   "$HERE/Sources/Settings.swift" \
   "$HERE/Sources/Weather.swift" \
   "$HERE/Sources/WeatherForecastRow.swift" \
   "$HERE/Sources/WeatherOverlay.swift" \
   "$HERE/Sources/MusicOverlay.swift" \
+  "$HERE/Sources/Screenshot.swift" \
+  "$HERE/Sources/StitchCapture.swift" \
+  "$HERE/Sources/StitchRegister.swift" \
+  "$HERE/Sources/ScreenRecorder.swift" \
+  "$HERE/Sources/ShortcutSettings.swift" \
+  "$HERE/Sources/LongCaptureCore.swift" \
+  "$HERE/Sources/LongCaptureDrivers.swift" \
+  "$HERE/Sources/LongCaptureEngine.swift" \
   -o "$BIN"
 
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 \
-  || echo "warn: codesign 失败（本地运行一般仍可）"
+# 用本机 Apple Development 证书签名：签名稳定，屏幕录制/辅助功能授权不会因为重新编译就失效。
+# 注意：证书可能被吊销（Apple 在重发/重置证书时会把旧的 revoke），被吊销的证书
+# launchd 会在 spawn 阶段直接拒绝启动（open 报 POSIX 163 / Launch failed）。
+# 所以这里逐个试：签完用 spctl 看有没有 CERT_REVOKED，全都不行再退回 ad-hoc。
+SIGN_IDS=()
+[ -n "${DA_CODESIGN_IDENTITY:-}" ] && SIGN_IDS+=("$DA_CODESIGN_IDENTITY")
+while read -r hash; do
+  [ -n "$hash" ] && SIGN_IDS+=("$hash")
+done < <(security find-identity -v -p codesigning 2>/dev/null | awk '/"/ {print $2}')
+
+signed=""
+for id in "${SIGN_IDS[@]}"; do
+  codesign --force --deep --sign "$id" "$APP" >/dev/null 2>&1 || continue
+  SPCTL_OUT="$(spctl -a -vv "$APP" 2>&1 || true)"
+  case "$SPCTL_OUT" in
+  *CERT_REVOKED*)
+    echo "warn: 证书 $id 已被吊销，换下一张"
+    continue
+    ;;
+  esac
+  signed="$id"
+  break
+done
+
+if [ -n "$signed" ]; then
+  echo "==> codesign: $signed"
+else
+  echo "warn: 没有可用证书，改用 ad-hoc 签名（每次重编后屏幕录制权限可能需要重新授权）"
+  codesign --force --deep --sign - "$APP" >/dev/null 2>&1 \
+    || echo "warn: ad-hoc 签名失败（本地运行一般仍可）"
+fi
 
 echo "built: $APP"
 echo "run:   open \"$APP\"   # 或直接 \"$BIN\" 看 stderr"
