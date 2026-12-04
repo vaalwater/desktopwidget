@@ -42,20 +42,28 @@ enum WindowScanner {
                 }
             }
 
-            let rect = CGRect(
+            // 窗口可能有一部分探出屏幕（比如整扇窗挂在屏幕上方）：钳进屏幕，
+            // 这样"屋顶"永远在看得见的地方，宠物不会跳到屏幕外面去。
+            let union = screens.reduce(CGRect.null) { acc, screen in
+                acc.isNull ? screen.frame : acc.union(screen.frame)
+            }
+            var rect = CGRect(
                 x: cg.minX,
                 y: flipBase - cg.maxY,
                 width: cg.width,
                 height: cg.height
             )
+            if !union.isNull { rect = rect.intersection(union) }
+            guard !rect.isNull, rect.width >= 200, rect.height >= 120 else { continue }
 
-            // 全屏 App 不当目标（宠物贴上去会被压在下面）
-            let covered = screens.reduce(CGFloat(0)) { acc, screen in
+            // 全屏 App 不当目标（宠物贴上去会被压在下面）。
+            // 注意是"窗口占满整块屏幕"，不是"窗口自己全在屏里"——后者会把所有正常窗口都滤掉。
+            let fullscreen = screens.contains { screen in
                 let inter = screen.frame.intersection(rect)
-                return acc + (inter.isNull ? 0 : inter.width * inter.height)
+                let sa = screen.frame.width * screen.frame.height
+                return sa > 0 && !inter.isNull && inter.width * inter.height / sa > 0.95
             }
-            let area = rect.width * rect.height
-            if area > 0, covered / area > 0.95 { continue }
+            if fullscreen { continue }
 
             // 同一 owner + 同一矩形常出现多条（同进程多窗口共享 bounds）
             let key = "\(owner)-\(Int(rect.minX))-\(Int(rect.minY))-\(Int(rect.width))-\(Int(rect.height))"

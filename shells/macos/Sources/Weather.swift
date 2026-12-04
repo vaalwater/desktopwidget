@@ -144,7 +144,8 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
                 // 切回「自动」：立即回到所在地的兜底坐标，随后定位会校正。
                 place = currentWeatherPlace()
                 refresh(force: true)
-                locationManager.requestLocation()
+                // 这是用户主动选「自动（系统定位）」，这时才要系统定位权限（一次而已）。
+                requestPreciseLocation()
                 detectPlace()
             }
         }
@@ -166,10 +167,16 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
         // 时区城市只在两者都拿不到时兜底。
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-        if CLLocationManager.authorizationStatus() == .notDetermined {
-            locationManager.requestWhenInUseAuthorization()
+        // 启动时**不主动要定位权限**：以前这里在 notDetermined 下直接
+        // requestWhenInUseAuthorization()，每次启动都会弹一次授权框（ad-hoc 重签后
+        // 系统还经常不记住上一次的允许）。现在默认走免权限的 IP 粗定位，
+        // 只有用户在「天气城市… → 自动（系统定位）」里明确选过一次才去要权限。
+        switch CLLocationManager.authorizationStatus() {
+        case .authorized, .authorizedAlways:
+            locationManager.requestLocation()
+        default:
+            break
         }
-        locationManager.requestLocation()
         if manualPlace == nil { detectPlace() }
         refresh(force: true)
         // 每 15 分钟自动刷新一次天气。
@@ -177,6 +184,18 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
             self?.refresh(force: false)
         }
         if let timer { RunLoop.main.add(timer, forMode: .common) }
+    }
+
+    /// 用户主动选择「自动（系统定位）」时调用：这时才弹系统授权框。
+    func requestPreciseLocation() {
+        switch CLLocationManager.authorizationStatus() {
+        case .notDetermined:
+            locationManager.requestWhenInUseAuthorization()
+        case .authorized, .authorizedAlways:
+            locationManager.requestLocation()
+        default:
+            break // 已拒绝：不再打扰，继续用 IP 粗定位
+        }
     }
 
     /// 自动刷新周期（15 分钟）。

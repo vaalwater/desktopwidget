@@ -16,7 +16,9 @@ import QuartzCore
 private let petWindowSize: CGFloat = 96
 /// 脚底锚点在窗口内的位置（比例）：水平居中，距底 18%。
 private let petAnchorX: CGFloat = 0.5
-private let petAnchorY: CGFloat = 0.18
+// 猫舍身：模型脚底在贴图里约 0.10 处（离屏实测），desk_pos 语义是"脚底"，
+// 所以面板原点要按脚底对齐，否则沿窗口上边框走时会陷进窗口 ~7.5pt。
+private let petAnchorY: CGFloat = 0.10
 
 /// 宠物窗的内容视图：持 CAMetalLayer，并把鼠标事件交给控制器。
 final class PetContentView: NSView {
@@ -292,6 +294,8 @@ final class PetController: NSObject, NSMenuDelegate {
         }
     }
 
+    private var logTick = 0
+
     private func positionPanel() {
         guard let panel, let shell = shellProvider() else { return }
         var xy: [Float] = [0, 0]
@@ -303,6 +307,11 @@ final class PetController: NSObject, NSMenuDelegate {
         if abs(panel.frame.origin.x - origin.x) > 0.2 || abs(panel.frame.origin.y - origin.y) > 0.2 {
             panel.setFrameOrigin(origin)
         }
+        if ProcessInfo.processInfo.environment["DA_PET_LOG"] != nil, logTick % 60 == 0 {
+            NSLog("[panel] pos=(%.0f,%.0f) origin=(%.0f,%.0f) size=%.0f screen=%@",
+                  xy[0], xy[1], origin.x, origin.y, petWindowSize, NSScreen.screens.first?.frame.debugDescription ?? "-")
+        }
+        logTick &+= 1
     }
 
     /// 命中轮询：指针在宠物身上就关掉穿透，否则打开（事件落到下层真实窗口）。

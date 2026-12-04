@@ -647,11 +647,14 @@ impl Model {
                     .and_then(|i| json["materials"].get(i))
                     .and_then(|m| m["pbrMetallicRoughness"]["baseColorFactor"].as_array().cloned())
                     .map(|c| {
-                        // glTF 的 baseColor 是线性空间，直接取值偏暗；开方拉亮接近人眼观感
+                        // baseColorFactor 本身就是**线性**空间，整条管线全程线性、最后由
+                        // sRGB 目标做编码，所以这里原样用，不做任何"拉亮"。
+                        // （以前用 sqrt 近似 sRGB 编码：中间调还行，但深色会被抬成一片灰——
+                        //  公牛的躯干 0.0218 被抬成 0.15，蹄子/角的色差全糊掉，看着像灰色剪影。）
                         [
-                            (c[0].as_f64().unwrap_or(0.6) as f32).sqrt(),
-                            (c[1].as_f64().unwrap_or(0.6) as f32).sqrt(),
-                            (c[2].as_f64().unwrap_or(0.6) as f32).sqrt(),
+                            c[0].as_f64().unwrap_or(0.6) as f32,
+                            c[1].as_f64().unwrap_or(0.6) as f32,
+                            c[2].as_f64().unwrap_or(0.6) as f32,
                         ]
                     })
                     .unwrap_or([0.62, 0.55, 0.48]);
@@ -1101,7 +1104,7 @@ fn clip_for(kind: usize, action: PetAction) -> (&'static [&'static str], f32) {
             PetAction::Run => (&["Cat_Run", "Cat_Gallop_Run"], 1.0),
             // 原地踱步（悬停互动）：用 sphynx 的走
             PetAction::Pace => (&["Cat_Trot", "Cat_Walk"], 1.0),
-            PetAction::Graze => (&["Cat_Lick_Paw", "Cat_Groom", "Cat_Idle"], 1.0),
+            PetAction::Graze => (&["Cat_Sit", "Cat_Groom", "Cat_Idle"], 1.0),
             PetAction::Jump => (&["Cat_Leap_Jump"], 1.0),
             PetAction::Look => (&["Cat_Stalk_Hunt", "Cat_Idle"], 1.0),
             PetAction::Hop => (&["Cat_Leap_Jump"], 1.35),
@@ -1217,7 +1220,9 @@ impl Pet3dRenderer {
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
+                // 朝左时整只是"镜像 x"，三角形绕序会翻；若再按背面剔除，
+                // 正面全被剔掉，只剩内壁，看起来就是一片没有明暗的灰。
+                cull_mode: None,
                 ..Default::default()
             },
             depth_stencil: depth_state(true),

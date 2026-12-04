@@ -54,7 +54,7 @@ fn main() {
         scale_px: size as f32 * 0.78,
         view_px: [size as f32, size as f32],
         origin_px: [size as f32 * 0.5, size as f32 * 0.14],
-        mirror: 1.0,
+        mirror: std::env::var("DA_PET3D_MIRROR").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0),
         alpha: 1.0,
         breath: 0.6,
         look: [0.0, 0.0],

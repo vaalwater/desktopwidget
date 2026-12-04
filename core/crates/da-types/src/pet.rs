@@ -113,7 +113,6 @@ impl PetKind {
                 PetAction::Graze,
                 PetAction::Hiss,
                 PetAction::Bite,
-                PetAction::Climb,
                 PetAction::Spin,
             ],
         }

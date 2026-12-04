@@ -66,7 +66,11 @@ fn vs_main(in: VsIn) -> VsOut {
     out.clip = clip;
 
     let n3 = mat3x3<f32>(sk[0].xyz, sk[1].xyz, sk[2].xyz);
-    out.nrm = normalize(n3 * in.nrm);
+    var nrm = normalize(n3 * in.nrm);
+    // 朝左是"镜像 x"：几何翻了，法线也得跟着翻，否则主光点乘变成背光面，
+    // 整只动物会塌成一片没有明暗的灰（朝右彩色、朝左发灰就是这么来的）。
+    nrm.x = nrm.x * g.params.w;
+    out.nrm = nrm;
     out.col = in.col * g.tint.xyz;
     out.eye = p.xyz;
     out.uv = in.uv;
