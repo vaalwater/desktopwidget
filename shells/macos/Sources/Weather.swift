@@ -1,7 +1,8 @@
-// 实时天气：Open-Meteo（免 key）+ 按系统时区挑城市坐标。
+// 实时天气：Open-Meteo（免 key）+ 系统授权位置。
 //
 // 只负责取数与文案，界面（球心文字、右键菜单）在 main.swift 里更新。
-// 数据 10 分钟刷新一次；取不到时保留上一次结果，界面显示"天气暂不可用"。
+// 不再使用 IP 粗定位 / 时区城市 / 手选城市：未拿到授权位置就不显示天气。
+// 数据 15 分钟刷新一次；取不到时保留失败状态，界面显示“天气—”。
 
 import CoreLocation
 import Foundation
@@ -23,6 +24,17 @@ struct WeatherHour {
 struct WeatherChange {
     var minutes: Int
     var code: Int
+}
+
+enum WeatherLocationState {
+    /// 未请求过授权：不显示天气。
+    case unauthorized
+    /// 授权弹窗中或正在取系统位置：显示“查询中”。
+    case locating
+    /// 已拿到授权位置，天气按该位置展示。
+    case ready
+    /// 授权被拒 / 受限 / 无法取得位置：不显示天气。
+    case denied
 }
 
 /// WMO 天气码 → 中文（只取"晴 / 多云 / 阴 / 雨 / 雪 / 风"，雾归到阴）。
@@ -57,60 +69,21 @@ func weatherIconName(code: Int, windKmh: Double = 0) -> String {
     }
 }
 
-/// 系统时区 → 常用城市坐标；都不匹配就用东京。
 struct WeatherPlace {
     var name: String
     var lat: Double
     var lon: Double
 }
 
-private let knownPlaces: [String: (String, Double, Double)] = [
-    "Asia/Tokyo": ("东京", 35.68, 139.77),
-    "Asia/Shanghai": ("上海", 31.23, 121.47),
-    "Asia/Chongqing": ("重庆", 29.56, 106.55),
-    "Asia/Hong_Kong": ("香港", 22.32, 114.17),
-    "Asia/Taipei": ("台北", 25.03, 121.56),
-    "Asia/Seoul": ("首尔", 37.57, 126.98),
-    "Asia/Singapore": ("新加坡", 1.35, 103.82),
-    "Asia/Bangkok": ("曼谷", 13.75, 100.50),
-    "Asia/Dubai": ("迪拜", 25.20, 55.27),
-    "Asia/Kolkata": ("孟买", 19.08, 72.88),
-    "Europe/London": ("伦敦", 51.51, -0.13),
-    "Europe/Paris": ("巴黎", 48.86, 2.35),
-    "Europe/Berlin": ("柏林", 52.52, 13.40),
-    "Europe/Moscow": ("莫斯科", 55.75, 37.62),
-    "America/New_York": ("纽约", 40.71, -74.01),
-    "America/Chicago": ("芝加哥", 41.88, -87.63),
-    "America/Los_Angeles": ("洛杉矶", 34.05, -118.24),
-]
-
-func currentWeatherPlace() -> WeatherPlace {
-    let env = ProcessInfo.processInfo.environment
-    if let lat = env["DA_WEATHER_LAT"].flatMap(Double.init),
-       let lon = env["DA_WEATHER_LON"].flatMap(Double.init) {
-        return WeatherPlace(name: env["DA_WEATHER_CITY"] ?? "本地", lat: lat, lon: lon)
-    }
-    if let manual = UserDefaults.standard.object(forKey: "daWeatherManual") as? [String: Any],
-       let lat = manual["lat"] as? Double, let lon = manual["lon"] as? Double {
-        return WeatherPlace(name: manual["name"] as? String ?? "本地", lat: lat, lon: lon)
-    }
-
-    // 默认就是“所在地”：启动瞬间先按系统时区兜底，随后系统定位 / IP 定位会覆盖成真实位置。
-    // 不把上次保存的坐标排在这里，否则换了城市还会一直显示旧城市。
-    if let hit = knownPlaces[TimeZone.current.identifier] {
-        return WeatherPlace(name: hit.0, lat: hit.1, lon: hit.2)
-    }
-    if let saved = UserDefaults.standard.object(forKey: "daWeatherPlace") as? [String: Any],
-       let lat = saved["lat"] as? Double, let lon = saved["lon"] as? Double {
-        return WeatherPlace(name: saved["name"] as? String ?? "本地", lat: lat, lon: lon)
-    }
-    return WeatherPlace(name: "东京", lat: 35.68, lon: 139.77)
-}
-
 final class WeatherService: NSObject, CLLocationManagerDelegate {
     static let shared = WeatherService()
 
-    private(set) var place = currentWeatherPlace()
+    private(set) var locationState: WeatherLocationState = .unauthorized
+    private(set) var place: WeatherPlace?
+    /// 天气预报实际取数使用的位置；云图跟着它走。
+    private(set) var forecastPlace: WeatherPlace?
+    static let forecastPlaceDidChange = Notification.Name("daWeatherForecastPlaceDidChange")
+    static let locationStateDidChange = Notification.Name("daWeatherLocationStateDidChange")
     private(set) var now: WeatherNow?
     private(set) var hourly: [WeatherHour] = []
     /// 下一次天气变动（15 分钟粒度）；nil 表示未来无变动。
@@ -127,58 +100,50 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
     private var inFlight = false
     private var pendingRefresh = false
     private let locationManager = CLLocationManager()
-    private var ipDetectInFlight = false
-    /// 已经拿到过系统定位（比 IP 粗定位准），之后不再让 IP 结果覆盖它。
-    private var hasLocationFix = false
-    /// 用户在菜单里手选的城市；设了就不再让系统定位改它。
-    var manualPlace: WeatherPlace? {
-        didSet {
-            if let manualPlace {
-                place = manualPlace
-                UserDefaults.standard.set(
-                    ["name": manualPlace.name, "lat": manualPlace.lat, "lon": manualPlace.lon],
-                    forKey: "daWeatherManual"
-                )
-                refresh(force: true)
-            } else {
-                // 切回「自动」：立即回到所在地的兜底坐标，随后定位会校正。
-                place = currentWeatherPlace()
-                refresh(force: true)
-                // 这是用户主动选「自动（系统定位）」，这时才要系统定位权限（一次而已）。
-                requestPreciseLocation()
-                detectPlace()
-            }
-        }
+
+    /// 仅供本地调试：DA_WEATHER_LAT/LON 注入坐标，不受授权流程影响。
+    private static func debugPlace() -> WeatherPlace? {
+        let env = ProcessInfo.processInfo.environment
+        guard let lat = env["DA_WEATHER_LAT"].flatMap(Double.init),
+              let lon = env["DA_WEATHER_LON"].flatMap(Double.init) else { return nil }
+        return WeatherPlace(name: env["DA_WEATHER_CITY"] ?? "本地", lat: lat, lon: lon)
+    }
+
+    func canRequestLocationAuthorization() -> Bool {
+        CLLocationManager.authorizationStatus() == .notDetermined
     }
 
     override init() {
         super.init()
-        // 上次手选的城市继续生效，但默认（没手选）一律跟随所在地。
-        if let manual = UserDefaults.standard.object(forKey: "daWeatherManual") as? [String: Any],
-           let lat = manual["lat"] as? Double, let lon = manual["lon"] as? Double {
-            let saved = WeatherPlace(name: manual["name"] as? String ?? "本地", lat: lat, lon: lon)
-            manualPlace = saved
-            place = saved
+        if let debug = Self.debugPlace() {
+            applyPlace(debug)
+            setState(.ready)
         }
     }
 
     func start() {
-        // 所在地是第一优先：系统定位和 IP 粗定位同时开跑，谁先到先用谁；
-        // 时区城市只在两者都拿不到时兜底。
         locationManager.delegate = self
-        locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-        // 启动时**不主动要定位权限**：以前这里在 notDetermined 下直接
-        // requestWhenInUseAuthorization()，每次启动都会弹一次授权框（ad-hoc 重签后
-        // 系统还经常不记住上一次的允许）。现在默认走免权限的 IP 粗定位，
-        // 只有用户在「天气城市… → 自动（系统定位）」里明确选过一次才去要权限。
-        switch CLLocationManager.authorizationStatus() {
-        case .authorized, .authorizedAlways:
-            locationManager.requestLocation()
-        default:
-            break
+        // 城市天气不需要百米级，但 5km 云图要：同一份授权链路，精度提到百米级。
+        locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+
+        // 调试注入坐标时不碰系统定位，避免授权弹窗干扰本地验证。
+        if Self.debugPlace() != nil {
+            refresh(force: true)
+        } else {
+            switch CLLocationManager.authorizationStatus() {
+            case .authorized, .authorizedAlways:
+                setState(.locating)
+                locationManager.requestLocation()
+            case .denied, .restricted:
+                setState(.denied)
+            case .notDetermined:
+                // 启动不弹授权框；用户打开天气弹窗后点「重新定位」才会弹。
+                setState(.unauthorized)
+            @unknown default:
+                setState(.unauthorized)
+            }
         }
-        if manualPlace == nil { detectPlace() }
-        refresh(force: true)
+
         // 每 15 分钟自动刷新一次天气。
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
             self?.refresh(force: false)
@@ -186,15 +151,20 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
         if let timer { RunLoop.main.add(timer, forMode: .common) }
     }
 
-    /// 用户主动选择「自动（系统定位）」时调用：这时才弹系统授权框。
+    /// 用户主动点天气弹窗里的「重新定位」时调用：这时才弹系统授权框。
     func requestPreciseLocation() {
+        guard Self.debugPlace() == nil else { return }
         switch CLLocationManager.authorizationStatus() {
         case .notDetermined:
+            setState(.locating)
             locationManager.requestWhenInUseAuthorization()
         case .authorized, .authorizedAlways:
+            setState(.locating)
             locationManager.requestLocation()
-        default:
-            break // 已拒绝：不再打扰，继续用 IP 粗定位
+        case .denied, .restricted:
+            setState(.denied)
+        @unknown default:
+            break
         }
     }
 
@@ -203,6 +173,7 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
 
     /// 菜单打开时如果数据超过一个刷新周期就顺手刷一次。
     func refreshIfStale() {
+        guard place != nil else { return }
         if let last = lastSuccess, Date().timeIntervalSince(last) < Self.refreshInterval { return }
         refresh(force: false)
     }
@@ -210,7 +181,7 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
     // MARK: 定位
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard manualPlace == nil, let loc = locations.last else { return }
+        guard Self.debugPlace() == nil, let loc = locations.last else { return }
         let coord = loc.coordinate
         CLGeocoder().reverseGeocodeLocation(loc) { [weak self] marks, _ in
             guard let self else { return }
@@ -218,75 +189,49 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
                 ?? marks?.first?.administrativeArea
                 ?? "本地"
             DispatchQueue.main.async {
-                self.hasLocationFix = true
-                self.place = WeatherPlace(name: name, lat: coord.latitude, lon: coord.longitude)
-                UserDefaults.standard.set(
-                    ["name": self.place.name, "lat": self.place.lat, "lon": self.place.lon],
-                    forKey: "daWeatherPlace"
-                )
+                self.applyPlace(WeatherPlace(name: name, lat: coord.latitude, lon: coord.longitude))
                 self.refresh(force: true)
             }
         }
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        // 被拒或超时：退回 IP 定位。
-        guard !hasLocationFix else { return }
-        detectPlace()
+        guard Self.debugPlace() == nil else { return }
+        // 授权已给但拿不到位置：按“不可用”处理，不退回任何非授权位置。
+        setState(.denied)
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        guard Self.debugPlace() == nil else { return }
         switch manager.authorizationStatus {
         case .authorized, .authorizedAlways:
+            setState(.locating)
             manager.requestLocation()
         case .denied, .restricted:
-            if !hasLocationFix { detectPlace() }
-        default:
+            setState(.denied)
+        case .notDetermined:
+            setState(.unauthorized)
+        @unknown default:
             break
         }
     }
 
-    /// 用 IP 粗定位（免权限）：成功就覆盖时区猜测，失败继续用时区城市。
-    private func detectPlace() {
-        guard manualPlace == nil, !hasLocationFix, !ipDetectInFlight else { return }
-        guard let url = URL(string: "https://ipapi.co/json/") else { return }
-        ipDetectInFlight = true
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 6
-        URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
-            guard let self else { return }
-            let root = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            let lat = root?["latitude"] as? Double
-            let lon = root?["longitude"] as? Double
-            let name = (root?["city"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? (root?["region"] as? String)
-                ?? "本地"
-            DispatchQueue.main.async {
-                self.ipDetectInFlight = false
-                guard let lat, let lon,
-                      self.manualPlace == nil, !self.hasLocationFix else { return }
-                let place = WeatherPlace(name: name, lat: lat, lon: lon)
-                self.place = place
-                UserDefaults.standard.set(
-                    ["name": place.name, "lat": place.lat, "lon": place.lon],
-                    forKey: "daWeatherPlace"
-                )
-                self.refresh(force: true)
-            }
-        }.resume()
-    }
+    // MARK: 天气取数
 
     func refresh(force: Bool) {
+        guard let requestedPlace = place else { return }
         if inFlight {
             pendingRefresh = true
             return
         }
         inFlight = true
+        // 这次请求用的位置固定下来；中途地点变了就丢掉旧响应。
+        let requested = requestedPlace
 
         var comps = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
         comps.queryItems = [
-            URLQueryItem(name: "latitude", value: String(format: "%.4f", place.lat)),
-            URLQueryItem(name: "longitude", value: String(format: "%.4f", place.lon)),
+            URLQueryItem(name: "latitude", value: String(format: "%.4f", requested.lat)),
+            URLQueryItem(name: "longitude", value: String(format: "%.4f", requested.lon)),
             URLQueryItem(name: "current", value: "temperature_2m,weather_code,wind_speed_10m"),
             URLQueryItem(name: "hourly", value: "temperature_2m,weather_code,wind_speed_10m"),
             URLQueryItem(name: "minutely_15", value: "weather_code"),
@@ -362,30 +307,94 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
                     }
                 }
                 if ProcessInfo.processInfo.environment["DA_WEATHER_DEBUG"] != nil {
-                    NSLog("weather: %@ %.3f,%.3f now=%d %.1f first=%@", self.place.name,
-                          self.place.lat, self.place.lon, now.code, now.temp,
+                    NSLog("weather: requested=%@ %.3f,%.3f current=%@ forecast=%@ now=%d %.1f first=%@",
+                          requested.name, requested.lat, requested.lon,
+                          self.place?.name ?? "nil", self.forecastPlace?.name ?? "nil",
+                          now.code, now.temp,
                           hours.first.map { "\($0.date)" } ?? "nil")
                 }
                 DispatchQueue.main.async {
+                    // 请求期间地点变了：旧响应作废。
+                    guard let current = self.place, Self.samePlace(current, requested) else {
+                        self.inFlight = false
+                        self.flushPendingRefresh()
+                        return
+                    }
+                    if self.forecastPlace == nil || !Self.samePlace(self.forecastPlace!, requested) {
+                        self.forecastPlace = requested
+                        NotificationCenter.default.post(name: Self.forecastPlaceDidChange, object: self)
+                    }
                     self.now = now
-                    self.hourly = Array(hours.prefix(12))
+                    self.hourly = Array(hours.prefix(18))
                     self.nextChange = change
                     self.lastSuccess = Date()
                     self.displayTimeZone = tz
                     self.lastError = nil
                     self.inFlight = false
-                    self.onChange?()
+                    self.setState(.ready)
                     self.flushPendingRefresh()
                 }
             } else {
                 DispatchQueue.main.async {
                     self.inFlight = false
+                    guard let current = self.place, Self.samePlace(current, requested) else {
+                        self.flushPendingRefresh()
+                        return
+                    }
                     self.lastError = failure ?? "数据解析失败"
-                    self.onChange?()
+                    // 位置已授权，只是天气接口失败：退出“查询中”，由 failed 状态显示天气—。
+                    self.setState(.ready)
                     self.flushPendingRefresh()
                 }
             }
         }.resume()
+    }
+
+    // MARK: 状态
+
+    private static func samePlace(_ a: WeatherPlace, _ b: WeatherPlace) -> Bool {
+        a.name == b.name
+            && abs(a.lat - b.lat) < 1e-6
+            && abs(a.lon - b.lon) < 1e-6
+    }
+
+    /// 地点变化时，天气预报请求位置与云图中心同步切换。
+    private func applyPlace(_ newPlace: WeatherPlace) {
+        if let current = place, Self.samePlace(current, newPlace) { return }
+        place = newPlace
+        forecastPlace = newPlace
+        NotificationCenter.default.post(name: Self.forecastPlaceDidChange, object: self)
+    }
+
+    private func setState(_ state: WeatherLocationState) {
+        let changed = locationState != state
+        locationState = state
+        if changed, state == .denied || state == .unauthorized {
+            clearWeatherData()
+        }
+        if changed {
+            NotificationCenter.default.post(name: Self.locationStateDidChange, object: self)
+        }
+        if ProcessInfo.processInfo.environment["DA_WEATHER_DEBUG"] != nil {
+            NSLog("weather: state=%@ place=%@", "\(state)", place?.name ?? "nil")
+        }
+        onChange?()
+    }
+
+    private func clearWeatherData() {
+        let hadPlace = place != nil || forecastPlace != nil
+        now = nil
+        hourly = []
+        nextChange = nil
+        lastSuccess = nil
+        lastError = nil
+        place = nil
+        forecastPlace = nil
+        inFlight = false
+        pendingRefresh = false
+        if hadPlace {
+            NotificationCenter.default.post(name: Self.forecastPlaceDidChange, object: self)
+        }
     }
 
     /// 取数期间地点又变了（定位回来了）：这次结束后立刻按新地点再取一次。

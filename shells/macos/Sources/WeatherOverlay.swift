@@ -5,6 +5,9 @@
 import AppKit
 
 final class WeatherOverlay: NSView {
+    /// 点天气主行（天气 + 温度）打开 5km 云图；其它区域仍穿透给 BallView。
+    var onWeatherTap: (() -> Void)?
+
     private let conditionLabel = NSTextField(labelWithString: "")
     private let tempLabel = NSTextField(labelWithString: "")
     private let nextConditionLabel = NSTextField(labelWithString: "")
@@ -31,7 +34,16 @@ final class WeatherOverlay: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    /// 只有天气主行（含温度）吃点击；次行与空白仍交回 BallView 处理拖拽 / 弹菜单。
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = superview.map { convert(point, from: $0) } ?? point
+        let hitRect = conditionLabel.frame.union(tempLabel.frame).insetBy(dx: -8, dy: -10)
+        return hitRect.contains(local) ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onWeatherTap?()
+    }
 
     private func configure(_ label: NSTextField, size: CGFloat, weight: NSFont.Weight, alpha: CGFloat) {
         label.font = NSFont.systemFont(ofSize: size, weight: weight)
@@ -110,7 +122,24 @@ final class WeatherOverlay: NSView {
         return rest == 0 ? "\(hours)小时" : "\(hours)小时\(rest)分钟"
     }
 
-    func update(now: WeatherNow?, change: WeatherChange?, failed: Bool) {
+    func update(state: WeatherLocationState, now: WeatherNow?, change: WeatherChange?, failed: Bool) {
+        switch state {
+        case .unauthorized, .denied:
+            // 没给定位权限就不显示任何天气信息。
+            conditionLabel.stringValue = ""
+            tempLabel.stringValue = ""
+            nextConditionLabel.stringValue = ""
+            layoutLabels()
+            return
+        case .locating:
+            conditionLabel.stringValue = "查询中"
+            tempLabel.stringValue = ""
+            nextConditionLabel.stringValue = ""
+            layoutLabels()
+            return
+        case .ready:
+            break
+        }
         guard let now else {
             conditionLabel.stringValue = failed ? "天气—" : "…"
             tempLabel.stringValue = ""

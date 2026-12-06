@@ -5,9 +5,9 @@
 	<key>CFBundleIdentifier</key>
 	<string>dev.rongweiwei.DesktopAssistant</string>
 	<key>NSLocationUsageDescription</key>
-	<string>用当前位置取本地天气，仅在本机使用</string>
+	<string>用当前位置取本地天气和 5km 云图，仅在本机使用</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>用当前位置取本地天气，仅在本机使用</string>
+	<string>用当前位置取本地天气和 5km 云图，仅在本机使用</string>
 	<key>CFBundleName</key>
 	<string>DesktopAssistant</string>
 	<key>CFBundleDisplayName</key>

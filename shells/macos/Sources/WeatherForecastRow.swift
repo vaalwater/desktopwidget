@@ -1,6 +1,6 @@
-// 菜单里的 12 小时预报：一行横向排开——
+// 「天气」弹窗里的 18 小时预报：一行横向铺满弹窗——
 // 上：彩色天气贴图图标；中：温度曲线（面积渐变 + 点上方温度）；下：整点时间。
-// 左侧留出与菜单文字同宽的缩进，和上下条目对齐。
+// 首尾刻度贴近弹窗左右边缘。
 
 import AppKit
 
@@ -11,10 +11,6 @@ final class WeatherForecastRow: NSView {
         var time: String
     }
 
-    // 与菜单里「现在 晴 …」那一行的标题文字左缘对齐（标题文字从约 21pt 起）。
-    private static let leftInset: CGFloat = 16
-    private static let rightInset: CGFloat = 10
-    private static let rowHeight: CGFloat = 96
     private static let iconSide: CGFloat = 20
 
     private var hours: [Hour] = []
@@ -22,7 +18,6 @@ final class WeatherForecastRow: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        frame.size = NSSize(width: 12 * 27 + Self.leftInset + Self.rightInset, height: Self.rowHeight)
         wantsLayer = true
     }
 
@@ -47,8 +42,7 @@ final class WeatherForecastRow: NSView {
         guard !hours.isEmpty else { return }
 
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let contentW = bounds.width - Self.leftInset - Self.rightInset
-        let cellW = contentW / CGFloat(max(1, hours.count))
+        let cellW = bounds.width / CGFloat(max(1, hours.count))
 
         let iconBottom: CGFloat = bounds.height - 22
         // 时间标签与曲线上下都留出空白，不再贴着曲线和菜单下沿。
@@ -66,7 +60,7 @@ final class WeatherForecastRow: NSView {
 
         var points: [NSPoint] = []
         for (i, hour) in hours.enumerated() {
-            let x = Self.leftInset + cellW * (CGFloat(i) + 0.5)
+            let x = cellW * (CGFloat(i) + 0.5)
             let t = (CGFloat(hour.temp) - minT) / (maxT - minT)
             let y = curveBottom + t * (curveTop - curveBottom)
             points.append(NSPoint(x: x, y: y))
@@ -100,7 +94,7 @@ final class WeatherForecastRow: NSView {
 
         // 3. 图标
         for (i, hour) in hours.enumerated() {
-            let x = Self.leftInset + cellW * CGFloat(i)
+            let x = cellW * CGFloat(i)
             let iconRect = NSRect(
                 x: x + (cellW - Self.iconSide) / 2,
                 y: iconBottom,
@@ -123,7 +117,7 @@ final class WeatherForecastRow: NSView {
             .foregroundColor: NSColor.labelColor,
         ]
         for (i, hour) in hours.enumerated() {
-            let centerX = Self.leftInset + cellW * (CGFloat(i) + 0.5)
+            let centerX = cellW * (CGFloat(i) + 0.5)
             let text = "\(hour.temp)°"
             let size = text.size(withAttributes: tempAttrs)
             text.draw(
@@ -138,7 +132,7 @@ final class WeatherForecastRow: NSView {
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
         for (i, hour) in hours.enumerated() {
-            let centerX = Self.leftInset + cellW * (CGFloat(i) + 0.5)
+            let centerX = cellW * (CGFloat(i) + 0.5)
             let size = hour.time.size(withAttributes: timeAttrs)
             hour.time.draw(
                 at: NSPoint(x: centerX - size.width / 2, y: timeBottom),

@@ -50,6 +50,7 @@ swiftc -O -swift-version 5 \
   -framework CoreFoundation \
   -framework CoreAudio \
   -framework CoreLocation \
+  -framework MapKit \
   -framework AudioToolbox \
   -framework AudioUnit \
   -framework AVFoundation \
@@ -65,6 +66,7 @@ swiftc -O -swift-version 5 \
   "$HERE/Sources/Weather.swift" \
   "$HERE/Sources/WeatherForecastRow.swift" \
   "$HERE/Sources/WeatherOverlay.swift" \
+  "$HERE/Sources/WeatherMapPanel.swift" \
   "$HERE/Sources/PetController.swift" \
   "$HERE/Sources/WindowScanner.swift" \
   "$HERE/Sources/MusicOverlay.swift" \

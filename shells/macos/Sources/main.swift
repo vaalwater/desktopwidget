@@ -322,11 +322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var musicOverlay: MusicOverlay!
     /// 上一帧的音乐播放态：只在 false→true 那一下自动关背景音效。
     private var lastMusicPlaying = false
-    private var weatherHeaderItem: NSMenuItem!
-    private var weatherNowItem: NSMenuItem!
-    private var weatherRowItem: NSMenuItem!
-    private var weatherRowView: WeatherForecastRow!
-    private var weatherCityItems: [NSMenuItem] = []
+    private var weatherMapPanel: WeatherMapPanel?
     private var muted = false
     private var musicItem: NSMenuItem!
     private var repeatOneItem: NSMenuItem!
@@ -380,8 +376,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         }
                     }
                 }
-                self.refreshWeatherMenu()
-                NSLog("menu: 天气=%@ 现在=%@", self.weatherHeaderItem.title, self.weatherNowItem.title)
                 NSLog("menu: 自测雨声档位")
                 let savedLevel = self.weatherLevels[0]
                 self.toggleRainAudio()
@@ -391,6 +385,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.applyAudioSettings(self.shell!)
                 self.saveAudioSettings()
                 NSLog("menu: 复位 mask=%d", self.weatherAudioMask)
+            }
+        }
+        if ProcessInfo.processInfo.environment["DA_MAP_DEBUG"] != nil {
+            NSLog("da-map-debug: auto open scheduled")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                NSLog("da-map-debug: auto open fire")
+                self?.openWeatherMap()
             }
         }
         refreshMusic()
@@ -470,6 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.contentView = ballView
 
         weatherOverlay = WeatherOverlay(frame: frame)
+        weatherOverlay.onWeatherTap = { [weak self] in self?.openWeatherMap() }
         ballView.addSubview(weatherOverlay)
 
         musicOverlay = MusicOverlay(frame: frame)
@@ -697,38 +699,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(sceneItem)
         menu.addItem(.separator())
 
-        // 12 小时天气预报：标题项 + 当前天气 + 一行横向的逐小时图标预报（可用「天气城市…」切城市）。
-        weatherHeaderItem = NSMenuItem(title: "天气", action: nil, keyEquivalent: "")
-        weatherHeaderItem.isEnabled = false
-        menu.addItem(weatherHeaderItem)
-        weatherNowItem = NSMenuItem(title: "正在获取…", action: nil, keyEquivalent: "")
-        weatherNowItem.isEnabled = false
-        menu.addItem(weatherNowItem)
-        weatherRowView = WeatherForecastRow(frame: .zero)
-        weatherRowItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        weatherRowItem.isEnabled = false
-        weatherRowItem.view = weatherRowView
-        menu.addItem(weatherRowItem)
-        let cityItem = NSMenuItem(title: "天气城市…", action: nil, keyEquivalent: "")
-        let cityMenu = NSMenu()
-        let cities: [(String, Double, Double)] = [
-            ("自动（系统定位）", .nan, .nan),
-            ("东京", 35.68, 139.77), ("大阪", 34.69, 135.50),
-            ("北京", 39.90, 116.41), ("上海", 31.23, 121.47),
-            ("香港", 22.32, 114.17), ("台北", 25.03, 121.56),
-            ("首尔", 37.57, 126.98), ("新加坡", 1.35, 103.82),
-            ("伦敦", 51.51, -0.13), ("巴黎", 48.86, 2.35),
-            ("纽约", 40.71, -74.01), ("洛杉矶", 34.05, -118.24),
-        ]
-        for (name, lat, lon) in cities {
-            let item = NSMenuItem(title: name, action: #selector(chooseWeatherCity(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = [name, lat, lon]
-            cityMenu.addItem(item)
-            weatherCityItems.append(item)
-        }
-        cityItem.submenu = cityMenu
-        menu.addItem(cityItem)
+        // 右键菜单只保留一个天气入口，点击直接打开「天气」弹窗。
+        let weatherItem = NSMenuItem(
+            title: "天气…",
+            action: #selector(openWeatherMap),
+            keyEquivalent: ""
+        )
+        weatherItem.target = self
+        menu.addItem(weatherItem)
         menu.addItem(.separator())
 
         let settingsItem = NSMenuItem(
@@ -973,19 +951,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 天气
 
-    @objc private func chooseWeatherCity(_ sender: NSMenuItem) {
-        guard let tuple = sender.representedObject as? [Any], tuple.count == 3 else { return }
-        let name = tuple[0] as? String ?? "本地"
-        let lat = tuple[1] as? Double ?? .nan
-        let lon = tuple[2] as? Double ?? .nan
-        if lat.isNaN || lon.isNaN {
-            UserDefaults.standard.removeObject(forKey: "daWeatherManual")
-            WeatherService.shared.manualPlace = nil
-            WeatherService.shared.refresh(force: true)
-        } else {
-            WeatherService.shared.manualPlace = WeatherPlace(name: name, lat: lat, lon: lon)
-        }
-        refreshWeatherUI()
+    @objc private func openWeatherMap() {
+        if weatherMapPanel == nil { weatherMapPanel = WeatherMapPanel() }
+        weatherMapPanel?.show()
     }
 
     private func startWeather() {
@@ -1003,7 +971,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         f.dateFormat = "HH:mm"
         let times = service.hourly.prefix(4).map { f.string(from: $0.date) }.joined(separator: ",")
         NSLog("weather: place=%@ now=%@ temp=%.1f hourly=%@ tz=%@ clock=%@",
-              service.place.name,
+              service.place?.name ?? "nil",
               service.now.map { "\($0.code)" } ?? "nil",
               service.now?.temp ?? 0,
               times,
@@ -1014,60 +982,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshWeatherUI() {
         let service = WeatherService.shared
         weatherOverlay?.update(
+            state: service.locationState,
             now: service.now,
             change: service.nextChange,
             failed: service.now == nil && service.lastError != nil
         )
         // 把天气码推给 core：下一批 Jamendo 曲目按「天气 + 时段」选关键词。
         da_music_set_weather_code(shell, service.now.map { UInt32($0.code) } ?? UInt32.max)
+        weatherMapPanel?.updateWeather(service)
         logWeatherDebug()
-        refreshWeatherMenu()
-    }
-
-    private func refreshWeatherMenu() {
-        let service = WeatherService.shared
-        let placeName = service.place.name
-        weatherHeaderItem?.title = "天气 · \(placeName)"
-
-        // 城市子菜单勾选：没手选就勾「自动（系统定位）」，手选了勾对应城市。
-        let manual = service.manualPlace
-        for item in weatherCityItems {
-            guard let tuple = item.representedObject as? [Any],
-                  let lat = tuple[1] as? Double else { continue }
-            if lat.isNaN {
-                item.state = manual == nil ? .on : .off
-            } else {
-                item.state = manual != nil && item.title == manual?.name ? .on : .off
-            }
-        }
-
-        guard let now = service.now else {
-            weatherNowItem?.title = service.lastError == nil ? "正在获取…" : "天气暂不可用"
-            weatherRowItem?.isHidden = true
-            return
-        }
-        let current = "\(weatherConditionText(code: now.code, windKmh: now.wind)) \(Int(now.temp.rounded()))°"
-        let when = service.lastSuccess.map {
-            DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short)
-        } ?? ""
-        weatherNowItem?.title = "现在 \(current)　更新于 \(when)"
-
-        let hourFormatter = DateFormatter()
-        hourFormatter.dateFormat = "H时"
-        hourFormatter.timeZone = service.displayTimeZone
-        let hours = service.hourly.prefix(12).map {
-            WeatherForecastRow.Hour(
-                icon: weatherIconName(code: $0.code, windKmh: $0.wind),
-                temp: Int($0.temp.rounded()),
-                time: hourFormatter.string(from: $0.date)
-            )
-        }
-        if hours.isEmpty {
-            weatherRowItem?.isHidden = true
-        } else {
-            weatherRowView?.update(Array(hours))
-            weatherRowItem?.isHidden = false
-        }
     }
 
     // MARK: - 背景音效
@@ -1125,7 +1048,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         musicVolumeRow?.slider.doubleValue = Double(musicVolume)
         refreshMusicMoodItems()
         WeatherService.shared.refreshIfStale()
-        refreshWeatherMenu()
     }
 
     func menuDidClose(_ menu: NSMenu) {
