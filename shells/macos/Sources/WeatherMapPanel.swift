@@ -655,7 +655,7 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
 
     private func build() {
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 710),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 710),
             styleMask: [.titled, .closable, .utilityWindow],
             backing: .buffered,
             defer: false
@@ -671,14 +671,14 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
 
         // 操作按钮统一放到底部，地图区域保持完整。
         let refreshButton = NSButton(title: "刷新", target: self, action: #selector(reloadButton))
-        refreshButton.frame = NSRect(x: 12, y: 6, width: 56, height: 26)
+        refreshButton.frame = NSRect(x: 20, y: 6, width: 56, height: 26)
         let locateButton = NSButton(title: "重新定位", target: self, action: #selector(relocate))
-        locateButton.frame = NSRect(x: 76, y: 6, width: 80, height: 26)
+        locateButton.frame = NSRect(x: 84, y: 6, width: 80, height: 26)
         rangeButton = NSButton(title: "视野 13km", target: self, action: #selector(cycleRange))
-        rangeButton.frame = NSRect(x: 164, y: 6, width: 82, height: 26)
+        rangeButton.frame = NSRect(x: 172, y: 6, width: 82, height: 26)
         rangeButton.toolTip = "点击切换，或在云图上滚轮缩放（13/25/50/100km）"
         playButton = NSButton(title: "播放", target: self, action: #selector(togglePlayback))
-        playButton.frame = NSRect(x: 254, y: 6, width: 64, height: 26)
+        playButton.frame = NSRect(x: 262, y: 6, width: 64, height: 26)
         for button in [refreshButton, locateButton, rangeButton!, playButton!] {
             button.bezelStyle = .rounded
             button.controlSize = .small
@@ -689,30 +689,30 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
 
         // 原右键菜单里的天气预报块：标题 + 现在天气 + 18 小时曲线。
         weatherHeaderLabel = NSTextField(labelWithString: "天气")
-        weatherHeaderLabel.frame = NSRect(x: 16, y: 674, width: 496, height: 22)
+        weatherHeaderLabel.frame = NSRect(x: 20, y: 674, width: 520, height: 22)
         weatherHeaderLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         weatherHeaderLabel.textColor = .labelColor
         weatherHeaderLabel.autoresizingMask = [.width, .minYMargin]
         content.addSubview(weatherHeaderLabel)
 
         weatherNowLabel = NSTextField(labelWithString: "查询中…")
-        weatherNowLabel.frame = NSRect(x: 16, y: 648, width: 496, height: 18)
+        weatherNowLabel.frame = NSRect(x: 20, y: 648, width: 520, height: 18)
         weatherNowLabel.font = .systemFont(ofSize: 11)
         weatherNowLabel.textColor = .secondaryLabelColor
         weatherNowLabel.autoresizingMask = [.width, .minYMargin]
         content.addSubview(weatherNowLabel)
 
-        forecastRowView = WeatherForecastRow(frame: NSRect(x: 0, y: 548, width: 520, height: 96))
+        forecastRowView = WeatherForecastRow(frame: NSRect(x: 20, y: 548, width: 520, height: 96))
         forecastRowView.autoresizingMask = [.width, .minYMargin]
         content.addSubview(forecastRowView)
 
         let forecastSeparator = NSBox()
         forecastSeparator.boxType = .separator
-        forecastSeparator.frame = NSRect(x: 12, y: 534, width: 496, height: 1)
+        forecastSeparator.frame = NSRect(x: 20, y: 534, width: 520, height: 1)
         forecastSeparator.autoresizingMask = [.width, .minYMargin]
         content.addSubview(forecastSeparator)
 
-        mapView = MKMapView(frame: NSRect(x: 0, y: 196, width: 520, height: 326))
+        mapView = MKMapView(frame: NSRect(x: 20, y: 196, width: 520, height: 326))
         mapView.autoresizingMask = [.width, .height]
         mapView.mapType = .hybrid
         mapView.isZoomEnabled = false
@@ -731,33 +731,33 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
         }
         content.addSubview(radarView)
 
-        timelineView = TimelineView(frame: NSRect(x: 12, y: 150, width: 496, height: 36))
+        timelineView = TimelineView(frame: NSRect(x: 20, y: 150, width: 520, height: 36))
         timelineView.autoresizingMask = [.width, .minYMargin]
         content.addSubview(timelineView)
 
         statusLabel = NSTextField(labelWithString: "中心：—")
-        statusLabel.frame = NSRect(x: 12, y: 111, width: 496, height: 18)
+        statusLabel.frame = NSRect(x: 20, y: 111, width: 520, height: 18)
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.autoresizingMask = [.width, .minYMargin]
         content.addSubview(statusLabel)
 
         trendLabel = NSTextField(labelWithString: "趋势：加载中… · 来源 Open-Meteo")
-        trendLabel.frame = NSRect(x: 12, y: 87, width: 496, height: 20)
+        trendLabel.frame = NSRect(x: 20, y: 87, width: 520, height: 20)
         trendLabel.font = .systemFont(ofSize: 12, weight: .medium)
         trendLabel.textColor = .labelColor
         trendLabel.autoresizingMask = [.width, .minYMargin]
         content.addSubview(trendLabel)
 
         windLabel = NSTextField(labelWithString: "风向：—")
-        windLabel.frame = NSRect(x: 12, y: 63, width: 496, height: 18)
+        windLabel.frame = NSRect(x: 20, y: 63, width: 520, height: 18)
         windLabel.font = .systemFont(ofSize: 11)
         windLabel.textColor = .secondaryLabelColor
         windLabel.autoresizingMask = [.width, .minYMargin]
         content.addSubview(windLabel)
 
         timeLabel = NSTextField(labelWithString: "帧：— · 来源 RainViewer")
-        timeLabel.frame = NSRect(x: 12, y: 39, width: 496, height: 18)
+        timeLabel.frame = NSRect(x: 20, y: 39, width: 520, height: 18)
         timeLabel.font = .systemFont(ofSize: 11)
         timeLabel.textColor = .secondaryLabelColor
         timeLabel.autoresizingMask = [.width, .minYMargin]
@@ -765,7 +765,7 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
 
         let separator = NSBox()
         separator.boxType = .separator
-        separator.frame = NSRect(x: 12, y: 34, width: 496, height: 1)
+        separator.frame = NSRect(x: 20, y: 34, width: 520, height: 1)
         separator.autoresizingMask = [.width, .minYMargin]
         content.addSubview(separator)
 
