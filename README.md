@@ -208,7 +208,7 @@ engine
 
 ## 8. 局域网传输（net）
 
-三端统一，**不使用 MultipeerConnectivity**（它到不了 Windows，先做一套再换等于交两次学费）。
+三端统一，主路径**不使用 MultipeerConnectivity**（它到不了 Windows，先做一套再换等于交两次学费）；仅在 iOS↔iOS 无路由器时作为兜底后端。
 
 ### 8.1 分层
 
@@ -258,6 +258,19 @@ engine
 ### 8.4 安全规则
 
 **已配对设备自动接受，陌生设备一律弹窗确认。** 同网段任何人都能广播，无确认的自动接收等于给别人一个投文件的入口。
+
+### 8.5 链路选型结论（2026-12-07）
+
+| 问题 | 结论 |
+|---|---|
+| 数据通道 | TCP over 局域网为主；跨平台不做 Wi-Fi Direct（macOS/iOS 无 API），Windows↔Windows、Windows↔Android 可作可选 P2P 兜底 |
+| 发现通道 | UDP 三路广播为主；BLE 只用于"邻近配对 / 交换热点凭证"，不做主发现 |
+| 路由器坏了 | Apple↔Apple 用 MultipeerConnectivity；Windows/Android 内部可走 Wi-Fi Direct；跨生态或 P2P 不可用则开热点组网 |
+| 手机走 5G | 不承诺直传（CGNAT + 无常驻信令/中继）；引导"开热点"转局域网 |
+| 设备列表 | 记录 `name / platform / caps / source`；选定目标后按平台与能力自动推荐通道（DESIGN §8.8） |
+| 性能基线 | Wi-Fi 6：60–90 MB/s；Wi-Fi 5：30–60 MB/s；热点组网：20–60 MB/s |
+
+完整对比（LocalSend 类 vs Wi-Fi Direct、BLE 边界、5G 打洞成功率、待真机验证项）见 [`docs/文件互传-传输链路选型调研.md`](docs/文件互传-传输链路选型调研.md)。
 
 ---
 

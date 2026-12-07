@@ -125,15 +125,26 @@ pub struct Envelope {
 }
 
 // ---- 设备 ----
+pub enum Platform { Macos, Windows, Ios, Android, Unknown }
+
+/// 设备从哪来：决定列表分区与新鲜度。
+pub enum PeerSource {
+    Udp,     // 广播/组播发现
+    Ble,     // BLE 带外发现
+    Cached,  // 历史设备（peers.json）
+    Manual,  // 用户新建直连
+}
+
 pub struct PeerInfo {
     pub device_id: [u8; 16],
-    pub name: String,
-    pub platform: Platform,     // Macos | Windows | Ios
+    pub name: String,           // 对端自称，未配对时标「未验证」
+    pub platform: Platform,     // 对端自称；未知值落 Unknown
     pub endpoints: Vec<SocketAddr>, // 多网卡各自一条
     pub pubkey_fp: [u8; 32],
-    pub caps: Caps,             // 能力位：四类载荷 + 备注
+    pub caps: Caps,             // 载荷能力 + 连接方式能力（§8.8）
     pub last_seen: i64,
     pub trusted: bool,          // 是否已配对
+    pub source: PeerSource,     // Udp / Ble / Cached / Manual
 }
 ```
 
@@ -441,6 +452,18 @@ assets/
 
 ## 8. 网络（`da-net`）
 
+### 8.0 链路选型（2026-12-07 定稿）
+
+| 问题 | 结论 |
+|---|---|
+| 数据通道 | **TCP over 局域网为主**；跨平台主路径不做 Wi-Fi Direct（macOS/iOS 无公开 API）。Windows↔Windows、Windows↔Android 作为**可选 P2P 兜底**（P5 后，能力探测通过才显示） |
+| 发现通道 | **UDP 三路广播为主**；BLE 仅作"邻近配对 / 交换热点凭证"的可选带外通道，不做主发现 |
+| 无路由器（路由器坏了） | Apple↔Apple 用 MultipeerConnectivity；Windows/Android 生态内可走 Wi-Fi Direct；跨生态或 P2P 不可用则**一台开热点、另一台连入**，复用现有协议 |
+| 手机走 5G | **不承诺直传**：CGNAT + 无常驻信令/中继，成功率不可控；引导"开热点"转局域网 |
+| 协议影响 | **零改动**：帧格式、Noise、分块、校验全部复用；新增 `LinkKind` 枚举、`PeerInfo.source` 与可插拔 Discovery 后端（§8.8） |
+
+完整依据、实测区间与待验证清单见 [`docs/文件互传-传输链路选型调研.md`](docs/文件互传-传输链路选型调研.md)。
+
 ### 8.1 发现
 
 - UDP，默认端口 **47200**（发现）+ 每进程随机高位端口（TCP）。
@@ -449,8 +472,12 @@ assets/
 
 ```json
 {"v":2,"id":"<hex16>","name":"Rongweiwei 的 Mac","plat":"macos",
- "port":51234,"fp":"<hex32>","caps":["file","image","voice","text","note"]}
+ "port":51234,"fp":"<hex32>",
+ "caps":["file","image","voice","text","note","mpc","wifidirect","hotspot"]}
 ```
+
+- `caps` 同时表达**载荷能力**与**连接方式能力**（`mpc` / `wifidirect` / `hotspot` / 可选 `ble`）；只增不改，旧端忽略未知项，缺失即视为不支持。
+- `plat` 只允许 `macos` / `windows` / `ios` / `android`；未知值按 `unknown` 处理，推荐走跨生态路径。
 
 - 接收端：**用数据报源地址**回连，不用 payload 里的 IP；按 `id` 去重，多网卡存多个 endpoint；`last_seen` 超 10s 标记离线（不立刻移除，UI 灰显 5 分钟）。
 - `name` 明文可被伪造，UI 对未配对的设备名加"未验证"标记。
@@ -504,6 +531,110 @@ type 0x07  BYE     {ok:bool, sha256_ok:bool}
 | E3001 | 磁盘无权限/空间不足 | 提示改落盘目录 |
 | E3002 | 校验不一致 | 从头重传一次，再失败报错 |
 | E3003 | 连接被防火墙阻断 | Windows：给出放行步骤 |
+
+### 8.6 无路由器模式（手机之间 / 热点组网）
+
+路由器故障、没有可用 Wi-Fi 时，按"自建局域网"处理，而不是走蜂窝：
+
+1. **触发**：无默认路由、设备列表持续为空，或用户手选「直连模式」。
+2. **选通道**：按 §8.8 推荐。Apple↔Apple 优先 MultipeerConnectivity；Windows/Android 内部优先 Wi-Fi Direct；跨生态或 P2P 建链失败再走热点（步骤 3–5）。
+3. **热点组网**：A 设备开热点（SSID/密码随机生成），经 BLE 把 `SSID + 密码 + 设备指纹` 传给 B；B 自动连入。BLE 只传几十字节凭证，失败回落为手输。
+4. **传输**：两台设备回到同一子网，**UDP 发现 + Noise + 分块传输原样复用**，不改协议。
+5. **iOS↔iOS 兜底**：iOS 个人热点在无蜂窝服务时可能无法启用；此时切 MultipeerConnectivity（点对点 Wi-Fi + 蓝牙，无需路由器/互联网）。它仅作独立后端，不进入跨平台主路径。
+6. **Wi-Fi Aware**：吞吐接近直连、可与 Android 互通，但依赖新系统与硬件覆盖，列为预研，不进 v1。
+
+`da-net` 对外增加 `LinkKind`（`Lan` / `Mpc` / `WifiDirect` / `Hotspot` / `Manual`）与可插拔 Discovery 后端（UDP 默认、BLE 可选）；`PeerInfo` 增加 `source` 字段供 UI 标注来源。完整推荐逻辑见 §8.8。
+
+### 8.7 明确不做
+
+- **跨平台 Wi-Fi Direct**：macOS/iOS 无公开 API，不能作为三端通用方案；仅 Windows↔Windows、Windows↔Android 作为可选后端（P5 后，feature flag，能力探测通过才显示），不进 macOS 首发范围。
+- **5G 直传作为产品功能**：CGNAT 与对称 NAT 下成功率不可控；需要信令与 TURN 中继，属独立产品线。
+- **BLE 作为数据通道**：1–2 MB/s，只做信令与凭证交换。
+- **mDNS 作为唯一发现方式**：Windows 覆盖不可控，只做可选补充。
+- **MultipeerConnectivity 作为主路径**：仅 Apple 设备，双轨协议维护成本高；只在 Apple↔Apple 无路由器时兜底。
+
+### 8.8 设备列表与连接方式推荐
+
+**原则**：发现阶段就把 `name / platform / caps / source` 写入本地列表；用户选定发送对象后，App 依据「本机能力 + 对方平台 + 对方能力位 + 网络位置」直接给出默认通道与操作步骤，不再二次询问设备类型。
+
+#### 8.8.1 设备来源
+
+| `source` | 产生时机 | 列表表现 | 连接前提 |
+|---|---|---|---|
+| `Udp` | 同一子网广播/组播发现 | 在线，正常显示 | 同子网且单播可达 |
+| `Ble` | BLE 带外发现（可选） | 在线，标「附近」 | 蓝牙可用，且后续能建立 IP 链路 |
+| `Cached` | 上次见过/已配对，从 `peers.json` 读出 | 离线，显示「上次在线 x 前」 | 需重新发现或走 P2P 通道 |
+| `Manual` | 用户新建直连时手输/扫码 | 标「手动」 | 地址与端口由用户提供 |
+
+- 同一 `device_id` 多来源合并为一条：优先 `Udp` endpoint，其余标「可能不通」。
+- `Cached` 的 `endpoints` 可能因 DHCP 失效，**不得直接信任旧 IP**；先尝试重新发现，失败再走推荐通道。
+- `Manual` 只本地记忆，不写信任库；设备类型由用户选择，可能记错。
+
+#### 8.8.2 能力位（`Caps` 扩展）
+
+| 位 | wire | 含义 |
+|---|---|---|
+| `MPC` | `"mpc"` | 支持 Apple MultipeerConnectivity（仅 Apple↔Apple 有意义） |
+| `WIFI_DIRECT` | `"wifidirect"` | 支持 Wi-Fi Direct（Windows / Android） |
+| `HOTSPOT` | `"hotspot"` | 支持程序内或引导式热点组网 |
+| `BLE` | `"ble"` | 支持 BLE 带外交换地址/凭证（可选） |
+
+- 只增不改：旧端忽略未知能力；**能力缺失一律视为不支持**，推荐自动降级。
+- 能力来自「App 版本 + 本机硬件」；本机不具备的（如无 Wi-Fi 适配器）不展示对应选项。
+
+#### 8.8.3 推荐函数
+
+```rust
+pub enum LinkKind { Lan, Mpc, WifiDirect, Hotspot, Manual }
+
+pub struct LinkPlan {
+    pub kind: LinkKind,
+    pub host: Option<[u8; 16]>,   // 热点 / GO 由哪台设备发起
+    pub fallback: Vec<LinkKind>,  // 失败后的尝试顺序
+}
+
+pub fn recommend(
+    local: &LocalCapabilities,   // 本机平台、适配器能力、能否开热点、是否有蜂窝
+    peer: &PeerInfo,
+    same_subnet: bool,
+) -> LinkPlan;
+```
+
+判定顺序（first match wins）：
+
+1. `same_subnet && peer_reachable` → `Lan`（UDP 发现 + TCP），优先级最高。
+2. Apple ↔ Apple 且双方 `MPC` → `Mpc`（接收方广告，发送方连接）。
+3. `{Windows, Android}` 组合且双方 `WIFI_DIRECT` 且本机适配器支持 → `WifiDirect`（接收方当 GO，固定 IP 段与端口，绕过服务发现）。
+4. 其余（跨生态、能力缺失、`Unknown` 平台、P2P 建链失败）→ `Hotspot`。
+5. `fallback` 末尾始终带 `Hotspot`；`Manual`（二维码 / 手输 IP）作为 `Lan` 的备选插入，不单独作为默认。
+
+默认通道矩阵（同一子网可达时一律先走 `Lan`，高于本表）：
+
+| 本机 \ 对方 | Apple | Windows | Android |
+|---|---|---|---|
+| **Apple** | `Mpc` | `Hotspot` | `Hotspot` |
+| **Windows** | `Hotspot` | `WifiDirect` | `WifiDirect` |
+| **Android** | `Hotspot` | `WifiDirect` | `WifiDirect` |
+
+热点发起方按 `Android > Windows > iOS（有蜂窝）> macOS` 选择双方都支持的第一顺位；UI 只显示「在哪台设备上点什么」。
+
+- 推荐只决定默认按钮；用户可展开「换一种方式」，10s 无进展自动提示下一档。
+- 同一子网但广播被吞：`Lan` 计划附带 `Manual` 备选（二维码优先，BLE 辅助传地址），**不直接跳热点**。
+- 用户手动选择设备类型仅用于 `Manual` 新建；已发现的设备以 `PeerInfo.platform` 为准，用户可覆盖但会提示「以实际连接结果为准」。
+
+#### 8.8.4 列表交互
+
+- 在线设备（`Udp` / `Ble`）优先展示；离线/缓存设备灰显但可选，选中后先尝试恢复连接。
+- 未配对设备名统一标「未验证」；重名设备用 `platform + 指纹短码` 区分。
+- 列表为空时给三个入口：重新扫描、手动连接（二维码 / IP）、直连模式（§8.6）。
+- 设备类型不在列表里解析名称得到，**只读 `platform` 字段**；名称可能被用户改成任意文本。
+
+#### 8.8.5 安全边界
+
+- 任何通道只解决「连得上」；首次连接必须 SAS / 4 位码比对，`trusted` 才免确认。
+- `name` / `platform` / `caps` 均可伪造：不得据此自动接收或跳过配对。
+- 未知平台一律按跨生态推荐热点，避免误判为 Apple 设备而弹出 MPC。
+- `Cached` / `Manual` 设备的身份未经本次会话验证，传输前仍需 SAS；指纹变化即 `E2001`。
 
 ---
 
@@ -666,6 +797,7 @@ Probing → Connecting → Handshaking →(SAS)→ Streaming → Verifying → C
 6. 语音 3s 录制 → 发送 → 接收端可播放且时长正确。
 7. 文本 2000 字边界与 200 字备注边界（含 emoji 的字符计数）。
 8. 旧版本收到未知 `kind` → 落为 `file` 并提示，不崩溃。
+9. 无路由器：A 开热点、B 连入后互见并可传（电脑↔手机 / 手机↔手机）；iPhone 热点不可用时切 MultipeerConnectivity 仍可传。
 
 ---
 
