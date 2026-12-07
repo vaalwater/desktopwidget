@@ -296,6 +296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var screenRecordingHotKey: ScreenRecordingHotKey?
     private var recordMenuItem: NSMenuItem!
     private var shortcutSettingsWindow: ShortcutSettingsWindowController?
+    private var onboarding: OnboardingWindowController?
     private var regionShotItem: NSMenuItem?
     private var longShotItem: NSMenuItem?
     private var stitchShotItem: NSMenuItem?
@@ -349,8 +350,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        // 首次启动（或 DA_ONBOARDING=1 的回归）直接走引导：建窗时就不要把球闪出来。
+        let startWithOnboarding = needsOnboarding()
         buildStatusItem()
-        buildWindow()
+        buildWindow(showBall: !startWithOnboarding)
         announceBuild()
         guard startShell() else { return }
         // 先让帧循环跑起来，再注册媒体键；MediaPlayer 初始化不应阻塞渲染。
@@ -427,6 +430,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.openSettings()
             }
         }
+        // 首次启动：显示引导页（期间悬浮球隐藏）；完成或已走过引导就直接进球。
+        if startWithOnboarding {
+            showOnboarding()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -444,7 +451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 窗口
 
-    private func buildWindow() {
+    private func buildWindow(showBall: Bool = true) {
         let frame = NSRect(x: 0, y: 0, width: ballSize, height: ballSize)
         window = NSWindow(
             contentRect: frame,
@@ -481,17 +488,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ballView.addSubview(musicOverlay)
 
         placeWindowTopRight()
-        window.orderFrontRegardless()
+        if showBall {
+            window.orderFrontRegardless()
+        }
         window.displayIfNeeded()
         ballView.layoutSubtreeIfNeeded()
     }
 
     /// 贴到当前屏幕右上角，留 40pt 边距（菜单栏不在 visibleFrame 里，不会撞上）。
     private func placeWindowTopRight() {
-        guard let screen = window.screen ?? NSScreen.main else { return }
-        let visible = screen.visibleFrame
-        window.setFrameOrigin(
-            NSPoint(x: visible.maxX - ballSize - 40, y: visible.maxY - ballSize - 40)
+        window.setFrame(topRightBallFrame(), display: false)
+    }
+
+    /// 悬浮球的最终落点（屏幕坐标）。
+    private func topRightBallFrame() -> NSRect {
+        let screen = window?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let visible = screen?.visibleFrame else {
+            return NSRect(x: 0, y: 0, width: ballSize, height: ballSize)
+        }
+        return NSRect(
+            x: visible.maxX - ballSize - 40,
+            y: visible.maxY - ballSize - 40,
+            width: ballSize,
+            height: ballSize
         )
     }
 
@@ -533,6 +552,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let raw = ProcessInfo.processInfo.environment["DA_RAIN"],
            let value = Float(raw), value > 0 {
             da_shell_set_rain(newShell, value)
+        }
+        // 调试钩子：雪 / 雷 / 风（与 DA_RAIN 同一套，截图回归用）。
+        if let raw = ProcessInfo.processInfo.environment["DA_SNOW"], let value = Float(raw) {
+            da_shell_set_snow(newShell, value)
+        }
+        if let raw = ProcessInfo.processInfo.environment["DA_THUNDER"], let value = Float(raw) {
+            da_shell_set_thunder(newShell, value)
+        }
+        if let raw = ProcessInfo.processInfo.environment["DA_WIND"], let value = Float(raw) {
+            da_shell_set_wind(newShell, value)
         }
         // 调试钩子：`DA_SCENE=2` 启动即切景色（截图回归用，优先于持久化值）。
         let debugScene = ProcessInfo.processInfo.environment["DA_SCENE"].flatMap { UInt32($0) }
@@ -584,7 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let now = DispatchTime.now()
         let elapsedMs = Double(now.uptimeNanoseconds - lastFrame.uptimeNanoseconds) / 1_000_000
         lastFrame = now
-        if hidden {
+        if hidden || onboardingActive {
             return
         }
         // 箭头透明度：指针在球里淡出一层，指到左右箭头上再提亮一档。
@@ -716,6 +745,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         settingsItem.target = self
         menu.addItem(settingsItem)
+
+        let onboardingItem = NSMenuItem(
+            title: "重新设置引导页…",
+            action: #selector(openOnboarding),
+            keyEquivalent: ""
+        )
+        onboardingItem.target = self
+        menu.addItem(onboardingItem)
 
         let shortcutSettingsItem = NSMenuItem(
             title: "快捷键设置…",
@@ -915,6 +952,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleWindow() {
+        // 引导进行中不响应显隐，避免球被菜单拉回引导页之上。
+        guard !onboardingActive else { return }
         hidden.toggle()
         if hidden {
             window.orderOut(nil)
@@ -989,6 +1028,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         // 把天气码推给 core：下一批 Jamendo 曲目按「天气 + 时段」选关键词。
         da_music_set_weather_code(shell, service.now.map { UInt32($0.code) } ?? UInt32.max)
+        // 调试钩子：`DA_WMO=73` 直接钉一个 WMO 天气码，用来验收"天气码 → 特效"这条链路。
+        if let raw = ProcessInfo.processInfo.environment["DA_WMO"], let forced = UInt32(raw) {
+            let wind = Float(ProcessInfo.processInfo.environment["DA_WMO_WIND"] ?? "18") ?? 18
+            da_shell_set_weather_code(shell, forced, wind)
+            return
+        }
+        // 同一份天气码也推给球内天气：外面下雪，球里就下雪（WMO 码 + 风速 km/h）。
+        if let now = service.now {
+            da_shell_set_weather_code(shell, UInt32(now.code), Float(now.wind))
+        } else {
+            da_shell_set_weather_code(shell, UInt32.max, 0)
+        }
         weatherMapPanel?.updateWeather(service)
         logWeatherDebug()
     }
@@ -1334,6 +1385,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsPanel?.show()
     }
 
+    // MARK: - 引导页
+
+    /// 是否需要在启动时进入引导：首次启动，或 `DA_ONBOARDING=1` 的回归钩子。
+    private func needsOnboarding() -> Bool {
+        if ProcessInfo.processInfo.environment["DA_ONBOARDING"] != nil { return true }
+        return !UserDefaults.standard.bool(forKey: OnboardingWindowController.doneKey)
+    }
+
+    /// 引导进行中：悬浮球、桌面宠物都不该出现，菜单里的显隐也不该把它拉回来。
+    private var onboardingActive: Bool { onboarding != nil }
+
+    /// 打开引导页并隐藏悬浮球与宠物（右键菜单「重新设置引导页」也走这里）。
+    private func showOnboarding() {
+        guard onboarding == nil else { return }
+        window.orderOut(nil)
+        window.alphaValue = 1
+        pet?.setSuppressed(true)
+
+        let controller = OnboardingWindowController(
+            shellProvider: { [weak self] in self?.shell },
+            ballFrameProvider: { [weak self] in self?.topRightBallFrame() },
+            onComplete: { [weak self] in self?.finishOnboarding() },
+            onCancel: { [weak self] in self?.closeOnboarding() }
+        )
+        onboarding = controller
+        controller.show()
+    }
+
+    @objc private func openOnboarding() {
+        showOnboarding()
+    }
+
+    /// 引导页关闭（未点确定 / Esc / 关闭窗口）：恢复悬浮球。
+    private func closeOnboarding() {
+        guard let controller = onboarding else { return }
+        onboarding = nil
+        controller.close()
+        pet?.setSuppressed(false)
+
+        // 引导期间可能被拖到别的屏，回到当前屏右上角更符合预期。
+        placeWindowTopRight()
+        window.alphaValue = 1
+        if !hidden {
+            window.orderFrontRegardless()
+        }
+    }
+
+    /// 最后一步点「确定」：面板原位淡出，悬浮球在同一位置淡入，再滑到右上角。
+    private func finishOnboarding() {
+        guard let controller = onboarding else { return }
+        let panel = controller.panel
+        onboarding = nil
+        controller.close()
+        UserDefaults.standard.set(true, forKey: OnboardingWindowController.doneKey)
+        pet?.setSuppressed(false)
+
+        let target = topRightBallFrame()
+        guard let panel else {
+            window.setFrame(target, display: true)
+            window.alphaValue = 1
+            if !hidden { window.orderFrontRegardless() }
+            return
+        }
+
+        // 1) 球先在面板中心出现：与面板做交叉淡入淡出（“渐变成球”）。
+        let stage = NSRect(
+            x: panel.frame.midX - ballSize / 2,
+            y: panel.frame.midY - ballSize / 2,
+            width: ballSize,
+            height: ballSize
+        )
+        window.alphaValue = 0
+        window.setFrame(stage, display: false)
+        window.orderFrontRegardless()
+
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.30
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            panel.animator().alphaValue = 0
+        }, completionHandler: {
+            panel.orderOut(nil)
+        })
+
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.34
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            window.animator().alphaValue = 1
+        })
+
+        // 2) 停一拍再滑到右上角，让「出现 → 归位」两段读得清。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) { [weak self] in
+            guard let self else { return }
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.62
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                self.window.animator().setFrame(target, display: true)
+            }, completionHandler: {
+                self.window.alphaValue = 1
+                self.window.setFrame(target, display: true)
+            })
+        }
+    }
+
     // MARK: - 截屏
 
     /// 截屏能力放在壳里：选区覆盖窗 / TCC 权限 / screencapture / 滚动与标注都属系统集成。
@@ -1344,7 +1498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.window.orderOut(nil)
             },
             showBall: { [weak self] in
-                guard let self, !self.hidden else { return }
+                guard let self, !self.hidden, self.onboarding == nil else { return }
                 self.window.orderFrontRegardless()
             }
         )
@@ -1442,7 +1596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.window.orderOut(nil)
             },
             showBall: { [weak self] in
-                guard let self, !self.hidden else { return }
+                guard let self, !self.hidden, self.onboarding == nil else { return }
                 self.window.orderFrontRegardless()
             }
         )

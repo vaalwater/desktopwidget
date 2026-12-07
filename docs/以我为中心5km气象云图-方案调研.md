@@ -223,14 +223,16 @@ res = 156543.03392 × cos(lat₀) / 2^zoom
 
 ### P0 · 原型（个人非商用）
 
-**已落地（2026-12-06 更新）**：`shells/macos/Sources/WeatherMapPanel.swift`，菜单栏「5km 云图…」**与球上天气文字点击**都可打开 MapKit 面板；底图固定为 `.hybrid`（三图对比后用户选定），RainViewer timeline + zoom 7 / 512px 雷达瓦片半透明叠加；含 5km 圈、中心标记、数据时次、来源署名、5 分钟自动刷新与磁盘缓存。定位精度已提到百米级，`Info.plist` 文案已覆盖 5km 云图；调试仍可用 `DA_WEATHER_LAT/LON`。构建通过（`shells/macos/build.sh`）。
+**已落地（2026-12-07 更新）**：`shells/macos/Sources/WeatherMapPanel.swift`，右键菜单单个「天气…」入口与球上天气文字点击都可打开 MapKit 面板；底图固定为 `.hybrid`（三图对比后用户选定），RainViewer timeline + zoom 7 / 512px 雷达瓦片半透明叠加；含 5km 圈、中心标记、数据时次、来源署名、5 分钟自动刷新与磁盘缓存。定位精度已提到百米级，`Info.plist` 文案已覆盖 5km 云图；调试仍可用 `DA_WEATHER_LAT/LON`。FY-4B 云层图默认关闭，由用户主动开启后才从 NSMC 拉取 XML/JPG 并本地缓存，App 包内不含云图数据。构建通过（`shells/macos/build.sh`）。
 
 **雷达叠加修复**：`MKTileOverlay` 的 zoom / x-y 网格与 RainViewer 的 z7 网格换算容易错位，`MKOverlayRenderer.rect(for:)` 的屏幕缩放口径也不可控。最终改为 RainViewer「按中心坐标取图」接口，地图固定居中不可交互，雷达图由一层 `NSView` 按中心精确对齐绘制（240km 图缩放到 13km 可视宽度，5km 圈同比例）。截图验证：混合底图、5km 圈、中心点均正确，雷达图已加载并绘制；无降水时图层透明属正常。
+
+**云层图增强（2026-12-07）**：主判据改为 FY-4B AGRI 通道13（10.8μm 长波红外增强）中国区图，XML 每 15 分钟一帧，实抓 JPG 为 2072×1959；同帧 GCLR 真彩色只作为云区内低比例纹理（20% 混入），不再把整张地表反射率铺满面板。红外判据按增强图颜色阈值取青/白/黄/红冷云区，地表深蓝/绿/灰为透明；晴空区域离线复现仅约 2% 像素被判为云，多云区域约 75%。XML 与 JPG 都不含 georef，仍使用公开近似范围 `70–140E / 15–55N` 和由云区掩膜粗配准得到的两图仿射（GCLR 归一化 `u=0.78u_i+0.18, v=0.90v_i+0.08`）；只能作参考，不能做定量判断。NSMC WMS 只有 `GEOS_IRX` 全球小时拼图，局部分辨率不足，未采用。夜间能力来自红外通道，但配准仍需 FY-4B L1 + GEO LUT 才能精确。
 
 **后续步骤**：
 1. 若选不叠底图：保留雷达色块 + 深色背景即可。
 2. 需要更高雷达分辨率时再评估商业瓦片。
-3. 卫星辅图（FY-4B）仍是后续可选项，不在本原型内。
+3. FY-4B 云层图继续验证配准精度；若要定量/精确夜间能力，再评估 LUT 配准或商业卫星图层。
 
 **验收**：点球上天气文字能开面板；混合底图上雷达回波可见且位置正确；断网时保留最后一次雷达帧；拒绝定位时给出明确提示，不弹回城市中心图。
 
@@ -322,7 +324,9 @@ res = 156543.03392 × cos(lat₀) / 2^zoom
 - 中国天气网版权声明：https://www.weather.com.cn/wzfw/bqsm/index2.shtml
 - 中国气象局基本气象数据开放共享目录：https://image.data.cma.cn/static/pdf/中国气象局关于发布中国气象局基本气象数据开放共享目录第一批公告.pdf
 - 天气雷达组网产品（0.01°、6min）：https://k.data.cma.cn/mekb/?dataCode=J.0017.0003.S002&r=data/detail
-- 国家卫星气象中心 FY-4B 云图 XML：https://img.nsmc.org.cn/CLOUDIMAGE/FY4B/AGRI/GCLR/SEC/xml/FY4B-china-72h.xml
+- 国家卫星气象中心 FY-4B 真彩色 GCLR 云图 XML：https://img.nsmc.org.cn/CLOUDIMAGE/FY4B/AGRI/GCLR/SEC/xml/FY4B-china-72h.xml
+- 国家卫星气象中心 FY-4B 通道13（10.8μm 长波红外增强）中国区 XML：https://img.nsmc.org.cn/PORTAL/NSMC/XML/FY4B/FY4B_AGRI_IMG_REGI_COL_LBT_C13.xml
+- 国家卫星气象中心 WMS 接口说明：https://www.nsmc.org.cn/nsmc/cn/image/wms.html
 - 华风爱科图像 API 指南：http://apidoc.weathercn.com/developers/imageryAPIguide.html
 - 华风爱科天气地图 API：https://platform.weathercn.com/doc/api/weather-map.html
 - 彩云雷达图 API（企业套餐、WGS84 bounds）：https://docs.caiyunapp.com/weather-api/v1/6-radar.html

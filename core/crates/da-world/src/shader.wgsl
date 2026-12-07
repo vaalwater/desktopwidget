@@ -24,7 +24,8 @@ struct Uniforms {
     glow: vec4<f32>,
     // 备用槽：x = 月亮方位角（度），y = 景色 id（0…5），z = hover，w = noon_alt
     extra: vec4<f32>,
-    // iOS 方形画布：x > 0.5 时关闭圆盘裁剪/描边/球内箭头，铺满方形视口。
+    // x：iOS 方形画布（>0.5 时关圆盘裁剪/描边/球内箭头，铺满视口）
+    // y：雷电强度 0–1（>0 时画折线闪电 + 闪白）
     flags: vec4<f32>,
 };
 
@@ -77,6 +78,52 @@ fn fbm(p: vec2<f32>) -> f32 {
         amplitude = amplitude * 0.5;
     }
     return value;
+}
+
+/// procedural-clouds SKILL.md §2：GPU-friendly 3D hash（无查找表）。
+fn hash3(p: vec3<f32>) -> f32 {
+    let h = dot(p, vec3<f32>(127.1, 311.7, 74.7));
+    return fract(sin(h) * 43758.5453);
+}
+
+/// SKILL.md §2：3D value noise，三线性插值 + smoothstep 权重。
+fn noise3D(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    let n000 = hash3(i + vec3<f32>(0.0, 0.0, 0.0));
+    let n100 = hash3(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = hash3(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = hash3(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = hash3(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = hash3(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = hash3(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = hash3(i + vec3<f32>(1.0, 1.0, 1.0));
+    let z0 = mix(mix(n000, n100, w.x), mix(n010, n110, w.x), w.y);
+    let z1 = mix(mix(n001, n101, w.x), mix(n011, n111, w.x), w.y);
+    return mix(z0, z1, w.z);
+}
+
+/// SKILL.md §2：云密度 FBM，octaves=5 / lac=2 / gain=0.5 的通用写法。
+fn cloudFBM(p: vec3<f32>, octaves: i32) -> f32 {
+    var sum = 0.0;
+    var amp = 1.0;
+    var freq = 1.0;
+    var norm = 0.0;
+    for (var i = 0; i < 8; i = i + 1) {
+        if (i >= octaves) { break; }
+        sum = sum + noise3D(p * freq) * amp;
+        norm = norm + amp;
+        amp = amp * 0.5;
+        freq = freq * 2.0;
+    }
+    return sum / max(norm, 1e-5);
+}
+
+/// SKILL.md §4.1：Henyey-Greenstein 相位函数。
+fn henyeyGreenstein(cosTheta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    return (1.0 - g2) / (4.0 * 3.14159 * pow(1.0 + g2 - 2.0 * g * cosTheta, 1.5));
 }
 
 /// 针叶树剪影：底边中心 (cx, base)，向上收成三角形。
@@ -505,35 +552,62 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let twinkle = 0.45 + 0.42 * twSlow + 0.13 * twFast;
     col = col + vec3<f32>(0.85, 0.92, 1.0) * star * starAmt * twinkle * 0.85;
 
-    // ---- 云层（fbm，柔和边缘） ----
+    // ---- 云层：procedural-clouds SKILL.md §2 的 3D value noise + FBM 密度场 ----
+    // 仍用球的天空投影，但形状/细节改由 3D 噪声采样：p.y 是"云层高度"，
+    // 大尺度云形 3 octaves，细节侵蚀 5 octaves，细节风速是形状的 2 倍。
     let proj = vec2<f32>(n.x, n.z) / (0.55 + max(n.y, 0.05));
-    // 三层云：主层向右上飘、副层反向慢飘、雾丝快飘；再乘以每层不同的
-    // 采样频率，近天顶（n.y 大）的云纹更细，形成视差 —— 看起来是"云在流"，
-    // 而不是整张静态图在平移。
-    // 三层云全部朝同一方向（+x，自左向右）漂，靠速度差做视差；
-    // 不做反向层、不做层间 morph —— 之前那种"两层反着走"会被看成球在旋转。
     let cloudSpeed = 0.19 + u.wind * 0.035;
-    let driftMain = vec2<f32>(t * cloudSpeed, 0.0);
-    let driftSub = vec2<f32>(t * cloudSpeed * 0.62, 0.0);
-    let driftWisp = vec2<f32>(t * cloudSpeed * 1.55, 0.0);
-    let skyFade = clamp(n.y, 0.0, 1.0);
-    let cloudA = fbm(proj * (2.1 + 0.9 * skyFade) + driftMain);
-    let cloudB = fbm(proj * (2.25 + 1.0 * skyFade) + driftSub + vec2<f32>(3.1, 7.7));
-    let cloudBase = mix(cloudA, cloudB, 0.22);
-    let wisp = fbm(proj * 5.6 + driftWisp + vec2<f32>(4.0, 1.3));
-    // 极慢的密度呼吸，让云团自己也会增厚/变薄（周期 ~60s，看不出循环）。
-    let billow = sin(proj.x * 1.2 + proj.y * 0.8);
-    let density = cloudBase * 0.72 + wisp * 0.28 + billow * 0.035;
-    let coverLow = 0.64 - u.cloud * 0.42;
-    let coverHigh = coverLow + 0.24;
-    let cloudCover = smoothstep(coverLow, coverHigh, density);
+    let windDir = normalize(vec2<f32>(1.0, 0.3));
+    let drift = windDir * (cloudSpeed * t);
+    let cpShape = vec3<f32>(proj.x + drift.x, n.y, proj.y + drift.y);
+    let cpDetail = vec3<f32>(proj.x + drift.x * 2.0, n.y, proj.y + drift.y * 2.0);
+    // altFade = smoothstep(cloudBase, cloudBase+200, p.y) * smoothstep(cloudTop, cloudTop-200, p.y)
+    // 的球内归一化版本：只在中高天空长云，地平线附近留空。
+    let altFade = smoothstep(0.02, 0.10, n.y) * smoothstep(0.82, 0.66, n.y);
+    let shape = cloudFBM(cpShape * vec3<f32>(1.6, 0.5, 1.6), 3);
+    let coverage = clamp(u.cloud, 0.0, 1.0);
+    let threshold = mix(0.52, 0.10, coverage);
+    let shaped = clamp((shape - threshold) / max(1.0 - threshold, 1e-4), 0.0, 1.0);
+    let detail = cloudFBM(cpDetail * vec3<f32>(9.6, 3.0, 9.6), 5);
+    let detailStrength = 0.35;
+    let density = max((shaped - detail * detailStrength) * altFade, 0.0);
+    let cloudCover = smoothstep(0.015, 0.14, density);
     let cloudMask = smoothstep(-0.03, 0.22, n.y) * cloudCover * (1.0 - tropical);
 
-    let lit = smoothstep(0.15, 0.85, sunDot) * sunAmt;
-    var cloudCol = mix(vec3<f32>(0.20, 0.24, 0.33), vec3<f32>(0.93, 0.94, 0.95), lit * 0.70 + 0.14);
-    cloudCol = mix(cloudCol, vec3<f32>(1.0, 0.55, 0.30), dusk * 0.55 * lit);
-    cloudCol = cloudCol * mix(0.06, 1.0, day) + vec3<f32>(0.10, 0.12, 0.16) * moonAmt * 0.30;
-    col = mix(col, cloudCol, cloudMask * 0.50);
+    // Beer–powder 近似 + HG 双叶相位 + 银边（背光薄边更亮）。
+    let cosTheta = dot(n, sunDir);
+    let phase = clamp((henyeyGreenstein(cosTheta, 0.6) * 0.7
+        + henyeyGreenstein(cosTheta, -0.3) * 0.3) * 2.2, 0.0, 1.2);
+    let absorption = 8.0;
+    let beer = exp(-density * absorption);
+    let powder = 1.0 - exp(-density * absorption * 2.0);
+    let lightEnergy = mix(beer, beer * powder, 0.5) * 1.8;
+    let silver = max(-cosTheta, 0.0) * pow(1.0 - cloudCover, 3.0)
+        * exp(-density * 0.5) * 0.3;
+
+    // 时段配色照 SKILL.md §4.3 四档（按真实太阳高度取档）。
+    var cloudSun = vec3<f32>(1.0, 0.973, 0.906);    // 0xfff8e7 midday
+    var cloudAmb = vec3<f32>(0.690, 0.769, 0.871); // 0xb0c4de midday
+    var cloudTint = vec3<f32>(1.0, 1.0, 1.0);
+    let sunElev = sin(sunAltReal);
+    if (sunElev < 0.0) {
+        cloudSun = vec3<f32>(0.067, 0.133, 0.267); // 0x112244
+        cloudAmb = vec3<f32>(0.039, 0.039, 0.102); // 0x0a0a1a
+        cloudTint = vec3<f32>(0.102, 0.102, 0.180);
+    } else if (sunElev < 0.1) {
+        cloudSun = vec3<f32>(1.0, 0.400, 0.133);   // 0xff6622
+        cloudAmb = vec3<f32>(0.333, 0.200, 0.133); // 0x553322
+        cloudTint = vec3<f32>(1.0, 0.533, 0.267);
+    } else if (sunElev < 0.3) {
+        cloudSun = vec3<f32>(1.0, 0.800, 0.533);   // 0xffcc88
+        cloudAmb = vec3<f32>(0.400, 0.467, 0.600); // 0x667799
+        cloudTint = vec3<f32>(1.0, 0.933, 0.867);
+    }
+    var cloudCol = cloudSun * lightEnergy * (phase + silver) + cloudAmb * 0.15;
+    cloudCol = cloudCol * mix(vec3<f32>(1.0), cloudTint, 0.35);
+    cloudCol = mix(cloudCol, vec3<f32>(1.0, 0.55, 0.30), dusk * 0.35 * sunAmt);
+    cloudCol = cloudCol + vec3<f32>(0.10, 0.12, 0.16) * moonAmt * 0.20;
+    col = mix(col, cloudCol, cloudMask * 0.55);
 
     // ---- 地平线暖光（宽带，不是硬线） ----
     let horizonBand = exp(-abs(n.y - horizonY) * 7.5);
@@ -1172,31 +1246,126 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
 
 
-    // ---- 雨 ----
-    if (u.rain > 0.001) {
-        let rx = in.uv.x * 130.0;
-        let ry = (in.uv.y + t * 1.35) * 34.0;
-        let colId = floor(rx);
-        let jitter = hash21(vec2<f32>(colId, 1.7));
-        let yy = ry + jitter * 9.0;
-        let fx = abs(fract(rx) - 0.5);
-        let fy = fract(yy);
-        let present = step(0.62, hash21(vec2<f32>(colId, floor(yy))));
-        let drop = (1.0 - smoothstep(0.34, 0.5, fx)) * (1.0 - smoothstep(0.72, 0.98, fy)) * present;
-        let depthFade = smoothstep(0.0, 0.3, z);
-        col = mix(col, vec3<f32>(0.70, 0.82, 0.94), drop * u.rain * 0.55 * depthFade);
+    // ---- 天气：移植 react-weather-effects（snow 页）的粒子算法 ----
+    // 原实现是 Three.js 点精灵 + 顶点 shader（src/app/snow/SnowEffect.jsx）：
+    //   pos.x = mod(x0 + t + wind*speed.x, 2W) - W
+    //   pos.y = mod(y0 - t*speed.y*gravity, 2H) - H
+    //   pos.x += sin(t*speed.z) * sway
+    //   size   = size * scale / w * 100
+    // 这里把同一套式子搬进全屏 fragment：每颗粒子用 hash 初始化，
+    // 在 [-1,1] 的循环区域里走，出界从另一侧接回来；尺寸 / 透明度 / 风
+    // 都照搬它的 GENTLE_SETTINGS / STORM_SETTINGS，雨的几个强度用同一台引擎配。
+    //
+    // 显示区域（从球顶往下量的比例 vy：0=球顶、1=球底；
+    // wgpu 的 uv.y=0 在屏幕下方，所以这里先翻一下）：
+    //   球顶 → 1/3：逐渐"显影"到天气特效（球顶处为 0）
+    //   1/3 → 2/3：全清晰
+    //   2/3 → 5/6：逐渐透明，5/6 处消失
+    let vy = 1.0 - in.uv.y;
+    let bandLo = 1.0 / 3.0;
+    let bandHi = 2.0 / 3.0;
+    let bandExt = 1.0 / 6.0;
+    let bandMask = smoothstep(0.0, bandLo, vy)
+        * (1.0 - smoothstep(bandHi, bandHi + bandExt, vy));
+    let edgeMask = 1.0 - smoothstep(0.78, 1.0, abs(q.x));
+    let wzone = bandMask * edgeMask;
+
+    // 档位（Rust 侧按降水类型 + 强度算好）：
+    //   flags.z 雨：0 无 / 1 毛毛雨 / 2 雨 / 3 暴雨 / 4 倾盆
+    //   flags.w 雪：0 无 / 1 小雪 / 2 暴雪
+    let rainSty = u.flags.z;
+    let snowSty = u.flags.w;
+    let isRain = rainSty > 0.5 && u.rain > 0.001;
+    let isSnow = (snowSty > 0.5) && u.snow > 0.001;
+    if ((isRain || isSnow) && wzone > 0.002) {
+        // 参数表：默认 = 小雪（GENTLE_SETTINGS）
+        var count = 150.0;
+        var spdY0 = 0.55; var spdY1 = 1.05;   // 原 speedYMin / speedYMax
+        var spdX0 = 0.20; var spdX1 = 0.55;   // 原 speedXMin / speedXMax
+        var grav = 20.0;                      // 原 gravity
+        var size0 = 0.010; var size1 = 0.028; // 雪片直径（uv），对应 sizeMin/Max
+        var aLo = 0.20; var aHi = 0.60;       // 原 colorAlphaMin / Max
+        var swayA = 0.045;                    // 原 swayMax（折到 uv）
+        var stretch = 1.0;                    // 雨滴竖向拉长
+        var slant = 0.12;                     // 雨的倾斜（跟着风）
+        if (rainSty > 0.5) {
+            // 雨档：毛毛雨 / 雨 / 暴雨 / 倾盆
+            if (rainSty < 1.5) {              // drizzle
+                count = 175.0; spdY0 = 2.0; spdY1 = 3.0; grav = 30.0;
+                size0 = 0.004; size1 = 0.010; aLo = 0.12; aHi = 0.34;
+                stretch = 3.4; swayA = 0.02; slant = 0.10;
+            } else if (rainSty < 2.5) {       // rain
+                count = 170.0; spdY0 = 3.6; spdY1 = 5.2; grav = 40.0;
+                size0 = 0.006; size1 = 0.013; aLo = 0.18; aHi = 0.45;
+                stretch = 4.0; swayA = 0.02; slant = 0.16;
+            } else if (rainSty < 3.5) {       // storm（配雷电）
+                count = 210.0; spdY0 = 4.6; spdY1 = 6.8; grav = 50.0;
+                size0 = 0.007; size1 = 0.015; aLo = 0.22; aHi = 0.55;
+                stretch = 4.6; swayA = 0.03; slant = 0.22;
+            } else {                          // fallout（大颗、慢落）
+                count = 165.0; spdY0 = 1.8; spdY1 = 2.8; grav = 30.0;
+                size0 = 0.005; size1 = 0.011; aLo = 0.20; aHi = 0.45;
+                stretch = 4.8; swayA = 0.04; slant = 0.08;
+            }
+        } else if (snowSty > 1.5) {
+            // 暴雪（STORM_SETTINGS）
+            count = 210.0; spdY0 = 1.2; spdY1 = 2.0;
+            spdX0 = 0.40; spdX1 = 1.00; grav = 45.0;
+            size0 = 0.013; size1 = 0.038; aLo = 0.25; aHi = 0.80;
+            swayA = 0.11; stretch = 1.0; slant = 0.0;
+        }
+        // 强度参与：越强粒子越多、越实
+        let inten = select(u.snow, u.rain, isRain);
+        count = floor(count * 1.40 * (0.55 + 0.65 * clamp(inten, 0.0, 1.0)));
+        aLo = aLo * (0.75 + 0.35 * inten);
+        aHi = aHi * (0.75 + 0.35 * inten);
+        // 风：原式里 wind 直接乘 speed.x，这里换成 uv 尺度的横漂
+        let windP = clamp(u.wind / 9.0, 0.0, 1.6) * 0.35 + 0.02;
+
+        var acc = 0.0;
+        for (var i = 0; i < 210; i++) {
+            let fi = f32(i);
+            if (fi >= count) { break; }
+            // 一颗的随机参数（hash21 无 sin，便宜）
+            let r0 = hash21(vec2<f32>(fi, 1.37));
+            let r1 = hash21(vec2<f32>(fi, 7.11));
+            let r2 = hash21(vec2<f32>(fi, 13.7));
+            let r3 = hash21(vec2<f32>(fi, 29.3));
+            let r4 = hash21(vec2<f32>(fi, 41.9));
+            let r5 = hash21(vec2<f32>(fi, 57.1));
+            // 循环世界：x 横漂（基础 + 风），y 按重力下落
+            let drift = windP * mix(spdX0, spdX1, r1);
+            let fall = mix(spdY0, spdY1, r2) * (grav / 110.0);
+            let px = fract((r0 + t * (0.0175 + drift * 0.5)) ) * 2.0 - 1.0;
+            let py = fract(r3 - t * fall * 0.5) * 2.0 - 1.0;
+            // 摇摆：sin(t*speed.z)*sway
+            let sway = sin(t * (0.55 + r4 * 1.9) + r5 * 6.2832) * swayA * (0.5 + r2);
+            let c = vec2<f32>(0.5 + (px + sway) * 0.5, 1.0 - (0.41667 - py * 0.41667));
+            // 垂直方向拉长（雨丝）并按风斜切
+            let dv = in.uv - c;
+            let dx = dv.x - dv.y * (slant * 3.0);
+            let rad = mix(size0, size1, r4) * 0.5;
+            let dist = length(vec2<f32>(dx, dv.y / stretch));
+            if (dist < rad) {
+                let m = 1.0 - smoothstep(rad * 0.35, rad, dist);
+                acc += m * mix(aLo, aHi, r5) * 1.4;
+            }
+        }
+        let a = clamp(acc, 0.0, 1.0) * wzone;
+        let weatherTint = select(vec3<f32>(1.0), vec3<f32>(0.86, 0.93, 1.0), isRain);
+        col = mix(col, weatherTint, a);
     }
 
-    // ---- 雪 ----
-    if (u.snow > 0.001) {
-        let sx = in.uv.x * 72.0 + t * 0.35;
-        let sy = (in.uv.y + t * 0.50) * 52.0;
-        let cell = floor(vec2<f32>(sx, sy));
-        let sh = hash21(cell);
-        let offset = vec2<f32>((sh - 0.5) * 0.5, (hash21(cell + 7.3) - 0.5) * 0.5);
-        let d = length(fract(vec2<f32>(sx, sy)) - (vec2<f32>(0.5) + offset));
-        let flake = (1.0 - smoothstep(0.04, 0.26, d)) * step(0.80, sh);
-        col = mix(col, vec3<f32>(1.0, 1.0, 1.0), flake * u.snow * 0.92);
+    // ---- 雷电：暴雨档的闪白（原项目用 GSAP 闪背景，这里只闪天气区）----
+    if (u.flags.y > 0.001 && wzone > 0.001) {
+        let period = 4.2;
+        let ph = fract(t / period);
+        let seed = floor(t / period);
+        let at = 0.05 + hash21(vec2<f32>(seed, 3.3)) * 0.30;
+        let s1 = 1.0 - smoothstep(0.0, 0.045, abs(ph - at));
+        let s2 = 1.0 - smoothstep(0.0, 0.030, abs(ph - at - 0.14));
+        let flash = clamp(s1 + s2 * 0.55, 0.0, 1.0);
+        col += vec3<f32>(0.70, 0.80, 1.0) * 0.55 * flash * u.flags.y * wzone;
     }
 
     // ---- 雾 ----

@@ -30,6 +30,12 @@ void da_shell_resize(DaShell *shell, uint32_t width, uint32_t height);
 void da_shell_set_hour(DaShell *shell, float hour);
 
 void da_shell_set_rain(DaShell *shell, float intensity);
+void da_shell_set_snow(DaShell *shell, float intensity);
+void da_shell_set_thunder(DaShell *shell, float intensity);
+void da_shell_set_wind(DaShell *shell, float ms);
+
+// 真实天气：WMO 4677 天气码 + 风速（km/h）；code 传 UINT32_MAX 表示清空。
+void da_shell_set_weather_code(DaShell *shell, uint32_t code, float wind_kmh);
 void da_shell_clear_weather(DaShell *shell);
 void da_shell_set_paused(DaShell *shell, bool paused);
 /// 景色：0 山地湖 1 沙漠 2 海洋 3 小岛 4 乡村 5 城市。
@@ -155,6 +161,9 @@ int32_t da_pet_bbox(DaShell *shell, float *out);
 int32_t da_pet_pos(DaShell *shell, float *out);
 /// 每帧告知球心与半径（屏幕 pt）。
 void da_pet_set_ball(DaShell *shell, float cx, float cy, float radius);
+
+/// 屏幕尺寸（pt）：漫游终点取"球反方向的屏幕底角"。
+void da_pet_set_screen(DaShell *shell, float w, float h);
 
 /// 球在屏幕左右半边决定入场方向：1 = 从右边入场向左走，0 = 从左入场，-1 = 随机。
 void da_pet_set_side(DaShell *shell, int from_right);

@@ -28,6 +28,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     private var statusLabel: NSTextField!
     private var quickButtons: [NSButton] = []
     private var statusTimer: Timer?
+    private var mapSwitch: TourSwitch!
 
     init(shellProvider: @escaping () -> OpaquePointer?) {
         self.shellProvider = shellProvider
@@ -145,6 +146,41 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         reset.font = .systemFont(ofSize: 11)
         stack.addArrangedSubview(reset)
 
+        // ---- 天气 ----
+        stack.addArrangedSubview(spacer(8))
+        stack.addArrangedSubview(sectionTitle("天气"))
+
+        let mapLabel = NSTextField(labelWithString: "天气云图")
+        mapLabel.font = .systemFont(ofSize: 12.5)
+        mapLabel.textColor = .labelColor
+        mapLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        mapSwitch = TourSwitch()
+        mapSwitch.target = self
+        mapSwitch.action = #selector(mapToggled)
+        mapSwitch.toolTip = "天气详情里的云层地图：雷达回波来自 RainViewer，云图来自风云卫星"
+
+        let mapRow = NSStackView(views: [mapLabel, mapSwitch])
+        mapRow.orientation = .horizontal
+        mapRow.alignment = .centerY
+        mapRow.distribution = .fill
+        mapRow.spacing = 12
+        mapRow.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(mapRow)
+        mapRow.widthAnchor.constraint(
+            equalTo: stack.widthAnchor,
+            constant: -(stack.edgeInsets.left + stack.edgeInsets.right)
+        ).isActive = true
+
+        let mapNote = NSTextField(wrappingLabelWithString:
+            "关闭后天气详情只保留预报与趋势，不显示地图、时间轴与视野选择。"
+        )
+        mapNote.font = .systemFont(ofSize: 11)
+        mapNote.textColor = .secondaryLabelColor
+        mapNote.preferredMaxLayoutWidth = 340
+        stack.addArrangedSubview(mapNote)
+        mapNote.widthAnchor.constraint(equalTo: mapRow.widthAnchor).isActive = true
+
         panel.contentView = NSView()
         panel.contentView?.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -153,7 +189,13 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
             stack.topAnchor.constraint(equalTo: panel.contentView!.topAnchor),
             stack.bottomAnchor.constraint(equalTo: panel.contentView!.bottomAnchor),
         ])
-        panel.setContentSize(stack.fittingSize)
+        // 内容分两段（时间 + 天气），固定高度比 fittingSize 可靠：后者在宽度未落定时会少算。
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let needed = stack.arrangedSubviews.reduce(CGFloat(0)) { $0 + $1.fittingSize.height }
+            + CGFloat(max(0, stack.arrangedSubviews.count - 1)) * stack.spacing
+            + stack.edgeInsets.top + stack.edgeInsets.bottom
+        // 多留 24pt：换行标签在宽度落定前算出的高度偏小，避免底边被裁。
+        panel.setContentSize(NSSize(width: 380, height: max(260, needed + 24)))
         panel.minSize = NSSize(width: 380, height: 260)
     }
 
@@ -172,6 +214,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         hourSlider.isEnabled = locked
         updateQuickTitles()
         updateStatus()
+        mapSwitch.state = WeatherMapPanel.isCloudMapEnabled ? .on : .off
     }
 
     private func currentLocalHour() -> Double {
@@ -236,6 +279,10 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     }
 
     // MARK: - 动作
+
+    @objc private func mapToggled() {
+        WeatherMapPanel.setCloudMapEnabled(mapSwitch.state == .on)
+    }
 
     @objc private func lockToggled() {
         guard let shell = shellProvider() else { return }

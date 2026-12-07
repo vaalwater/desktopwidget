@@ -123,7 +123,10 @@ impl M4 {
         let mut r = [[0.0f32; 4]; 4];
         for c in 0..4 {
             for row in 0..4 {
-                r[c][row] = a[0][row] * b[c][0] + a[1][row] * b[c][1] + a[2][row] * b[c][2] + a[3][row] * b[c][3];
+                r[c][row] = a[0][row] * b[c][0]
+                    + a[1][row] * b[c][1]
+                    + a[2][row] * b[c][2]
+                    + a[3][row] * b[c][3];
             }
         }
         M4(r)
@@ -275,7 +278,8 @@ fn accessor_f32(json: &serde_json::Value, bin: &[u8], idx: usize) -> Vec<f32> {
         _ => 1,
     };
     let bv = &json["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
-    let base = bv["byteOffset"].as_u64().unwrap_or(0) as usize + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let base = bv["byteOffset"].as_u64().unwrap_or(0) as usize
+        + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
     let stride = bv["byteStride"]
         .as_u64()
         .map(|s| s as usize)
@@ -289,7 +293,12 @@ fn accessor_f32(json: &serde_json::Value, bin: &[u8], idx: usize) -> Vec<f32> {
                 out.push(0.0);
                 continue;
             }
-            out.push(f32::from_le_bytes([bin[p], bin[p + 1], bin[p + 2], bin[p + 3]]));
+            out.push(f32::from_le_bytes([
+                bin[p],
+                bin[p + 1],
+                bin[p + 2],
+                bin[p + 3],
+            ]));
         }
     }
     out
@@ -301,8 +310,15 @@ fn accessor_u32(json: &serde_json::Value, bin: &[u8], idx: usize) -> Vec<u32> {
     let ncomp = count_components(&acc["type"]);
     let ct = acc["componentType"].as_u64().unwrap_or(5125);
     let bv = &json["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
-    let base = bv["byteOffset"].as_u64().unwrap_or(0) as usize + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
-    let size = if ct == 5121 { 1 } else if ct == 5123 { 2 } else { 4 };
+    let base = bv["byteOffset"].as_u64().unwrap_or(0) as usize
+        + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let size = if ct == 5121 {
+        1
+    } else if ct == 5123 {
+        2
+    } else {
+        4
+    };
     let stride = bv["byteStride"]
         .as_u64()
         .map(|s| s as usize)
@@ -331,8 +347,15 @@ fn accessor_num_f32(json: &serde_json::Value, bin: &[u8], idx: usize) -> Vec<f32
     let count = acc["count"].as_u64().unwrap_or(0) as usize;
     let ncomp = count_components(&acc["type"]);
     let bv = &json["bufferViews"][acc["bufferView"].as_u64().unwrap() as usize];
-    let base = bv["byteOffset"].as_u64().unwrap_or(0) as usize + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
-    let size = if ct == 5121 { 1 } else if ct == 5123 { 2 } else { 4 };
+    let base = bv["byteOffset"].as_u64().unwrap_or(0) as usize
+        + acc["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let size = if ct == 5121 {
+        1
+    } else if ct == 5123 {
+        2
+    } else {
+        4
+    };
     let stride = bv["byteStride"]
         .as_u64()
         .map(|s| s as usize)
@@ -380,8 +403,14 @@ fn split_glb(bytes: &[u8]) -> (serde_json::Value, &[u8]) {
     let mut json = serde_json::Value::Null;
     let mut bin: &[u8] = &[];
     while off + 8 <= bytes.len() {
-        let len = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
-        let ty = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]]);
+        let len = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            as usize;
+        let ty = u32::from_le_bytes([
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ]);
         let start = off + 8;
         let end = (start + len).min(bytes.len());
         if ty == 0x4E4F_534A {
@@ -393,7 +422,6 @@ fn split_glb(bytes: &[u8]) -> (serde_json::Value, &[u8]) {
     }
     (json, bin)
 }
-
 
 /// 取模型的第一张 baseColor 贴图（GLB 内嵌 PNG），解成一张 2D 纹理。
 /// 没有贴图就返回 1×1 白图，让片元分支统一。
@@ -482,7 +510,11 @@ fn load_albedo_texture(
     let (w, h, data) = pixels.clone().unwrap_or((1, 1, vec![255, 255, 255, 255]));
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("da-pet3d albedo"),
-        size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -504,9 +536,16 @@ fn load_albedo_texture(
             bytes_per_row: Some(4 * w.max(1)),
             rows_per_image: Some(h.max(1)),
         },
-        wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
     );
-    (tex.create_view(&wgpu::TextureViewDescriptor::default()), pixels.is_some())
+    (
+        tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        pixels.is_some(),
+    )
 }
 
 impl Model {
@@ -523,18 +562,33 @@ impl Model {
         let (json, bin) = split_glb(glb);
         // 调试用：DA_PET3D_SKIP=Black,White 临时去掉某几个材质
         let skip_env: Vec<String> = std::env::var("DA_PET3D_SKIP")
-            .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
 
         // 节点
         let mut nodes: Vec<Node> = Vec::new();
         if let Some(arr) = json["nodes"].as_array() {
             for _ in arr {
-                nodes.push(Node { parent: -1, t: V3::ZERO, r: Q::ID, s: V3(1.0, 1.0, 1.0), children: vec![] });
+                nodes.push(Node {
+                    parent: -1,
+                    t: V3::ZERO,
+                    r: Q::ID,
+                    s: V3(1.0, 1.0, 1.0),
+                    children: vec![],
+                });
             }
             for (i, n) in arr.iter().enumerate() {
                 if let Some(t) = n["translation"].as_array() {
-                    nodes[i].t = V3(t[0].as_f64().unwrap() as f32, t[1].as_f64().unwrap() as f32, t[2].as_f64().unwrap() as f32);
+                    nodes[i].t = V3(
+                        t[0].as_f64().unwrap() as f32,
+                        t[1].as_f64().unwrap() as f32,
+                        t[2].as_f64().unwrap() as f32,
+                    );
                 }
                 if let Some(r) = n["rotation"].as_array() {
                     nodes[i].r = Q([
@@ -546,7 +600,11 @@ impl Model {
                     .norm();
                 }
                 if let Some(s) = n["scale"].as_array() {
-                    nodes[i].s = V3(s[0].as_f64().unwrap() as f32, s[1].as_f64().unwrap() as f32, s[2].as_f64().unwrap() as f32);
+                    nodes[i].s = V3(
+                        s[0].as_f64().unwrap() as f32,
+                        s[1].as_f64().unwrap() as f32,
+                        s[2].as_f64().unwrap() as f32,
+                    );
                 }
                 if let Some(ch) = n["children"].as_array() {
                     for c in ch {
@@ -591,7 +649,11 @@ impl Model {
                     .iter()
                     .map(|v| v.as_u64().unwrap() as usize)
                     .collect();
-                let ib = accessor_f32(&json, bin, sk["inverseBindMatrices"].as_u64().unwrap() as usize);
+                let ib = accessor_f32(
+                    &json,
+                    bin,
+                    sk["inverseBindMatrices"].as_u64().unwrap() as usize,
+                );
                 for j in 0..joint_nodes.len() {
                     let m = &ib[j * 16..j * 16 + 16];
                     inv_bind.push(M4([
@@ -613,26 +675,43 @@ impl Model {
             })
             .and_then(|ni| joint_nodes.iter().position(|j| *j == ni));
         let head_bind: M4 = head_slot
-            .map(|slot| rest_world[joint_nodes[slot]].mul(inv_bind[slot]).inv_affine())
+            .map(|slot| {
+                rest_world[joint_nodes[slot]]
+                    .mul(inv_bind[slot])
+                    .inv_affine()
+            })
             .unwrap_or(M4::ID);
 
         let mut prim_counter: usize = 0;
-        let only: Option<usize> = std::env::var("DA_PET3D_ONLY").ok().and_then(|v| v.parse().ok());
+        let only: Option<usize> = std::env::var("DA_PET3D_ONLY")
+            .ok()
+            .and_then(|v| v.parse().ok());
         for (node_idx, n) in json["nodes"].as_array().into_iter().flatten().enumerate() {
             let mesh_idx = match n["mesh"].as_u64() {
                 Some(v) => v as usize,
                 None => continue,
             };
-            let prims = json["meshes"][mesh_idx]["primitives"].as_array().cloned().unwrap_or_default();
+            let prims = json["meshes"][mesh_idx]["primitives"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             for p in &prims {
                 let attrs = &p["attributes"];
                 let pos = accessor_f32(&json, bin, attrs["POSITION"].as_u64().unwrap() as usize);
-                let nrm = attrs["NORMAL"].as_u64().map(|i| accessor_num_f32(&json, bin, i as usize));
-                let uv_acc = attrs["TEXCOORD_0"].as_u64().map(|i| accessor_num_f32(&json, bin, i as usize));
+                let nrm = attrs["NORMAL"]
+                    .as_u64()
+                    .map(|i| accessor_num_f32(&json, bin, i as usize));
+                let uv_acc = attrs["TEXCOORD_0"]
+                    .as_u64()
+                    .map(|i| accessor_num_f32(&json, bin, i as usize));
                 let has_uv = uv_acc.is_some();
                 let uv = uv_acc.unwrap_or_else(|| vec![0.0; pos.len() / 3 * 2]);
-                let jnt = attrs["JOINTS_0"].as_u64().map(|i| accessor_u32(&json, bin, i as usize));
-                let wgt = attrs["WEIGHTS_0"].as_u64().map(|i| accessor_num_f32(&json, bin, i as usize));
+                let jnt = attrs["JOINTS_0"]
+                    .as_u64()
+                    .map(|i| accessor_u32(&json, bin, i as usize));
+                let wgt = attrs["WEIGHTS_0"]
+                    .as_u64()
+                    .map(|i| accessor_num_f32(&json, bin, i as usize));
                 let mat = p["material"].as_u64().map(|i| i as usize);
                 if let Some(mi) = mat {
                     if let Some(name) = json["materials"].get(mi).and_then(|m| m["name"].as_str()) {
@@ -645,7 +724,11 @@ impl Model {
                 }
                 let col = mat
                     .and_then(|i| json["materials"].get(i))
-                    .and_then(|m| m["pbrMetallicRoughness"]["baseColorFactor"].as_array().cloned())
+                    .and_then(|m| {
+                        m["pbrMetallicRoughness"]["baseColorFactor"]
+                            .as_array()
+                            .cloned()
+                    })
                     .map(|c| {
                         // baseColorFactor 本身就是**线性**空间，整条管线全程线性、最后由
                         // sRGB 目标做编码，所以这里原样用，不做任何"拉亮"。
@@ -706,7 +789,11 @@ impl Model {
                         joints: j,
                         weights: w,
                         col,
-                        uv: if has_uv { [uv[i * 2], uv[i * 2 + 1]] } else { [0.0, 0.0] },
+                        uv: if has_uv {
+                            [uv[i * 2], uv[i * 2 + 1]]
+                        } else {
+                            [0.0, 0.0]
+                        },
                     });
                 }
                 let base = (verts.len() - ncount) as u32;
@@ -770,9 +857,15 @@ impl Model {
             if !name.contains('|') {
                 by_name.insert(name.clone(), idx);
             } else {
-                by_name.entry(name.split('|').last().unwrap().to_string()).or_insert(idx);
+                by_name
+                    .entry(name.split('|').last().unwrap().to_string())
+                    .or_insert(idx);
             }
-            clips.push(Clip { name, duration: duration.max(0.001), channels });
+            clips.push(Clip {
+                name,
+                duration: duration.max(0.001),
+                channels,
+            });
         }
 
         // bind pose → 关节矩阵（没动画时用）
@@ -781,19 +874,30 @@ impl Model {
             jm[i] = rest_world[*n].mul(inv_bind[i]);
         }
         // 归一化用动画首帧的身高：有些模型的 bind pose 是躺着的，按它算会把体型放得过大
-        let idle0 = by_name.get("Idle").copied().or(if clips.is_empty() { None } else { Some(0) });
+        let idle0 = by_name
+            .get("Idle")
+            .copied()
+            .or(if clips.is_empty() { None } else { Some(0) });
         let by_names: Vec<&str> = by_name.keys().map(|s| s.as_str()).take(8).collect();
         let bbox_of = |mats: &Vec<M4>| {
             let (mut lo, mut hi) = (V3(1e9, 1e9, 1e9), V3(-1e9, -1e9, -1e9));
             for v in &verts {
                 // 没有骨架（静态模型）时直接用顶点自身坐标
-                let mut p = if mats.is_empty() { V3(v.pos[0], v.pos[1], v.pos[2]) } else { V3::ZERO };
+                let mut p = if mats.is_empty() {
+                    V3(v.pos[0], v.pos[1], v.pos[2])
+                } else {
+                    V3::ZERO
+                };
                 for k in 0..4 {
                     if mats.is_empty() {
                         break;
                     }
                     if v.weights[k] > 0.0 && (v.joints[k] as usize) < mats.len() {
-                        p = p.add(mats[v.joints[k] as usize].xform(V3(v.pos[0], v.pos[1], v.pos[2])).mul(v.weights[k]));
+                        p = p.add(
+                            mats[v.joints[k] as usize]
+                                .xform(V3(v.pos[0], v.pos[1], v.pos[2]))
+                                .mul(v.weights[k]),
+                        );
                     }
                 }
                 lo = V3(lo.0.min(p.0), lo.1.min(p.1), lo.2.min(p.2));
@@ -809,9 +913,19 @@ impl Model {
             _ => bbox_of(&jm),
         };
         if std::env::var("DA_PET3D_DEBUG").is_ok() {
-            eprintln!("[pet3d] verts={} idx={} joints={} bbox lo={:?} hi={:?}", verts.len(), indices.len(), joint_nodes.len(), lo, hi);
+            eprintln!(
+                "[pet3d] verts={} idx={} joints={} bbox lo={:?} hi={:?}",
+                verts.len(),
+                indices.len(),
+                joint_nodes.len(),
+                lo,
+                hi
+            );
             for i in 0..3.min(verts.len()) {
-                eprintln!("  v{i} pos={:?} j={:?} w={:?}", verts[i].pos, verts[i].joints, verts[i].weights);
+                eprintln!(
+                    "  v{i} pos={:?} j={:?} w={:?}",
+                    verts[i].pos, verts[i].joints, verts[i].weights
+                );
             }
             eprintln!("  jm5 tx={:?}", jm.get(5).map(|m| m.0[3]));
         }
@@ -823,7 +937,10 @@ impl Model {
         let cz = (lo.2 + hi.2) * 0.5;
         let norm = M4::trs(V3(-cx * k, -lo.1 * k, -cz * k), Q::ID, V3(k, k, k));
         if std::env::var("DA_PET3D_DEBUG").is_ok() {
-            eprintln!("  -> k={:.3} h={:.3} idle0={:?} names={:?}", k, h, idle0, by_names);
+            eprintln!(
+                "  -> k={:.3} h={:.3} idle0={:?} names={:?}",
+                k, h, idle0, by_names
+            );
         }
 
         let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -856,10 +973,22 @@ impl Model {
             label: Some("da-pet3d model bg"),
             layout: &bgl,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: bones.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&tex_view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: bones.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&tex_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
             ],
         });
 
@@ -887,7 +1016,14 @@ impl Model {
 
     /// 采样某个 clip 到世界矩阵，再乘 inverseBind 得到关节矩阵。
     fn joint_matrices(&self, clip: Option<usize>, t: f32) -> [M4; 128] {
-        sample_jm(&self.nodes, &self.joint_nodes, &self.inv_bind, &self.clips, clip, t)
+        sample_jm(
+            &self.nodes,
+            &self.joint_nodes,
+            &self.inv_bind,
+            &self.clips,
+            clip,
+            t,
+        )
     }
 }
 
@@ -903,7 +1039,11 @@ fn sample_jm(
         let mut trs: Vec<(V3, Q, V3)> = nodes.iter().map(|n| (n.t, n.r, n.s)).collect();
         if let Some(ci) = clip {
             let c = &clips[ci];
-            let tt = if c.duration > 0.0 { t % c.duration } else { 0.0 };
+            let tt = if c.duration > 0.0 {
+                t % c.duration
+            } else {
+                0.0
+            };
             for ch in &c.channels {
                 if ch.times.is_empty() {
                     continue;
@@ -918,7 +1058,11 @@ fn sample_jm(
                 }
                 let lo = hi.saturating_sub(1);
                 let span = (ch.times[hi] - ch.times[lo]).max(1e-6);
-                let a = if ch.step { 0.0 } else { ((tt - ch.times[lo]) / span).clamp(0.0, 1.0) };
+                let a = if ch.step {
+                    0.0
+                } else {
+                    ((tt - ch.times[lo]) / span).clamp(0.0, 1.0)
+                };
                 match ch.path {
                     0 | 2 => {
                         let (l, h) = (lo * 3, hi * 3);
@@ -935,8 +1079,20 @@ fn sample_jm(
                     }
                     _ => {
                         let (l, h) = (lo * 4, hi * 4);
-                        let qa = Q([ch.values[l], ch.values[l + 1], ch.values[l + 2], ch.values[l + 3]]).norm();
-                        let qb = Q([ch.values[h], ch.values[h + 1], ch.values[h + 2], ch.values[h + 3]]).norm();
+                        let qa = Q([
+                            ch.values[l],
+                            ch.values[l + 1],
+                            ch.values[l + 2],
+                            ch.values[l + 3],
+                        ])
+                        .norm();
+                        let qb = Q([
+                            ch.values[h],
+                            ch.values[h + 1],
+                            ch.values[h + 2],
+                            ch.values[h + 3],
+                        ])
+                        .norm();
                         trs[ch.node].1 = qa.nlerp(qb, a);
                     }
                 }
@@ -996,7 +1152,12 @@ pub struct Pet3dOpts {
 
 impl Default for Pet3dOpts {
     fn default() -> Self {
-        Self { shadow: 1.0, mask: None, silhouette: false, clear_color: true }
+        Self {
+            shadow: 1.0,
+            mask: None,
+            silhouette: false,
+            clear_color: true,
+        }
     }
 }
 
@@ -1027,16 +1188,61 @@ struct KindCfg {
 
 const KINDS: [KindCfg; 6] = [
     // 0 山地湖 鹿（Quaternius Stag）
-    KindCfg { glb: include_bytes!("../assets/pet3d/deer.glb"), yaw: 0.0, size: 1.0, lift: 0.0, shadow: 1.0, skip: &[], static_rig: false, glb_ball: None },
+    KindCfg {
+        glb: include_bytes!("../assets/pet3d/deer.glb"),
+        yaw: 0.0,
+        size: 1.0,
+        lift: 0.0,
+        shadow: 1.0,
+        skip: &[],
+        static_rig: false,
+        glb_ball: None,
+    },
     // 1 沙漠 狐（Quaternius Fox）
-    KindCfg { glb: include_bytes!("../assets/pet3d/fox.glb"), yaw: 0.0, size: 1.0, lift: 0.0, shadow: 1.0, skip: &[], static_rig: false, glb_ball: None },
+    KindCfg {
+        glb: include_bytes!("../assets/pet3d/fox.glb"),
+        yaw: 0.0,
+        size: 1.0,
+        lift: 0.0,
+        shadow: 1.0,
+        skip: &[],
+        static_rig: false,
+        glb_ball: None,
+    },
     // 2 海洋 海豚（Quaternius Dolphin，只有 Swim 一段，悬浮）
-    KindCfg { glb: include_bytes!("../assets/pet3d/dolphin.glb"), yaw: 0.35, size: 1.0, lift: 0.16, shadow: 0.45, skip: &[], static_rig: false, glb_ball: None },
+    KindCfg {
+        glb: include_bytes!("../assets/pet3d/dolphin.glb"),
+        yaw: 0.35,
+        size: 1.0,
+        lift: 0.16,
+        shadow: 0.45,
+        skip: &[],
+        static_rig: false,
+        glb_ball: None,
+    },
     // 3 小岛 蟹（dercruz926 Animated Crab：44 骨，Derecha/Izquierda/Ataque 三段真动画）
     // size 1.2：蟹是扁宽体，按包围盒最大边归一后高度只有 ~0.35，不放大在 44pt 球里看不清
-    KindCfg { glb: include_bytes!("../assets/pet3d/crab.glb"), yaw: 0.55, size: 1.2, lift: 0.0, shadow: 0.85, skip: &[], static_rig: false, glb_ball: None },
+    KindCfg {
+        glb: include_bytes!("../assets/pet3d/crab.glb"),
+        yaw: 0.55,
+        size: 1.2,
+        lift: 0.0,
+        shadow: 0.85,
+        skip: &[],
+        static_rig: false,
+        glb_ball: None,
+    },
     // 4 乡村 牛（Quaternius Cow）
-    KindCfg { glb: include_bytes!("../assets/pet3d/cow.glb"), yaw: 0.0, size: 1.0, lift: 0.0, shadow: 1.0, skip: &[], static_rig: false, glb_ball: None },
+    KindCfg {
+        glb: include_bytes!("../assets/pet3d/cow.glb"),
+        yaw: 0.0,
+        size: 1.0,
+        lift: 0.0,
+        shadow: 1.0,
+        skip: &[],
+        static_rig: false,
+        glb_ball: None,
+    },
     // 5 城市 猫（Bengal 网格 93 骨 + Sphynx 12 段动作重定向烘焙，带 2048 贴图）
     KindCfg {
         glb: include_bytes!("../assets/pet3d/cat.glb"),
@@ -1104,11 +1310,14 @@ fn clip_for(kind: usize, action: PetAction) -> (&'static [&'static str], f32) {
             PetAction::Run => (&["Cat_Run", "Cat_Gallop_Run"], 1.0),
             // 原地踱步（悬停互动）：用 sphynx 的走
             PetAction::Pace => (&["Cat_Trot", "Cat_Walk"], 1.0),
-            PetAction::Graze => (&["Cat_Sit", "Cat_Groom", "Cat_Idle"], 1.0),
-            PetAction::Jump => (&["Cat_Leap_Jump"], 1.0),
+            // 舔爪子（sphynx 烘焙过来的 4s 段）就是猫的"闲下来打理自己"
+            PetAction::Graze => (&["Cat_Lick_Paw", "Cat_Sit", "Cat_Idle"], 1.0),
+            // 用户点名取消 Cat_Leap_Jump / Cat_Pounce_Attack（观感不自然）：
+            // 跳/蹦改用原生奔跑段（倍速拉快），旋转改用张嘴叫一声
+            PetAction::Jump => (&["Cat_Gallop_Run", "Cat_Run"], 1.0),
             PetAction::Look => (&["Cat_Stalk_Hunt", "Cat_Idle"], 1.0),
-            PetAction::Hop => (&["Cat_Leap_Jump"], 1.35),
-            PetAction::Spin => (&["Cat_Pounce_Attack", "Cat_Idle"], 1.0),
+            PetAction::Hop => (&["Cat_Gallop_Run", "Cat_Run"], 1.35),
+            PetAction::Spin => (&["Cat_Meow", "Cat_Idle"], 1.0),
             PetAction::Hiss => (&["Cat_Hiss_Defensive", "Cat_Idle"], 1.0),
             PetAction::Bite => (&["Cat_Bite_Attack", "Cat_Idle"], 1.0),
             PetAction::Climb => (&["Cat_Climb_Tree", "Cat_Idle"], 1.0),
@@ -1208,12 +1417,36 @@ impl Pet3dRenderer {
                     array_stride: std::mem::size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &[
-                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
-                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
-                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32x4, offset: 24, shader_location: 2 },
-                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 40, shader_location: 3 },
-                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 56, shader_location: 4 },
-                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 68, shader_location: 5 },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 12,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Uint32x4,
+                            offset: 24,
+                            shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 40,
+                            shader_location: 3,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 56,
+                            shader_location: 4,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 68,
+                            shader_location: 5,
+                        },
                     ],
                 }],
             },
@@ -1267,19 +1500,45 @@ impl Pet3dRenderer {
 
         let models_ball: Vec<Option<Model>> = KINDS
             .iter()
-            .map(|c| c.glb_ball.map(|g| Model::load(device, queue, g, &[], false, &globals, &bones, &bgl)))
+            .map(|c| {
+                c.glb_ball
+                    .map(|g| Model::load(device, queue, g, &[], false, &globals, &bones, &bgl))
+            })
             .collect();
         let mut models: Vec<Option<Model>> = KINDS
             .iter()
-            .map(|c| Some(Model::load(device, queue, c.glb, c.skip, c.static_rig, &globals, &bones, &bgl)))
+            .map(|c| {
+                Some(Model::load(
+                    device,
+                    queue,
+                    c.glb,
+                    c.skip,
+                    c.static_rig,
+                    &globals,
+                    &bones,
+                    &bgl,
+                ))
+            })
             .collect();
         // 调试用：DA_PET3D_GLB=/path/x.glb 拿外部模型顶掉某一只
         if let Ok(p) = std::env::var("DA_PET3D_GLB") {
             if let Ok(bytes) = std::fs::read(&p) {
                 let leak: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-                let k: usize = std::env::var("DA_PET3D_KIND").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let k: usize = std::env::var("DA_PET3D_KIND")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
                 if k < models.len() {
-                    models[k] = Some(Model::load(device, queue, leak, &[], false, &globals, &bones, &bgl));
+                    models[k] = Some(Model::load(
+                        device,
+                        queue,
+                        leak,
+                        &[],
+                        false,
+                        &globals,
+                        &bones,
+                        &bgl,
+                    ));
                 }
             }
         }
@@ -1297,7 +1556,10 @@ impl Pet3dRenderer {
 
     /// 这一只有没有 3D 模型（没有就退回 2D 剪影）。
     pub fn supports(&self, kind: u8) -> bool {
-        self.models.get(kind as usize).map(|m| m.is_some()).unwrap_or(false)
+        self.models
+            .get(kind as usize)
+            .map(|m| m.is_some())
+            .unwrap_or(false)
     }
 
     pub fn model_names(&self, kind: u8) -> Vec<String> {
@@ -1315,7 +1577,11 @@ impl Pet3dRenderer {
         }
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("da-pet3d depth"),
-            size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1343,7 +1609,12 @@ impl Pet3dRenderer {
             return false;
         }
         self.ensure_depth(device, width, height);
-        let pick_ball = opts.silhouette && self.models_ball.get(kind).map(|m| m.is_some()).unwrap_or(false);
+        let pick_ball = opts.silhouette
+            && self
+                .models_ball
+                .get(kind)
+                .map(|m| m.is_some())
+                .unwrap_or(false);
         let model = if pick_ball {
             self.models_ball[kind].as_ref()
         } else {
@@ -1390,12 +1661,19 @@ impl Pet3dRenderer {
                 PetAction::Spin => 9.0,
                 _ => 2.2,
             };
-            let ph = if action == PetAction::Idle { pose.time as f32 } else { pose.act_p * 12.0 } * speed;
+            let ph = if action == PetAction::Idle {
+                pose.time as f32
+            } else {
+                pose.act_p * 12.0
+            } * speed;
             let a = amp * (ph as f32).sin();
             let pivot = V3(0.0, 0.02, 0.0);
             let rot_about = |r: f32| {
-                M4::trs(pivot, Q::rot_y(r), V3(1.0, 1.0, 1.0))
-                    .mul(M4::trs(V3(-pivot.0, -pivot.1, -pivot.2), Q::ID, V3(1.0, 1.0, 1.0)))
+                M4::trs(pivot, Q::rot_y(r), V3(1.0, 1.0, 1.0)).mul(M4::trs(
+                    V3(-pivot.0, -pivot.1, -pivot.2),
+                    Q::ID,
+                    V3(1.0, 1.0, 1.0),
+                ))
             };
             jm[0] = M4::ID;
             jm[1] = rot_about(a);
@@ -1482,9 +1760,24 @@ impl Pet3dRenderer {
         let g = Globals {
             view_proj: view_proj.0,
             model: model_m.0,
-            light: [light_dir.0, light_dir.1, light_dir.2, 0.28 + 0.10 * pose.daylight],
-            params: [ox, oy, pose.alpha.clamp(0.0, 1.0), if pose.mirror >= 0.0 { 1.0 } else { -1.0 }],
-            view: [px_per_unit, pose.daylight, pose.warmth, opts.shadow * pose.ground_shadow * cfg.shadow],
+            light: [
+                light_dir.0,
+                light_dir.1,
+                light_dir.2,
+                0.28 + 0.10 * pose.daylight,
+            ],
+            params: [
+                ox,
+                oy,
+                pose.alpha.clamp(0.0, 1.0),
+                if pose.mirror >= 0.0 { 1.0 } else { -1.0 },
+            ],
+            view: [
+                px_per_unit,
+                pose.daylight,
+                pose.warmth,
+                opts.shadow * pose.ground_shadow * cfg.shadow,
+            ],
             tint: [pose.body_tint[0], pose.body_tint[1], pose.body_tint[2], 1.0],
             mask: match opts.mask {
                 Some((x, y, r)) => [x, y, r, 1.0],

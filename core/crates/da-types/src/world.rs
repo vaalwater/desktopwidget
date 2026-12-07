@@ -14,6 +14,12 @@ pub struct WorldDescriptor {
     pub fog: f32,
     pub rain: f32,
     pub snow: f32,
+    /// 雷电强度 0–1（>0 时天气区里闪白）。
+    pub thunder: f32,
+    /// 雨档 0/1/2/3/4 = 无 / 毛毛雨 / 雨 / 暴雨 / 倾盆（react-weather-effects 的 4 档）。
+    pub rain_style: f32,
+    /// 雪档 0/1/2 = 无 / 小雪 / 暴雪（GENTLE / STORM_SETTINGS）。
+    pub snow_style: f32,
     pub cloud: f32,
     pub wind: f32,
     pub palette_warmth: f32,
@@ -94,12 +100,23 @@ impl WorldDescriptor {
 
         Self {
             daylight: day,
-            sky_top: [sky_top[0] * (1.0 + warmth * 0.08), sky_top[1], sky_top[2] * (1.0 - warmth * 0.10)],
+            sky_top: [
+                sky_top[0] * (1.0 + warmth * 0.08),
+                sky_top[1],
+                sky_top[2] * (1.0 - warmth * 0.10),
+            ],
             sky_bottom,
             horizon_glow: glow,
             fog: env.fog(),
             rain,
             snow,
+            thunder: if matches!(env.precip_kind, PrecipKind::Thunder) {
+                env.precipitation.clamp(0.0, 1.0).max(0.55)
+            } else {
+                0.0
+            },
+            rain_style: rain_style(env),
+            snow_style: snow_style(env),
             cloud: env.cloud_cover.clamp(0.0, 1.0),
             wind: env.wind_speed,
             palette_warmth: warmth,
@@ -129,6 +146,9 @@ impl WorldDescriptor {
     /// [24]     月亮方位角（度，放在 extra.x）
     /// [16..18] sky_bottom rgb
     /// [20..22] horizon_glow rgb
+    /// [29]    雷电强度（flags.y；flags.x 仍是 iOS 方形画布开关）
+    /// [30]    雨档 0–4（flags.z）
+    /// [31]    雪档 0–2（flags.w）
     /// ```
     pub fn to_uniform(&self) -> [f32; 32] {
         let mut u = [0.0f32; 32];
@@ -142,10 +162,55 @@ impl WorldDescriptor {
         u[25] = self.scene as f32; // extra.y
         u[26] = self.hover; // extra.z（箭头悬停 0/1/2）
         u[27] = self.noon_alt; // extra.w（今日最大太阳高度角）
+        u[29] = self.thunder; // flags.y（雷电强度）
+        u[30] = self.rain_style; // flags.z（雨档）
+        u[31] = self.snow_style; // flags.w（雪档）
         u[12..15].copy_from_slice(&self.sky_top);
         u[16..19].copy_from_slice(&self.sky_bottom);
         u[20..23].copy_from_slice(&self.horizon_glow);
         u
+    }
+}
+
+/// 雨档：跟 react-weather-effects 的 rain / storm / drizzle / fallout 对齐。
+/// 用降水类型 + 强度换档，接真实天气时不需要再改 shader。
+fn rain_style(env: &EnvironmentState) -> f32 {
+    let p = env.precipitation.clamp(0.0, 1.0);
+    match env.precip_kind {
+        PrecipKind::Rain => {
+            if p < 0.30 {
+                1.0 // drizzle
+            } else if p < 0.80 {
+                2.0 // rain
+            } else {
+                4.0 // fallout（大颗慢落）
+            }
+        }
+        PrecipKind::Thunder => 3.0, // storm（配闪白）
+        PrecipKind::Sleet => {
+            if p < 0.5 {
+                1.0
+            } else {
+                2.0
+            }
+        }
+        PrecipKind::Snow | PrecipKind::None => 0.0,
+    }
+}
+
+/// 雪档：GENTLE_SETTINGS（小雪）/ STORM_SETTINGS（暴雪）。
+fn snow_style(env: &EnvironmentState) -> f32 {
+    let p = env.precipitation.clamp(0.0, 1.0);
+    match env.precip_kind {
+        PrecipKind::Snow => {
+            if p < 0.60 {
+                1.0
+            } else {
+                2.0
+            }
+        }
+        PrecipKind::Sleet => 1.0,
+        _ => 0.0,
     }
 }
 
@@ -162,6 +227,38 @@ mod tests {
         assert!((u[8] - d.time_seconds).abs() < 1e-6);
         assert!((u[12] - d.sky_top[0]).abs() < 1e-6);
         assert_eq!(u.len() * 4, UNIFORM_BYTES);
+    }
+
+    #[test]
+    fn real_weather_codes_land_on_the_right_effect_style() {
+        // 外面下什么，球里就下什么：WMO 码 → 环境状态 → 雨档/雪档。
+        let mut env = EnvironmentState::default();
+        let code = |c: u32| crate::weather_from_wmo(c);
+        let mut style = |c: u32| {
+            let w = code(c);
+            env.precip_kind = w.kind;
+            env.precipitation = w.intensity;
+            let d = WorldDescriptor::from_env(&env, 0.0);
+            (d.rain_style, d.snow_style, d.thunder)
+        };
+
+        assert_eq!(style(0), (0.0, 0.0, 0.0), "晴天不画降水");
+        assert_eq!(style(3), (0.0, 0.0, 0.0), "阴天不画降水");
+        // 雪：小雪档 / 暴雪档
+        assert_eq!(style(71).1, 1.0, "小雪 → gentle");
+        assert_eq!(style(75).1, 2.0, "大雪 → storm");
+        // 雨：毛毛雨 / 雨 / 暴雨 / 倾盆
+        assert_eq!(style(51).0, 1.0, "毛毛雨 → drizzle");
+        assert_eq!(style(61).0, 2.0, "小雨 → rain");
+        assert_eq!(style(63).0, 2.0, "中雨 → rain");
+        assert_eq!(style(65).0, 4.0, "大雨 → fallout");
+        // 雷暴：storm 档 + 雷电强度
+        let (rain, _, thunder) = style(95);
+        assert_eq!(rain, 3.0, "雷暴 → storm");
+        assert!(thunder > 0.5, "雷暴要闪");
+        // 雨雪互斥
+        assert_eq!(style(73).0, 0.0);
+        assert_eq!(style(61).1, 0.0);
     }
 
     #[test]

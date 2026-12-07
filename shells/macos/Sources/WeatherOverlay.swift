@@ -45,6 +45,9 @@ final class WeatherOverlay: NSView {
         onWeatherTap?()
     }
 
+    /// 天气主行自己收掉 mouseUp，避免事件落到 BallView 再触发右键菜单。
+    override func mouseUp(with event: NSEvent) {}
+
     private func configure(_ label: NSTextField, size: CGFloat, weight: NSFont.Weight, alpha: CGFloat) {
         label.font = NSFont.systemFont(ofSize: size, weight: weight)
         label.textColor = NSColor(calibratedWhite: 1.0, alpha: alpha)

@@ -27,12 +27,33 @@ pub enum RenderTarget {
 #[derive(Clone, Debug)]
 pub enum CoreEvent {
     PeersChanged(usize),
-    TransferProgress { id: [u8; 16], sent: u64, total: u64 },
-    TransferDone { id: [u8; 16], path: String, ok: bool, msg: String },
-    IncomingRequest { id: [u8; 16], from_name: String, kind: String, note: Option<String> },
-    PairingSas { digits: [u8; 6] },
-    AudioReport { scene: &'static str },
-    Error { code: u16, key: &'static str },
+    TransferProgress {
+        id: [u8; 16],
+        sent: u64,
+        total: u64,
+    },
+    TransferDone {
+        id: [u8; 16],
+        path: String,
+        ok: bool,
+        msg: String,
+    },
+    IncomingRequest {
+        id: [u8; 16],
+        from_name: String,
+        kind: String,
+        note: Option<String>,
+    },
+    PairingSas {
+        digits: [u8; 6],
+    },
+    AudioReport {
+        scene: &'static str,
+    },
+    Error {
+        code: u16,
+        key: &'static str,
+    },
 }
 
 /// 壳必须提供的能力。**不得**在这里塞业务逻辑。
@@ -234,6 +255,26 @@ impl Core {
     /// 手动锁定天气（设置页 / demo 用）。
     pub fn lock_weather(&mut self, precip: Option<(PrecipKind, f32)>) {
         self.env.set_manual_weather(precip);
+    }
+
+    /// 真实天气（壳从 Open-Meteo 拿到的天气码）：球内雨/雪/雷/雾跟着变。
+    /// `code` 用 WMO 4677；`wind_kmh` 是 Open-Meteo 的 10 米风速（km/h）。
+    pub fn set_weather_code(&mut self, code: u32, wind_kmh: f32) {
+        let mut live = da_types::weather_from_wmo(code);
+        if wind_kmh.is_finite() && wind_kmh > 0.0 {
+            live.wind_ms = wind_kmh / 3.6;
+        }
+        self.env.set_live_weather(Some(live));
+    }
+
+    /// 清掉真实天气（拿不到数据时回到"无降水"的默认状态）。
+    pub fn clear_weather(&mut self) {
+        self.env.set_live_weather(None);
+    }
+
+    /// 手动锁定风速（m/s，调试 / demo 用）。
+    pub fn lock_wind(&mut self, wind: Option<f32>) {
+        self.env.set_manual_wind(wind);
     }
 
     /// 锁屏 / 遮挡 / 全屏时暂停时间与渲染（DESIGN §10.1 `Suspended`）。

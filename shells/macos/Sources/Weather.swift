@@ -78,6 +78,18 @@ struct WeatherPlace {
 final class WeatherService: NSObject, CLLocationManagerDelegate {
     static let shared = WeatherService()
 
+    /// 固定城市（引导页设置）：开启且城市非空时，天气按固定城市取数，不依赖定位授权。
+    static let useFixedCityKey = "daUseFixedCity"
+    static let fixedCityKey = "daFixedCity"
+
+    static func useFixedCity() -> Bool {
+        UserDefaults.standard.bool(forKey: useFixedCityKey)
+    }
+
+    static func fixedCity() -> String? {
+        UserDefaults.standard.string(forKey: fixedCityKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private(set) var locationState: WeatherLocationState = .unauthorized
     private(set) var place: WeatherPlace?
     /// 天气预报实际取数使用的位置；云图跟着它走。
@@ -129,6 +141,9 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
         // 调试注入坐标时不碰系统定位，避免授权弹窗干扰本地验证。
         if Self.debugPlace() != nil {
             refresh(force: true)
+        } else if Self.useFixedCity(), let city = Self.fixedCity(), !city.isEmpty {
+            // 引导页里设了固定城市：按城市名取数，不弹定位授权框。
+            resolveFixedCity(city)
         } else {
             switch CLLocationManager.authorizationStatus() {
             case .authorized, .authorizedAlways:
@@ -166,6 +181,62 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
         @unknown default:
             break
         }
+    }
+
+    // MARK: - 固定城市
+
+    /// 引导页改设置后调用：开启且有城市则按城市取数；关闭则回到系统定位模式。
+    func applyFixedCity() {
+        guard Self.debugPlace() == nil else { return }
+        if Self.useFixedCity(), let city = Self.fixedCity(), !city.isEmpty {
+            resolveFixedCity(city)
+        } else {
+            switch CLLocationManager.authorizationStatus() {
+            case .authorized, .authorizedAlways:
+                setState(.locating)
+                locationManager.requestLocation()
+            case .denied, .restricted:
+                setState(.denied)
+            case .notDetermined:
+                setState(.unauthorized)
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    /// Open-Meteo geocoding：城市名 → 经纬度，然后按该位置取数。
+    func resolveFixedCity(_ name: String) {
+        var comps = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
+        comps.queryItems = [
+            URLQueryItem(name: "name", value: name),
+            URLQueryItem(name: "count", value: "1"),
+            URLQueryItem(name: "language", value: "zh"),
+            URLQueryItem(name: "format", value: "json"),
+        ]
+        guard let url = comps.url else { return }
+        setState(.locating)
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let self else { return }
+            guard let data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let results = root["results"] as? [[String: Any]],
+                  let first = results.first
+            else {
+                DispatchQueue.main.async {
+                    // 解析失败：退回「未授权」态，界面显示天气—。
+                    self.setState(.denied)
+                }
+                return
+            }
+            let lat = first["latitude"] as? Double ?? 0
+            let lon = first["longitude"] as? Double ?? 0
+            let resolved = first["name"] as? String ?? name
+            DispatchQueue.main.async {
+                self.applyPlace(WeatherPlace(name: resolved, lat: lat, lon: lon))
+                self.refresh(force: true)
+            }
+        }.resume()
     }
 
     /// 自动刷新周期（15 分钟）。

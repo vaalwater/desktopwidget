@@ -250,7 +250,9 @@ impl DaView {
 }
 
 /// 两个窗口都要逐像素透明，所以统一走 PostMultiplied；不支持时退回第一个可选值。
-fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> (wgpu::TextureFormat, wgpu::CompositeAlphaMode) {
+fn pick_surface_format(
+    caps: &wgpu::SurfaceCapabilities,
+) -> (wgpu::TextureFormat, wgpu::CompositeAlphaMode) {
     let format = caps
         .formats
         .iter()
@@ -369,7 +371,12 @@ impl DaShell {
                     pet.ball_alpha(),
                     pet.ball_pos(),
                     pet.desk_pos(),
-                    pose.as_ref().map(|p| format!("o={:?} s={:.1} a={:.2}", p.origin_px, p.scale_px, p.alpha)).unwrap_or_default()
+                    pose.as_ref()
+                        .map(|p| format!(
+                            "o={:?} s={:.1} a={:.2}",
+                            p.origin_px, p.scale_px, p.alpha
+                        ))
+                        .unwrap_or_default()
                 );
             }
         }
@@ -540,12 +547,16 @@ pub unsafe extern "C" fn da_shell_set_weather_levels(
         if let Some(audio) = shell.audio.as_mut() {
             audio.set_weather_levels(
                 [
-                    levels[0], levels[1], levels[2], levels[3],
-                    levels[4], levels[5], levels[6],
+                    levels[0], levels[1], levels[2], levels[3], levels[4], levels[5], levels[6],
                 ],
                 [
-                    intervals[0], intervals[1], intervals[2], intervals[3],
-                    intervals[4], intervals[5], intervals[6],
+                    intervals[0],
+                    intervals[1],
+                    intervals[2],
+                    intervals[3],
+                    intervals[4],
+                    intervals[5],
+                    intervals[6],
                 ],
             );
         }
@@ -567,7 +578,9 @@ pub extern "C" fn da_shell_weather(shell: *mut DaShell) -> u32 {
 #[no_mangle]
 pub extern "C" fn da_shell_set_scene(shell: *mut DaShell, scene: u32) {
     if let Some(shell) = unsafe { shell.as_mut() } {
-        shell.core.set_scene((scene % da_app::SCENE_COUNT as u32) as u8);
+        shell
+            .core
+            .set_scene((scene % da_app::SCENE_COUNT as u32) as u8);
     }
 }
 
@@ -662,6 +675,47 @@ pub extern "C" fn da_shell_set_rain(shell: *mut DaShell, intensity: f32) {
         shell
             .core
             .lock_weather(Some((PrecipKind::Rain, intensity.clamp(0.0, 1.0))));
+    }
+}
+
+/// 调试 / 预览：锁定降雪（0–1）。
+#[no_mangle]
+pub extern "C" fn da_shell_set_snow(shell: *mut DaShell, intensity: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell
+            .core
+            .lock_weather(Some((PrecipKind::Snow, intensity.clamp(0.0, 1.0))));
+    }
+}
+
+/// 调试 / 预览：锁定雷雨（0–1），shader 里出折线闪电 + 闪白。
+#[no_mangle]
+pub extern "C" fn da_shell_set_thunder(shell: *mut DaShell, intensity: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell
+            .core
+            .lock_weather(Some((PrecipKind::Thunder, intensity.clamp(0.0, 1.0))));
+    }
+}
+
+/// 真实天气：WMO 4677 天气码 + 10 米风速（km/h）→ 球内特效。
+/// 壳在天气刷新后调用；`code == u32::MAX` 表示当前拿不到数据（清空）。
+#[no_mangle]
+pub extern "C" fn da_shell_set_weather_code(shell: *mut DaShell, code: u32, wind_kmh: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        if code == u32::MAX {
+            shell.core.clear_weather();
+        } else {
+            shell.core.set_weather_code(code, wind_kmh);
+        }
+    }
+}
+
+/// 调试 / 预览：锁定风速（m/s）。雨雪倾斜角度、风线密度都跟着它走。
+#[no_mangle]
+pub extern "C" fn da_shell_set_wind(shell: *mut DaShell, ms: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.lock_wind(Some(ms));
     }
 }
 
@@ -1013,7 +1067,12 @@ pub extern "C" fn da_pet_view_render(shell: *mut DaShell, view: *mut DaView) -> 
 }
 
 #[no_mangle]
-pub extern "C" fn da_pet_view_resize(shell: *mut DaShell, view: *mut DaView, width: u32, height: u32) {
+pub extern "C" fn da_pet_view_resize(
+    shell: *mut DaShell,
+    view: *mut DaView,
+    width: u32,
+    height: u32,
+) {
     let (Some(shell), Some(view)) = (unsafe { shell.as_mut() }, unsafe { view.as_mut() }) else {
         return;
     };
@@ -1200,6 +1259,14 @@ pub extern "C" fn da_pet_set_ball(shell: *mut DaShell, cx: f32, cy: f32, radius:
     }
 }
 
+/// 壳告知屏幕尺寸（pt）：漫游终点是"球反方向的屏幕底角"，需要知道屏幕多大。
+#[no_mangle]
+pub extern "C" fn da_pet_set_screen(shell: *mut DaShell, w: f32, h: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().set_screen(w, h);
+    }
+}
+
 /// 球的左右偏好：`from_right != 0` 表示球在屏幕右半边，动物从右边入场向左走。
 /// 传 0 之外的负值（-1）表示回到随机。
 #[no_mangle]
@@ -1349,7 +1416,10 @@ mod tests {
             assert!(!da_music_playing(null));
             assert!(!da_music_has_client_id(null));
             assert_eq!(da_music_track_duration(null), 0);
-            assert_eq!(da_music_track_string(null, 0, buf.as_mut_ptr(), buf.len()), -1);
+            assert_eq!(
+                da_music_track_string(null, 0, buf.as_mut_ptr(), buf.len()),
+                -1
+            );
         }
     }
 }

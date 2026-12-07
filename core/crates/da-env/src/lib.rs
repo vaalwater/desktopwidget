@@ -15,7 +15,7 @@ pub mod cities;
 pub mod solar;
 
 use chrono::{Local, Offset, TimeZone, Utc};
-use da_types::{EnvironmentState, PrecipKind};
+use da_types::{EnvironmentState, LiveWeather, PrecipKind};
 
 /// 观测点。经纬度正东/正北为正。
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +94,10 @@ fn zone_coords(zone: &str) -> Option<(f32, f32)> {
 /// 环境服务。`manual` 用于"锁定天气"（DESIGN §4 的 `manual_weather`）。
 pub struct EnvService {
     manual: Option<(PrecipKind, f32)>,
+    /// 调试/预览用：锁定风速（m/s）；None 跟随真实数据。
+    manual_wind: Option<f32>,
+    /// 壳推过来的真实天气（Open-Meteo）。manual 优先于它。
+    live: Option<LiveWeather>,
     geo: Geo,
     /// 调试/预览用：把时钟钉在某个本地小时（0–24），None 跟随真实时间。
     fixed_hour: Option<f32>,
@@ -103,6 +107,8 @@ impl Default for EnvService {
     fn default() -> Self {
         Self {
             manual: None,
+            manual_wind: None,
+            live: None,
             geo: Geo::detect(),
             fixed_hour: None,
         }
@@ -117,6 +123,16 @@ impl EnvService {
     /// 锁定天气；传 `None` 解除锁定回到"跟随真实数据"。
     pub fn set_manual_weather(&mut self, precip: Option<(PrecipKind, f32)>) {
         self.manual = precip;
+    }
+
+    /// 锁定风速（m/s）；传 `None` 回到真实数据（调试 / 预览用）。
+    pub fn set_manual_wind(&mut self, wind: Option<f32>) {
+        self.manual_wind = wind.map(|w| w.clamp(0.0, 40.0));
+    }
+
+    /// 推入真实天气（壳拿到 Open-Meteo 的天气码后调用）。
+    pub fn set_live_weather(&mut self, live: Option<LiveWeather>) {
+        self.live = live;
     }
 
     /// 覆盖观测点（设置页选城市后调用）。
@@ -168,7 +184,8 @@ impl EnvService {
             None => now.with_timezone(&Utc),
         };
 
-        let (sun_alt, sun_az) = solar::sun_position(self.geo.lat, self.geo.lon, utc_now.naive_utc());
+        let (sun_alt, sun_az) =
+            solar::sun_position(self.geo.lat, self.geo.lon, utc_now.naive_utc());
         let (moon_alt, moon_az) =
             solar::moon_position(self.geo.lat, self.geo.lon, utc_now.naive_utc());
 
@@ -193,6 +210,24 @@ impl EnvService {
             state.humidity = if kind.is_wet() { 0.92 } else { 0.55 };
         }
 
+        if let Some(w) = self.manual_wind {
+            state.wind_speed = w;
+        }
+
+        // 真实天气（manual 锁定优先）：球内的雨/雪/雷/雾全看这几个字段。
+        if self.manual.is_none() {
+            if let Some(live) = self.live {
+                state.precip_kind = live.kind;
+                state.precipitation = live.intensity.clamp(0.0, 1.0);
+                state.cloud_cover = live.cloud.clamp(0.0, 1.0);
+                state.humidity = live.humidity.clamp(0.0, 1.0);
+                state.stale = false;
+                if self.manual_wind.is_none() {
+                    state.wind_speed = live.wind_ms.clamp(0.0, 40.0);
+                }
+            }
+        }
+
         state
     }
 }
@@ -204,7 +239,10 @@ mod tests {
     #[test]
     fn follows_the_local_clock() {
         let mut env = EnvService::new();
-        env.set_geo(Geo { lat: 35.68, lon: 139.77 });
+        env.set_geo(Geo {
+            lat: 35.68,
+            lon: 139.77,
+        });
 
         env.set_fixed_hour(Some(12.0));
         let noon = env.sample();
@@ -213,14 +251,21 @@ mod tests {
 
         env.set_fixed_hour(Some(0.0));
         let midnight = env.sample();
-        assert!(midnight.sun_altitude < 0.0, "alt = {}", midnight.sun_altitude);
+        assert!(
+            midnight.sun_altitude < 0.0,
+            "alt = {}",
+            midnight.sun_altitude
+        );
         assert!(midnight.daylight < 0.15);
     }
 
     #[test]
     fn sun_moves_from_east_to_west() {
         let mut env = EnvService::new();
-        env.set_geo(Geo { lat: 35.68, lon: 139.77 });
+        env.set_geo(Geo {
+            lat: 35.68,
+            lon: 139.77,
+        });
 
         env.set_fixed_hour(Some(9.0));
         let morning = env.sample();
@@ -228,8 +273,16 @@ mod tests {
         let afternoon = env.sample();
 
         // 上午偏东（方位角接近 90–180），下午偏西（180–270）
-        assert!(morning.sun_azimuth < 200.0, "morning az = {}", morning.sun_azimuth);
-        assert!(afternoon.sun_azimuth > 190.0, "afternoon az = {}", afternoon.sun_azimuth);
+        assert!(
+            morning.sun_azimuth < 200.0,
+            "morning az = {}",
+            morning.sun_azimuth
+        );
+        assert!(
+            afternoon.sun_azimuth > 190.0,
+            "afternoon az = {}",
+            afternoon.sun_azimuth
+        );
         assert!(afternoon.sun_azimuth > morning.sun_azimuth);
     }
 

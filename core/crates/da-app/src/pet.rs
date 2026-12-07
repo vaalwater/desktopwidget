@@ -76,6 +76,10 @@ pub mod consts {
     /// 跨屋顶时跳跃弧线的高度（pt）
     pub const JUMP_ARC: f32 = 26.0;
     /// 一跳最远水平间隙 / 最大落差（pt），超过就找中间那栋房子中转
+    /// 漫游终点离屏幕底边的距离。
+    pub const GOAL_EDGE: f32 = 26.0;
+    /// 漫游终点再往屏内缩的量（用户：目标太靠边，向右挪 200pt）。
+    pub const GOAL_INSET: f32 = 226.0;
     pub const ROOF_GAP: f32 = 420.0;
     pub const ROOF_DROP: f32 = 300.0;
     /// 桌面步行/奔跑速度（pt/s）。
@@ -87,6 +91,28 @@ pub mod consts {
     pub const ROAM_PAUSE_CHANCE: f32 = 0.10;
     pub const ROAM_PAUSE_MIN: f32 = 1.6;
     pub const ROAM_PAUSE_MAX: f32 = 3.6;
+    /// 相关随机游走（ltraj 风格）参数：
+    /// `rel.angle ~ wrappedNormal(0, CRW_TURN_SD)`，转向偏置朝下一航点，保证一路向前；
+    /// `dist ~ Gamma(shape=2, scale=mean/2)`，均值就是本帧的步行位移。
+    pub const CRW_TURN_SD: f32 = 0.42;
+    pub const CRW_GUIDE_GAIN: f32 = 0.38;
+    pub const CRW_MAX_TURN: f32 = 0.85;
+    /// 步进投影：屋顶段允许的垂直抖动（pt），跳跃/下落段为 0（严格走抛物线）。
+    pub const CRW_ROOF_JITTER: f32 = 1.6;
+    /// 单步步长夹在均值的这个倍数区间，防卡住/瞬移。
+    pub const CRW_STEP_MIN: f32 = 0.30;
+    pub const CRW_STEP_MAX: f32 = 2.20;
+    /// 球内踱步用同一套 ltraj CRW，但转角更小、引导更强：球只有 20px，
+    /// 转太大就会看成原地打转；靠近边缘时提前把目标方向掉头。
+    pub const BALL_CRW_TURN_SD: f32 = 0.34;
+    pub const BALL_CRW_GUIDE_GAIN: f32 = 0.55;
+    pub const BALL_CRW_MAX_TURN: f32 = 0.70;
+    /// 球内活动区（q），到 ±0.30 就开始预备掉头，±0.40 硬夹。
+    pub const BALL_CRW_TURN_AT: f32 = 0.30;
+    pub const BALL_CRW_X_LIMIT: f32 = 0.40;
+    /// 到达对角后随机演几段 idle，再转向球。
+    pub const ARRIVE_IDLE_MIN: u32 = 1;
+    pub const ARRIVE_IDLE_MAX: u32 = 3;
     /// 到达前台窗口左上角后停留（2 分钟）。
     pub const DOCK_STAY: f32 = 120.0;
     /// 悬停交互：一段动作演完后，到下一段动作之间的停顿。
@@ -180,6 +206,16 @@ fn ease_in_out(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// 把角度折进 (-π, π]：ltraj 里的 `rel.angle` 口径。
+fn wrap_angle(a: f32) -> f32 {
+    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+/// 从 `from` 转到 `to` 的最短转角。
+fn angle_delta(from: f32, to: f32) -> f32 {
+    wrap_angle(to - from)
+}
+
 pub struct PetSim {
     kind: PetKind,
     state: PetState,
@@ -245,12 +281,32 @@ pub struct PetSim {
     leg_t: f32,
     /// 当前走到第几个航点。
     roam_idx: usize,
+    /// 屏幕尺寸（pt，左下原点）。目标用"球的反方向屏幕底角"，需要它。
+    screen: (f32, f32),
+    /// 本次漫游的终点（球反方向的屏幕底角）。
+    roam_goal: (f32, f32),
+    /// 松手后往窗口上沿掉落的剩余时长（>0 时 Free 里只做自由落体）。
+    drop_left: f32,
+    drop_dur: f32,
+    drop_from: (f32, f32),
+    drop_to: (f32, f32),
     /// 出球后的"先演一组动作"剩余时长（>0 时不开始走）。
     pre_act_left: f32,
     /// 路上随机停顿的剩余时长。
     roam_pause: f32,
     /// 本次桌面移动的步速（pt/s）。
     roam_speed: f32,
+    /// CRW 当前绝对方向 `abs.angle`（弧度，屏幕坐标 y 向上）。
+    crw_heading: f32,
+    /// CRW 上一步的转向角 `rel.angle`（弧度）。
+    crw_rel_angle: f32,
+    /// 球内踱步自己的 abs.angle / rel.angle（与桌面段互不干扰）。
+    ball_crw_heading: f32,
+    ball_crw_rel_angle: f32,
+    /// 到达对角后剩余 idle 段数；归零后转向球。
+    arrival_idle_left: u32,
+    /// idle 演完，头部/身体已锁定朝向球。
+    face_ball: bool,
     /// 指针是否停在宠物身上（悬停交互）。
     hover: bool,
     /// 悬停交互两段动作之间的停顿剩余时长。
@@ -319,6 +375,12 @@ impl PetSim {
             leg_len: 0.0,
             leg_t: 0.0,
             roam_idx: 0,
+            screen: (1280.0, 720.0),
+            roam_goal: (0.0, 0.0),
+            drop_left: 0.0,
+            drop_dur: 0.0,
+            drop_from: (0.0, 0.0),
+            drop_to: (0.0, 0.0),
             roam_target: (0.0, 0.0),
             roam_ctrl: (0.0, 0.0),
             roam_t: 0.0,
@@ -326,6 +388,12 @@ impl PetSim {
             pre_act_left: 0.0,
             roam_pause: 0.0,
             roam_speed: consts::WALK_PT_MIN,
+            crw_heading: 0.0,
+            crw_rel_angle: 0.0,
+            ball_crw_heading: 0.0,
+            ball_crw_rel_angle: 0.0,
+            arrival_idle_left: 0,
+            face_ball: false,
             hover: false,
             hover_gap: 0.0,
             dock_left: 0.0,
@@ -380,7 +448,10 @@ impl PetSim {
         // `DA_PET_DETACH=x,y`：跳过"从球里拖出来"这一步，直接把这小只放到桌面上开始漫游。
         // 自动化验收用（模拟拖拽不可靠），不设这个变量时行为完全不变。
         if let Some(raw) = env("DA_PET_DETACH") {
-            let v: Vec<f32> = raw.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+            let v: Vec<f32> = raw
+                .split(',')
+                .filter_map(|t| t.trim().parse().ok())
+                .collect();
             if v.len() == 2 {
                 self.state = PetState::Free;
                 self.state_t = 0.0;
@@ -391,6 +462,8 @@ impl PetSim {
                 self.act_dur = 1.0;
                 self.pre_act_left = 0.0;
                 self.action = PetAction::Idle;
+                // 跟"松手"走同一条路：先掉到最近那扇窗的上沿（方便验收掉落效果）
+                self.begin_drop();
             }
         }
     }
@@ -505,7 +578,11 @@ impl PetSim {
     }
     pub fn set_candidates(&mut self, cands: &[Rect]) {
         if std::env::var("DA_PET_LOG").is_ok() {
-            eprintln!("[cands] n={} {:?}", cands.len(), &cands[..cands.len().min(12)]);
+            eprintln!(
+                "[cands] n={} {:?}",
+                cands.len(),
+                &cands[..cands.len().min(24)]
+            );
         }
         self.cands.clear();
         self.cands.extend_from_slice(&cands[..cands.len().min(64)]);
@@ -571,6 +648,8 @@ impl PetSim {
             self.state = PetState::Roaming;
             self.state_t = 0.0;
             self.dock_left = 0.0;
+            self.arrival_idle_left = 0;
+            self.face_ball = false;
             self.start_action(PetAction::Walk);
         }
     }
@@ -590,6 +669,49 @@ impl PetSim {
         self.look = (dir.0.clamp(-1.0, 1.0), dir.1.clamp(-1.0, 1.0));
     }
 
+    /// 相关随机游走的 `rel.angle`：包裹正态分布 N(0, sd²) mod 2π。
+    /// Box–Muller 取一个高斯样本再折进 (-π, π]，比 von Mises 采样便宜，
+    /// 且 sd 较小时与 von Mises(mu=0, kappa≈1/sd²) 几乎同形。
+    fn wrapped_normal(&mut self, sd: f32) -> f32 {
+        let u1 = self.rng.unit().max(1e-7);
+        let u2 = self.rng.unit();
+        let z = (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();
+        wrap_angle(z * sd)
+    }
+
+    /// 相关随机游走的 `dist`：Gamma(shape=2, scale=mean/2)，均值 = mean。
+    /// shape=2 的 Erlang 采样就是两个均匀数乘积的 -ln，CV=1/√2：
+    /// 步长忽长忽短，但不会像均匀随机那样一步冲出去。
+    fn gamma_step(&mut self, mean: f32) -> f32 {
+        let u1 = self.rng.unit().max(1e-7);
+        let u2 = self.rng.unit().max(1e-7);
+        let s = -0.5 * (u1 * u2).ln();
+        (s * mean).clamp(mean * consts::CRW_STEP_MIN, mean * consts::CRW_STEP_MAX)
+    }
+
+    /// 到点 idle 演完后：身体/头转向球所在的边。
+    /// 模型默认朝 +X，`mirror = +1` 面向右；2D shader 的 `look` 是局部坐标，
+    /// 镜像后会翻向屏幕的另一侧，所以乘一次 `mirror` 才是“朝屏幕上的球”。
+    fn face_toward_ball(&mut self) {
+        let side = if self.ball_center.0 >= self.desk_pos.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        self.mirror = side;
+        self.look = (side * self.mirror, 0.0);
+    }
+
+    /// 调试/测试用：当前轨迹的 `abs.angle` 与上一步 `rel.angle`。
+    pub fn crw_state(&self) -> (f32, f32) {
+        (self.crw_heading, self.crw_rel_angle)
+    }
+
+    /// 球内踱步的 `abs.angle` / `rel.angle`（与桌面段分开）。
+    pub fn ball_crw_state(&self) -> (f32, f32) {
+        (self.ball_crw_heading, self.ball_crw_rel_angle)
+    }
+
     // ---- 查询 ----
 
     /// 球内命中：以脚底锚点为中心的一个椭圆（需求里的"提前量"）。
@@ -603,12 +725,27 @@ impl PetSim {
         dx * dx + dy * dy <= 1.0
     }
 
+    /// 桌面放大系数：鹿和牛体积大，用户要求球外再放大 50%。
+    fn desk_boost(&self) -> f32 {
+        match self.kind {
+            PetKind::Deer | PetKind::Goose => consts::DESK_BOOST * 1.5,
+            _ => consts::DESK_BOOST,
+        }
+    }
+
+    /// 屏幕尺寸（pt）。壳在每次布局时同步。
+    pub fn set_screen(&mut self, w: f32, h: f32) {
+        if w > 1.0 && h > 1.0 {
+            self.screen = (w, h);
+        }
+    }
+
     /// 桌面宠物 bbox（屏幕 pt）。壳的 16ms 轮询用它先做矩形粗筛。
     pub fn bbox(&self) -> Rect {
         if !self.state.is_desk() || self.pet_alpha < 0.05 {
             return Rect::new(0.0, 0.0, 0.0, 0.0);
         }
-        let w = self.scale_pt * consts::DESK_BOOST;
+        let w = self.scale_pt * self.desk_boost();
         Rect::new(
             self.desk_pos.0 - w * 0.5,
             self.desk_pos.1 - w * 0.06,
@@ -622,7 +759,7 @@ impl PetSim {
         if !self.state.is_desk() || self.pet_alpha < 0.05 {
             return false;
         }
-        let w = self.scale_pt * consts::DESK_BOOST;
+        let w = self.scale_pt * self.desk_boost();
         let dx = (x - self.desk_pos.0) / (w * 0.52);
         let dy = (y - self.desk_pos.1) / (w * 1.02);
         // 脚底在 desk_pos，身体在上方
@@ -673,6 +810,9 @@ impl PetSim {
     /// 球内位置（q），供渲染与命中。
     pub fn ball_pos(&self) -> (f32, f32) {
         self.ball_pos
+    }
+    pub fn screen(&self) -> (f32, f32) {
+        self.screen
     }
     pub fn desk_pos(&self) -> (f32, f32) {
         self.desk_pos
@@ -728,10 +868,7 @@ impl PetSim {
     /// 桌面按下：命中则开始拖动。
     pub fn begin_desk_drag(&mut self, x: f32, y: f32) -> bool {
         let b = self.bbox();
-        let hit = x >= b.x - 6.0
-            && x <= b.x + b.w + 6.0
-            && y >= b.y - 6.0
-            && y <= b.y + b.h + 6.0;
+        let hit = x >= b.x - 6.0 && x <= b.x + b.w + 6.0 && y >= b.y - 6.0 && y <= b.y + b.h + 6.0;
         if !hit || !self.state.is_desk() {
             return false;
         }
@@ -750,7 +887,11 @@ impl PetSim {
             (target.0 - self.desk_pos.0) * 6.0,
             (target.1 - self.desk_pos.1) * 6.0,
         );
-        self.mirror = if target.0 >= self.desk_pos.0 { 1.0 } else { -1.0 };
+        self.mirror = if target.0 >= self.desk_pos.0 {
+            1.0
+        } else {
+            -1.0
+        };
         self.squash = 1.03;
     }
 
@@ -773,6 +914,47 @@ impl PetSim {
         self.grab_off = (0.0, 0.0);
         self.pre_act_left = 0.0;
         self.roam_idle = self.rng.range(2.0, 5.0);
+        // 松手后先往最近一扇窗的上沿掉下去（用户口径：落在窗口上沿，不是悬在半空）
+        self.begin_drop();
+    }
+
+    /// 离脚底最近的那扇窗的"上沿落点"：x 夹进窗的跨度，y 压在 top 上。
+    fn nearest_roof_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let mut best: Option<(f32, (f32, f32))> = None;
+        for i in 0..self.cands.len() {
+            let r = self.cands[i];
+            // 被前面窗口压住的那截屋顶看不见，掉上去会像嵌在人家身子里
+            let Some(lx) = self.clamp_roof_x(i, x) else {
+                continue;
+            };
+            let land = (lx, r.top() - 2.0);
+            let d = ((land.0 - x).powi(2) + (land.1 - y).powi(2)).sqrt();
+            if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                best = Some((d, land));
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// 开始"掉到窗口上沿"：从当前位置落到最近的那扇窗顶（没有窗口就落回原地）。
+    fn begin_drop(&mut self) {
+        let from = self.desk_pos;
+        let Some(to) = self.nearest_roof_point(from.0, from.1) else {
+            self.drop_left = 0.0;
+            return;
+        };
+        let dy = (from.1 - to.1).abs();
+        // 只差一点点就别演了，免得看着像"抽搐一下"
+        if dy < 2.0 && (from.0 - to.0).abs() < 2.0 {
+            self.desk_pos = to;
+            self.drop_left = 0.0;
+            return;
+        }
+        self.drop_from = from;
+        self.drop_to = to;
+        self.drop_dur = (0.18 + (dy / 900.0)).clamp(0.18, 0.7);
+        self.drop_left = self.drop_dur;
+        self.desk_vel = (0.0, 0.0);
     }
 
     /// 吸附回家（双击 / 右键 / 拖回球边）。
@@ -990,12 +1172,7 @@ impl PetSim {
                 let to = anchor_q(self.kind);
                 let e = ease_in_out(p);
                 // 右上 → 场中：走一条略带弧度的路（先横后落），像真的在走，不是直线平移
-                self.ball_pos = bezier(
-                    from,
-                    (from.0 - 0.22, to.1 + (from.1 - to.1) * 0.55),
-                    to,
-                    e,
-                );
+                self.ball_pos = bezier(from, (from.0 - 0.22, to.1 + (from.1 - to.1) * 0.55), to, e);
                 // 由远及近：缩放从小长到 1，线性推进（每帧都在变大，肉眼看得出来）
                 self.ball_scale = lerp(
                     consts::ENTER_SCALE_FROM,
@@ -1015,6 +1192,13 @@ impl PetSim {
                     self.ball_scale = 1.0;
                     self.ball_alpha = 1.0;
                     self.pick_action();
+                    // 球内 CRW 的初始 abs.angle 跟着这次选到的踱步方向。
+                    self.ball_crw_heading = if self.act_dir >= 0.0 {
+                        0.0
+                    } else {
+                        std::f32::consts::PI
+                    };
+                    self.ball_crw_rel_angle = 0.0;
                 }
             }
             PetState::InBall => {
@@ -1024,18 +1208,52 @@ impl PetSim {
                 if self.act_left <= 0.0 {
                     self.pick_action();
                 }
-                // 走/跑时在球内左右踱，撞到边界掉头
+                // 走/跑时按 ltraj CRW 踱步：rel.angle ~ wrappedNormal + 朝活动方向的
+                // 引导偏置，dist ~ Gamma(2)；靠近边缘提前掉头，一路向前而不是原地打转。
                 if self.action.is_moving() {
-                    let speed = if self.action == PetAction::Run { 0.22 } else { 0.085 };
-                    self.ball_pos.0 += self.act_dir * speed * dt;
-                    if self.ball_pos.0 > 0.40 {
-                        self.ball_pos.0 = 0.40;
-                        self.act_dir = if self.enter_left_side { 1.0 } else { -1.0 };
-                    } else if self.ball_pos.0 < -0.40 {
-                        self.ball_pos.0 = -0.40;
+                    let speed = if self.action == PetAction::Run {
+                        0.22
+                    } else {
+                        0.085
+                    };
+                    let step = self.gamma_step(speed * dt);
+                    let target_h = if self.ball_pos.0 > consts::BALL_CRW_TURN_AT {
+                        std::f32::consts::PI
+                    } else if self.ball_pos.0 < -consts::BALL_CRW_TURN_AT {
+                        0.0
+                    } else if self.act_dir >= 0.0 {
+                        0.0
+                    } else {
+                        std::f32::consts::PI
+                    };
+                    let rel = (self.wrapped_normal(consts::BALL_CRW_TURN_SD)
+                        + consts::BALL_CRW_GUIDE_GAIN
+                            * angle_delta(self.ball_crw_heading, target_h))
+                    .clamp(-consts::BALL_CRW_MAX_TURN, consts::BALL_CRW_MAX_TURN);
+                    self.ball_crw_heading = wrap_angle(self.ball_crw_heading + rel);
+                    self.ball_crw_rel_angle = rel;
+
+                    // 投影回"地表走廊"：y 恒在锚点高度，只有 x 按 gamma 步长推进。
+                    let c = self.ball_crw_heading.cos();
+                    let dir = if c >= 0.0 { 1.0 } else { -1.0 };
+                    let along = (step * c * dir).max(step * consts::CRW_STEP_MIN);
+                    let mut x = self.ball_pos.0 + along * dir;
+                    let mut moving_dir = dir;
+                    if x > consts::BALL_CRW_X_LIMIT {
+                        x = consts::BALL_CRW_X_LIMIT;
+                        self.act_dir = -1.0;
+                        self.ball_crw_heading = std::f32::consts::PI;
+                        self.ball_crw_rel_angle = 0.0;
+                        moving_dir = -1.0;
+                    } else if x < -consts::BALL_CRW_X_LIMIT {
+                        x = -consts::BALL_CRW_X_LIMIT;
                         self.act_dir = 1.0;
+                        self.ball_crw_heading = 0.0;
+                        self.ball_crw_rel_angle = 0.0;
+                        moving_dir = 1.0;
                     }
-                    self.mirror = if self.act_dir >= 0.0 { 1.0 } else { -1.0 };
+                    self.ball_pos.0 = x;
+                    self.mirror = if moving_dir >= 0.0 { 1.0 } else { -1.0 };
                 }
                 if self.action == PetAction::Look {
                     self.look.0 = (self.t * 0.9).sin();
@@ -1104,6 +1322,30 @@ impl PetSim {
             }
             PetState::Free => {
                 self.ball_alpha = 0.0;
+                if self.drop_left > 0.0 {
+                    // 自由落体：缓入（越接近落点越快），落地后停顿一下再演动作
+                    self.drop_left = (self.drop_left - dt).max(0.0);
+                    let t = 1.0 - self.drop_left / self.drop_dur.max(1e-3);
+                    let e = t * t;
+                    self.desk_pos = (
+                        lerp(self.drop_from.0, self.drop_to.0, t),
+                        lerp(self.drop_from.1, self.drop_to.1, e),
+                    );
+                    self.action = PetAction::Jump;
+                    self.act_dur = 1.0;
+                    self.act_left = (1.0 - t).max(0.0);
+                    self.squash = 1.0 + 0.06 * (1.0 - t);
+                    if self.drop_left <= 0.0 {
+                        self.desk_pos = self.drop_to;
+                        self.squash = 0.9;
+                        self.act_left = 0.0;
+                        self.pre_act_left =
+                            self.rng.range(consts::PRE_ACT_MIN, consts::PRE_ACT_MAX);
+                        let a = self.pick_rest_action();
+                        self.start_action(a);
+                    }
+                    return;
+                }
                 if self.hover_takeover() {
                     self.roam_idle = self.roam_idle.max(1.0);
                     self.tick_hover(dt);
@@ -1121,7 +1363,8 @@ impl PetSim {
                     if self.pre_act_left <= 0.0 && !self.start_roam() {
                         self.fail_streak += 1;
                         self.roam_cool = if self.fail_streak >= 3 { 600.0 } else { 30.0 };
-                        self.roam_idle = self.rng.range(consts::ROAM_IDLE_MIN, consts::ROAM_IDLE_MAX);
+                        self.roam_idle =
+                            self.rng.range(consts::ROAM_IDLE_MIN, consts::ROAM_IDLE_MAX);
                     }
                 } else if self.roam_idle <= 0.0 && self.roam_cool <= 0.0 {
                     // 无鼠标操作：先做一组随机动作（3–6.5s），不是直接平移走人
@@ -1152,7 +1395,9 @@ impl PetSim {
                         self.start_action(a);
                     }
                 } else {
-                    // 航点两种：0 = 在"屋顶/边框"上走；1 = 跳到下一栋房子的屋顶
+                    // 航点仍是屋顶/跳房那一套（plan_to_goal 算出来的），但段内位移
+                    // 改成相关随机游走：dist ~ Gamma(2)，rel.angle ~ wrappedNormal，
+                    // 再把步进投影回"屋顶走廊"——既不原地打转，也不会飘离屋顶。
                     let (tx, ty, mode) = if self.roam_idx < self.roam_path.len() {
                         let (a, b, m) = self.roam_path[self.roam_idx];
                         (a, b, m)
@@ -1160,38 +1405,77 @@ impl PetSim {
                         (self.roam_target.0, self.roam_target.1, 0)
                     };
                     if self.leg_len <= 0.0 {
-                        let d = ((tx - self.desk_pos.0).powi(2) + (ty - self.desk_pos.1).powi(2)).sqrt();
+                        let d = ((tx - self.desk_pos.0).powi(2) + (ty - self.desk_pos.1).powi(2))
+                            .sqrt();
                         self.leg_from = self.desk_pos;
                         self.leg_len = d.max(0.001);
                         self.leg_t = 0.0;
                     }
-                    let speed = if mode == 1 { self.roam_speed * 1.45 } else { self.roam_speed };
-                    self.leg_t = (self.leg_t + speed * dt / self.leg_len).min(1.0);
+                    let remain =
+                        ((tx - self.desk_pos.0).powi(2) + (ty - self.desk_pos.1).powi(2)).sqrt();
+                    let mean_step = self.roam_speed * dt;
+                    let step = self.gamma_step(mean_step);
+
+                    // abs.angle / rel.angle：转向围绕上一步的方向，只朝目标偏一点。
+                    let target_h = (ty - self.desk_pos.1).atan2(tx - self.desk_pos.0);
+                    let rel = self.wrapped_normal(consts::CRW_TURN_SD)
+                        + consts::CRW_GUIDE_GAIN * angle_delta(self.crw_heading, target_h);
+                    let rel = rel.clamp(-consts::CRW_MAX_TURN, consts::CRW_MAX_TURN);
+                    self.crw_heading = wrap_angle(self.crw_heading + rel);
+                    self.crw_rel_angle = rel;
+
+                    let ux = (tx - self.leg_from.0) / self.leg_len;
+                    let uy = (ty - self.leg_from.1) / self.leg_len;
+                    let (ch, sh) = (self.crw_heading.cos(), self.crw_heading.sin());
+                    // 沿航点方向的分量保证一路向前；垂直分量限幅 = 屋顶走廊宽度。
+                    let along = (step * (ch * ux + sh * uy))
+                        .max(step * consts::CRW_STEP_MIN)
+                        .min(remain);
+                    let perp_cap = if mode == 0 {
+                        consts::CRW_ROOF_JITTER
+                    } else {
+                        0.0
+                    };
+                    let perp = (step * (sh * ux - ch * uy)).clamp(-perp_cap, perp_cap);
+                    self.leg_t = (self.leg_t + along / self.leg_len).min(1.0);
                     let t = self.leg_t;
-                    let x = lerp(self.leg_from.0, tx, t);
-                    let mut y = lerp(self.leg_from.1, ty, t);
+                    // 位置按累计进度走；`along` 只是本帧步长，不能直接当绝对位移。
+                    let travelled = t * self.leg_len;
+
+                    let mut x = self.leg_from.0 + ux * travelled - uy * perp;
+                    let mut y = self.leg_from.1 + uy * travelled + ux * perp;
                     if mode == 1 {
-                        // 抛物线：起跳先高后落（跨屋顶时看着像蹦过去）
-                        y += consts::JUMP_ARC * 4.0 * t * (1.0 - t);
+                        // 跨屋顶：抛物线弧高不变，水平进度由 Gamma 步长决定
+                        y = lerp(self.leg_from.1, ty, t) + consts::JUMP_ARC * 4.0 * t * (1.0 - t);
                         self.action = PetAction::Jump;
-                        // 让动画进度跟着飞行进度走（否则 act_p 会卡在 0，像定格平移）
                         self.act_dur = 1.0;
                         self.act_left = (1.0 - t).max(0.0);
+                    } else if mode == 2 {
+                        // 从屋顶边落下去：缓入加速
+                        y = lerp(self.leg_from.1, ty, t * t);
+                        self.action = PetAction::Jump;
+                        self.act_dur = 1.0;
+                        self.act_left = (0.6 + 0.4 * t).min(1.0);
                     } else {
                         self.action = PetAction::Walk;
                     }
                     self.desk_pos = (x, y);
-                    if (tx - self.desk_pos.0).abs() > 0.5 {
-                        self.mirror = if tx >= self.leg_from.0 { 1.0 } else { -1.0 };
+                    let vx = ux * along;
+                    if vx.abs() > 0.5 {
+                        self.mirror = if vx >= 0.0 { 1.0 } else { -1.0 };
                     }
                     // 走的时候随机歇脚；空中不歇
                     if mode == 0 && self.rng.unit() < dt * consts::ROAM_PAUSE_CHANCE {
-                        self.roam_pause = self.rng.range(consts::ROAM_PAUSE_MIN, consts::ROAM_PAUSE_MAX);
+                        self.roam_pause = self
+                            .rng
+                            .range(consts::ROAM_PAUSE_MIN, consts::ROAM_PAUSE_MAX);
                         let a = self.pick_rest_action();
                         self.start_action(a);
                     }
-                    if t >= 1.0 {
-                        self.desk_pos = (tx, ty);
+                    if t >= 1.0 || remain <= 1.0 {
+                        x = tx;
+                        y = ty;
+                        self.desk_pos = (x, y);
                         self.leg_from = (tx, ty);
                         self.leg_len = 0.0;
                         self.leg_t = 0.0;
@@ -1199,11 +1483,7 @@ impl PetSim {
                             self.roam_idx += 1;
                             self.start_action(PetAction::Walk);
                         } else {
-                            self.state = PetState::Docking;
-                            self.state_t = 0.0;
-                            self.dock_left = consts::DOCK_STAY;
-                            let a = self.pick_rest_action();
-                            self.start_action(a);
+                            self.begin_arrival();
                         }
                     }
                 }
@@ -1232,12 +1512,32 @@ impl PetSim {
                     self.tick_hover(dt);
                     return;
                 }
-                self.dock_left -= dt;
-                self.act_left -= dt;
-                if self.act_left <= 0.0 {
-                    let a = self.pick_rest_action();
-                    self.start_action(a);
+                if self.arrival_idle_left > 0 {
+                    // 刚到对角：随机段数的 idle，一段演完再挑下一段
+                    self.act_left -= dt;
+                    if self.act_left <= 0.0 {
+                        self.arrival_idle_left -= 1;
+                        if self.arrival_idle_left > 0 {
+                            let a = self.pick_rest_action();
+                            self.start_action(a);
+                        } else {
+                            self.face_ball = true;
+                            self.action = PetAction::Idle;
+                            self.act_left = 0.0;
+                            self.face_toward_ball();
+                        }
+                    }
+                } else if self.face_ball {
+                    // idle 演完就一直望着球（hover 动作也不会改掉朝向）
+                    self.face_toward_ball();
+                } else {
+                    self.act_left -= dt;
+                    if self.act_left <= 0.0 {
+                        let a = self.pick_rest_action();
+                        self.start_action(a);
+                    }
                 }
+                self.dock_left -= dt;
                 if self.dock_left <= 0.0 {
                     self.begin_return();
                 }
@@ -1255,6 +1555,12 @@ impl PetSim {
                     self.desk_pos = (self.ball_center.0, self.ball_center.1);
                     // 回家后重开停留计时（需求 §6.1 规则 5）。
                     self.stay_left = self.stay_timeout();
+                    self.ball_crw_heading = if self.act_dir >= 0.0 {
+                        0.0
+                    } else {
+                        std::f32::consts::PI
+                    };
+                    self.ball_crw_rel_angle = 0.0;
                 }
             }
             PetState::Hidden => {
@@ -1313,66 +1619,104 @@ impl PetSim {
         (x, a.1)
     }
 
+    /// 到达球反方向的底角：随机演几段 idle，然后转向球所在的边。
+    fn begin_arrival(&mut self) {
+        self.state = PetState::Docking;
+        self.state_t = 0.0;
+        self.dock_left = consts::DOCK_STAY;
+        let n = (consts::ARRIVE_IDLE_MAX - consts::ARRIVE_IDLE_MIN + 1) as usize;
+        self.arrival_idle_left = consts::ARRIVE_IDLE_MIN + self.rng.below(n) as u32;
+        self.face_ball = false;
+        let a = self.pick_rest_action();
+        self.start_action(a);
+    }
+
     /// 出发去"当前前台窗口"的左上角。
     /// `cands` 由 `CGWindowListCopyWindowInfo` 按前后顺序给出，第 0 个就是最前面的窗口。
     fn start_roam(&mut self) -> bool {
         if self.cands.is_empty() {
             return false;
         }
-        // 选一栋"房子"：按到屋顶线的距离取最近的那栋（不依赖谁在前台，也不随机挑远的）
-        let me = self.desk_pos;
-        let mut order: Vec<usize> = (0..self.cands.len()).collect();
-        order.sort_by(|&a, &b| {
-            roof_line_dist(me, &self.cands[a])
-                .partial_cmp(&roof_line_dist(me, &self.cands[b]))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let cur = self.on_roof_index();
-        let mut ti = order[0];
-        if Some(ti) == cur && order.len() > 1 {
-            // 已经站在这栋屋顶上了，就去第二近的那栋
-            ti = order[1];
+        // 终点 = 球的反方向的屏幕底角（球在右上 → 走到左下）。
+        // 以前是"最近的窗口屋顶"，结果总是在附近那扇大窗（Chrome）上打转。
+        let goal = self.roam_goal_point();
+        self.roam_goal = goal;
+        let path = self.plan_to_goal(goal);
+        if path.is_empty() {
+            if std::env::var("DA_PET_LOG").is_ok() {
+                eprintln!(
+                    "[roam] EMPTY from=({:.0},{:.0}) goal=({:.0},{:.0}) on_roof={:?} spans={:?}",
+                    self.desk_pos.0,
+                    self.desk_pos.1,
+                    goal.0,
+                    goal.1,
+                    self.on_roof_index(),
+                    self.roof_spans(0)
+                );
+            }
+            return false;
         }
-        let r = self.cands[ti];
-        self.roam_rect = Some(r);
-        // 停靠点：站在屋顶左端，脚尖压在窗顶
-        let target = (r.x + 26.0, r.top() - 2.0);
+        // 这一趟是"穿越型"路线，不再盯着一扇窗跟
+        self.roam_rect = None;
+        let target = *path.last().unwrap();
+        let target = (target.0, target.1);
         self.roam_from = self.desk_pos;
         self.roam_target = target;
         self.roam_ctrl = target;
         self.roam_t = 0.0;
-        self.roam_path = self.roof_route(ti);
+        self.roam_path = path;
         self.roam_idx = 0;
         self.leg_from = self.desk_pos;
         self.leg_len = 0.0;
         self.leg_t = 0.0;
         if std::env::var("DA_PET_LOG").is_ok() {
             eprintln!(
-                "[roam] from=({:.0},{:.0}) target=({:.0},{:.0}) w={:.0} h={:.0} cands={} route={:?}",
-                self.roam_from.0, self.roam_from.1, target.0, target.1, r.w, r.h,
-                self.cands.len(), self.roam_path
+                "[roam] from=({:.0},{:.0}) goal=({:.0},{:.0}) cands={} route={:?}",
+                self.roam_from.0,
+                self.roam_from.1,
+                target.0,
+                target.1,
+                self.cands.len(),
+                self.roam_path
             );
         }
-        let first = self.roam_path.first().copied().unwrap_or((target.0, target.1, 0));
-        let dist = ((first.0 - self.desk_pos.0).powi(2) + (first.1 - self.desk_pos.1).powi(2)).sqrt();
+        let first = self
+            .roam_path
+            .first()
+            .copied()
+            .unwrap_or((target.0, target.1, 0));
+        let dist =
+            ((first.0 - self.desk_pos.0).powi(2) + (first.1 - self.desk_pos.1).powi(2)).sqrt();
         self.roam_dur = (dist / 90.0).clamp(1.0, 30.0);
         self.roam_speed = self.rng.range(consts::WALK_PT_MIN, consts::WALK_PT_MAX);
         self.roam_pause = 0.0;
+        // CRW 的初始 abs.angle 指向第一航点，rel.angle 从 0 开始。
+        self.crw_heading = (first.1 - self.desk_pos.1).atan2(first.0 - self.desk_pos.0);
+        self.crw_rel_angle = 0.0;
+        self.arrival_idle_left = 0;
+        self.face_ball = false;
         self.state = PetState::Roaming;
         self.state_t = 0.0;
         self.fail_streak = 0;
         self.roam_count += 1;
         self.start_action(PetAction::Walk);
-        self.mirror = if first.0 >= self.desk_pos.0 { 1.0 } else { -1.0 };
+        self.mirror = if first.0 >= self.desk_pos.0 {
+            1.0
+        } else {
+            -1.0
+        };
         true
     }
 
     /// 现在是不是真的站在某栋屋顶上（不在任何屋顶上 → None）。
     fn on_roof_index(&self) -> Option<usize> {
-        self.cands.iter().position(|r| {
+        // 站在被前面窗口压住的那截屋顶上不算数（那截根本看不见）
+        (0..self.cands.len()).find(|&i| {
+            let r = self.cands[i];
             (self.desk_pos.1 - r.top()).abs() <= 30.0
                 && self.desk_pos.0 >= r.x - 20.0
                 && self.desk_pos.0 <= r.x + r.w + 20.0
+                && !self.roof_hidden_at(i, self.desk_pos.0)
         })
     }
 
@@ -1395,12 +1739,188 @@ impl PetSim {
             .map(|(i, _)| i)
     }
 
+    /// 第 i 扇窗的屋顶线（y = top-2）在 x 处是否被**更靠前**的窗口盖住。
+    ///
+    /// `cands` 是按"前台 → 后台"排的（壳侧直接吃 CGWindowList 的顺序），
+    /// 所以 j < i 就是压在这扇窗上面的窗口。被盖住的屋顶段是看不见的，
+    /// 宠物站上去会像是嵌进前面那扇窗口的身体里——这也是"没识别前后层级"的根源。
+    fn roof_hidden_at(&self, i: usize, x: f32) -> bool {
+        let Some(r) = self.cands.get(i) else {
+            return false;
+        };
+        let y = r.top() - 2.0;
+        self.cands[..i]
+            .iter()
+            .any(|f| x >= f.x && x <= f.x + f.w && y >= f.y && y <= f.top())
+    }
+
+    /// 第 i 扇窗屋顶上"看得见"的 x 区间（剪掉被前面窗口挡掉的部分）。
+    fn roof_spans(&self, i: usize) -> Vec<(f32, f32)> {
+        let Some(r) = self.cands.get(i) else {
+            return Vec::new();
+        };
+        let mut spans = vec![(r.x, r.x + r.w)];
+        // 依次挖掉前面每扇窗压住的那一段
+        for f in self.cands[..i].iter() {
+            let y = r.top() - 2.0;
+            if y < f.y || y > f.top() {
+                continue;
+            }
+            let (cx0, cx1) = (f.x.max(r.x), (f.x + f.w).min(r.x + r.w));
+            if cx1 <= cx0 {
+                continue;
+            }
+            let mut next = Vec::with_capacity(spans.len() + 1);
+            for (s0, s1) in spans {
+                if cx1 <= s0 || cx0 >= s1 {
+                    next.push((s0, s1));
+                    continue;
+                }
+                if cx0 > s0 {
+                    next.push((s0, cx0));
+                }
+                if cx1 < s1 {
+                    next.push((cx1, s1));
+                }
+            }
+            spans = next;
+        }
+        // 太窄的边角不要（站不住）
+        spans.retain(|(a, b)| b - a >= 24.0);
+        spans
+    }
+
+    /// 把这扇窗的落点 x 夹进"看得见"的屋顶区间，取离 x 最近的那段。
+    fn clamp_roof_x(&self, i: usize, x: f32) -> Option<f32> {
+        let spans = self.roof_spans(i);
+        let mut best: Option<(f32, f32)> = None;
+        for (a, b) in spans {
+            let cx = x.clamp(a + 4.0, (b - 4.0).max(a + 4.0));
+            let d = (cx - x).abs();
+            if best.map(|(bd, _)| d < bd).unwrap_or(true) {
+                best = Some((d, cx));
+            }
+        }
+        best.map(|(_, cx)| cx)
+    }
+
+    /// 站在第 i 扇窗屋顶上、当前 x 所在的那段可见区间（走的时候不能越过它）。
+    fn roof_span_at(&self, i: usize, x: f32) -> Option<(f32, f32)> {
+        self.roof_spans(i)
+            .into_iter()
+            .find(|(a, b)| x >= a - 2.0 && x <= b + 2.0)
+    }
+
     /// 从 a 的屋顶能不能直接跳到 b 的屋顶（间隙与落差都别太大）。
     fn roof_reach(&self, a: usize, b: usize) -> bool {
         let (ra, rb) = (self.cands[a], self.cands[b]);
         let gap = (ra.x - (rb.x + rb.w)).max(rb.x - (ra.x + ra.w)).max(0.0);
         let drop = (rb.top() - ra.top()).abs();
         gap <= consts::ROOF_GAP && drop <= consts::ROOF_DROP
+    }
+
+    /// 本次漫游的终点：球的反方向的屏幕底角。
+    /// 底边留 26pt；侧边原先是 26pt，用户反馈"太靠边"，再往屏内挪 200pt。
+    fn roam_goal_point(&self) -> (f32, f32) {
+        let (sw, _sh) = self.screen;
+        let m = consts::GOAL_EDGE;
+        let inset = consts::GOAL_INSET;
+        if self.ball_center.0 >= sw * 0.5 {
+            (inset, m) // 球在右半屏 → 去左侧底边
+        } else {
+            ((sw - inset).max(inset), m) // 球在左半屏 → 去右侧底边
+        }
+    }
+
+    /// 规划"朝目标角一路跑跳"的路线：只在能明显靠近目标时才换屋顶，
+    /// 最后一段从屋顶直接落到目标角。0 = 走，1 = 跳。
+    fn plan_to_goal(&self, goal: (f32, f32)) -> Vec<(f32, f32, u8)> {
+        let mut out: Vec<(f32, f32, u8)> = Vec::new();
+        let mut p = self.desk_pos;
+        let mut at = self.on_roof_index();
+        let dist = |a: (f32, f32)| ((a.0 - goal.0).powi(2) + (a.1 - goal.1).powi(2)).sqrt();
+        let mut guard = 0;
+        while guard < 8 {
+            guard += 1;
+            // 评分口径：站到这栋屋顶上之后**还能顺着屋顶跑到哪儿**，
+            // 拿"屋顶上离目标最近的那点"算距离——否则一条横跨半屏的长屋顶
+            // 会因为"入口离目标远"被直接跳过，宠物就只剩一条从空中直飞的路线。
+            let mut best: Option<(f32, usize, (f32, f32), (f32, f32))> = None;
+            for i in 0..self.cands.len() {
+                if Some(i) == at {
+                    continue;
+                }
+                // 站在屋顶上时，只考虑能一步跳到的邻居；在地上时任意窗都能蹦上去
+                if let Some(cur) = at {
+                    if !self.roof_reach(cur, i) {
+                        continue;
+                    }
+                }
+                let r = self.cands[i];
+                for (a, b) in self.roof_spans(i) {
+                    // 太窄的一段屋顶不跳（剪出来的一条窄缝，跳上去看着像悬在半空）
+                    if b - a < 120.0 {
+                        continue;
+                    }
+                    // 屋顶上离目标最近的那点 = 跑过去的落点；入口点 = 离当前位置最近的那点
+                    let far_x = goal.0.clamp(a + 6.0, (b - 6.0).max(a + 6.0));
+                    let near_x = p.0.clamp(a + 6.0, (b - 6.0).max(a + 6.0));
+                    let far = (far_x, r.top() - 2.0);
+                    let entry = (near_x, r.top() - 2.0);
+                    let d = dist(far);
+                    // 没明显更近就不绕路
+                    if d > dist(p) - 40.0 {
+                        continue;
+                    }
+                    if best.map(|(bd, _, _, _)| d < bd).unwrap_or(true) {
+                        best = Some((d, i, entry, far));
+                    }
+                }
+            }
+            let Some((_, i, entry, far)) = best else {
+                break;
+            };
+            // 站在屋顶上时，先沿着这栋屋顶跑到"离落点最近的那一端"，再起跳。
+            // 但只能走在这栋窗**露出来**的那段屋顶上，别一头扎进前面窗口的身体里。
+            if let Some(cur) = at {
+                let r = self.cands[cur];
+                let jx = entry
+                    .0
+                    .clamp(r.x + 14.0, (r.x + r.w - 14.0).max(r.x + 14.0));
+                let jx = match self.roof_span_at(cur, p.0) {
+                    Some((a, b)) => jx.clamp(a + 4.0, (b - 4.0).max(a + 4.0)),
+                    None => jx,
+                };
+                if (p.0 - jx).abs() > 6.0 {
+                    out.push((jx, r.top() - 2.0, 0));
+                }
+            }
+            out.push((entry.0, entry.1, 1));
+            // 落在屋顶上以后，顺着屋顶跑到靠目标的那一端
+            if (far.0 - entry.0).abs() > 6.0 {
+                out.push((far.0, far.1, 0));
+            }
+            p = far;
+            at = Some(i);
+        }
+        // 收尾：还在屋顶上就走到靠近目标的边 → 垂直落下去 → 走到目标底边
+        if let Some(cur) = at {
+            let r = self.cands[cur];
+            // 沿着"露出来的那截屋顶"一路跑到靠目标那一侧的边，再从边上往下落
+            let (a, b) = self.roof_span_at(cur, p.0).unwrap_or((r.x, r.x + r.w));
+            // 走到屋顶上正对目标的那一点（目标在屋顶跨度外就走到最近的那个端），再落下去
+            let ex = goal.0.clamp(a + 4.0, (b - 4.0).max(a + 4.0));
+            if (ex - p.0).abs() > 8.0 {
+                out.push((ex, r.top() - 2.0, 0));
+            }
+            out.push((ex, goal.1, 2));
+            if (ex - goal.0).abs() > 6.0 {
+                out.push((goal.0, goal.1, 0));
+            }
+        } else if dist(p) > 10.0 {
+            out.push((goal.0, goal.1, 1));
+        }
+        out
     }
 
     /// 规划"在屋顶之间跑跳"的路线：0 = 屋顶上走，1 = 蹦到下一栋。
@@ -1455,7 +1975,9 @@ impl PetSim {
             let a = self.cands[cur];
             let b = self.cands[next];
             // 在自家屋顶走到"能覆盖落点"的位置
-            let jx = b.mid_x().clamp(a.x + 16.0, (a.x + a.w - 16.0).max(a.x + 16.0));
+            let jx = b
+                .mid_x()
+                .clamp(a.x + 16.0, (a.x + a.w - 16.0).max(a.x + 16.0));
             // 还在地上（没站上 cur 的屋顶）→ 先蹦上屋顶，别从桌面斜着飘上去
             let on_cur_roof = (self.desk_pos.1 - a.top()).abs() <= 30.0
                 && self.desk_pos.0 >= a.x - 20.0
@@ -1471,7 +1993,11 @@ impl PetSim {
             cur = next;
         }
         let t = self.cands[ti];
-        out.push(((t.x + 26.0).clamp(t.x + 8.0, t.x + t.w - 8.0), t.top() - 2.0, 0));
+        out.push((
+            (t.x + 26.0).clamp(t.x + 8.0, t.x + t.w - 8.0),
+            t.top() - 2.0,
+            0,
+        ));
         out
     }
 
@@ -1490,10 +2016,10 @@ impl PetSim {
         // 四条边上的投影点，以及对应的周长参数 s（顺时针：底→右→顶→左）
         let mut best = (f32::MAX, 0.0f32);
         let cand = [
-            (sx(p.0), r.y, sx(p.0) - r.x),                       // 底边
-            (r.x + w, sy(p.1), w + (sy(p.1) - r.y)),             // 右边
-            (sx(p.0), r.top(), w + h + (r.x + w - sx(p.0))),     // 顶边
-            (r.x, sy(p.1), 2.0 * w + h + (r.top() - sy(p.1))),   // 左边
+            (sx(p.0), r.y, sx(p.0) - r.x),                     // 底边
+            (r.x + w, sy(p.1), w + (sy(p.1) - r.y)),           // 右边
+            (sx(p.0), r.top(), w + h + (r.x + w - sx(p.0))),   // 顶边
+            (r.x, sy(p.1), 2.0 * w + h + (r.top() - sy(p.1))), // 左边
         ];
         for (x, y, s0) in cand {
             let d = ((p.0 - x).powi(2) + (p.1 - y).powi(2)).sqrt();
@@ -1569,7 +2095,13 @@ impl PetSim {
     fn begin_return(&mut self) {
         self.state = PetState::Returning;
         self.state_t = 0.0;
-        let side = if self.desk_pos.0 >= self.ball_center.0 { 1.0 } else { -1.0 };
+        self.arrival_idle_left = 0;
+        self.face_ball = false;
+        let side = if self.desk_pos.0 >= self.ball_center.0 {
+            1.0
+        } else {
+            -1.0
+        };
         // 回到球"下半部"（跟球内落脚点同高），跑过去正好落在地面，不用再往上跳
         let anchor_y = anchor_q(self.kind).1;
         let target = (
@@ -1579,13 +2111,17 @@ impl PetSim {
         self.roam_from = self.desk_pos;
         self.roam_target = target;
         self.roam_t = 0.0;
-        let dist = ((target.0 - self.roam_from.0).powi(2) + (target.1 - self.roam_from.1).powi(2))
-            .sqrt();
+        let dist =
+            ((target.0 - self.roam_from.0).powi(2) + (target.1 - self.roam_from.1).powi(2)).sqrt();
         self.roam_dur = (dist / 220.0).clamp(0.8, 8.0);
         self.roam_speed = self.rng.range(consts::RUN_PT_MIN, consts::RUN_PT_MAX);
         self.roam_cool = consts::ROAM_COOLDOWN;
         self.action = PetAction::Run;
-        self.mirror = if target.0 >= self.desk_pos.0 { 1.0 } else { -1.0 };
+        self.mirror = if target.0 >= self.desk_pos.0 {
+            1.0
+        } else {
+            -1.0
+        };
     }
 
     // ---- 渲染 ----
@@ -1612,9 +2148,10 @@ impl PetSim {
         let w = view_pt.0 * backing * ss;
         let h = view_pt.1 * backing * ss;
         pose.view_px = [w, h];
-        pose.origin_px = [w * 0.5, h * 0.18];
+        // 窗口 96 → 160：origin/anchor 按 96/160 等比缩，脚底相对窗口的位置不变
+        pose.origin_px = [w * 0.5, h * 0.108];
         // 桌面宠物比球内基准再放大 30%（用户口径）；窗口固定 96pt，装得下
-        pose.scale_px = self.scale_pt * consts::DESK_BOOST * backing * ss;
+        pose.scale_px = self.scale_pt * self.desk_boost() * backing * ss;
         pose.alpha = self.pet_alpha;
         pose.motion = 1.0;
         // 桌面宠物不要影子：素材自带的贴片已经剔除，引擎这圈柔影在小窗里也糊成一坨灰块。
@@ -1749,23 +2286,57 @@ mod tests {
         p.begin_enter();
         let (x, y) = p.ball_pos();
         // 入场点要在"地面附近"（猫落脚点 -0.56），不能从天上落下来
-        assert!(x > 0.5 && x < 0.85 && y > -0.45 && y < -0.2, "应从右侧靠边、脚在地面高度入场: {:?}", (x, y));
-        assert!(p.ball_scale() < 0.45, "入场初始应明显更小: {}", p.ball_scale());
+        assert!(
+            x > 0.5 && x < 0.85 && y > -0.45 && y < -0.2,
+            "应从右侧靠边、脚在地面高度入场: {:?}",
+            (x, y)
+        );
+        assert!(
+            p.ball_scale() < 0.45,
+            "入场初始应明显更小: {}",
+            p.ball_scale()
+        );
         assert_eq!(p.action(), PetAction::Walk, "入场应当是走，不是平移");
         // 球在屏幕左半边：镜像到左上
         p.set_side_pref(Some(false));
         p.begin_enter();
         let (x, y) = p.ball_pos();
-        assert!(x < -0.5 && x > -0.85 && y > -0.45 && y < -0.2, "应从左侧靠边、脚在地面高度入场，实际 {:?}", (x, y));
+        assert!(
+            x < -0.5 && x > -0.85 && y > -0.45 && y < -0.2,
+            "应从左侧靠边、脚在地面高度入场，实际 {:?}",
+            (x, y)
+        );
     }
 
     #[test]
     fn desk_pet_is_30_percent_bigger() {
+        // 猫：常规 1.30 倍
         let mut s = PetSim::new(3);
+        s.set_kind(PetKind::Cat);
         s.set_scale_pt(64.0);
         let pose = s.pose_window((96.0, 96.0), 2.0, 2.0);
         let want = 64.0 * consts::DESK_BOOST * 2.0 * 2.0;
-        assert!((pose.scale_px - want).abs() < 0.5, "桌面应放大 30%：{} vs {}", pose.scale_px, want);
+        assert!(
+            (pose.scale_px - want).abs() < 0.5,
+            "桌面应放大 30%：{} vs {}",
+            pose.scale_px,
+            want
+        );
+        // 鹿 / 牛：再放大 50%
+        for kind in [PetKind::Deer, PetKind::Goose] {
+            let mut b = PetSim::new(3);
+            b.set_kind(kind);
+            b.set_scale_pt(64.0);
+            let pose = b.pose_window((160.0, 160.0), 2.0, 2.0);
+            let want = 64.0 * consts::DESK_BOOST * 1.5 * 2.0 * 2.0;
+            assert!(
+                (pose.scale_px - want).abs() < 0.5,
+                "{:?} 球外应再大 50%：{} vs {}",
+                kind,
+                pose.scale_px,
+                want
+            );
+        }
     }
 
     #[test]
@@ -1788,10 +2359,7 @@ mod tests {
             (b - a).abs() > 1e-3,
             "走路时 act_p 必须在推进（不然就是平移）：{a} -> {b}"
         );
-        assert!(
-            (0.0..1.0).contains(&b),
-            "act_p 应循环在 0..1：{b}"
-        );
+        assert!((0.0..1.0).contains(&b), "act_p 应循环在 0..1：{b}");
     }
 
     #[test]
@@ -1820,18 +2388,24 @@ mod tests {
             guard += 1;
         }
         assert_eq!(s.state(), PetState::Docking, "应当走到并停靠");
-        // 现在会从最近几栋里随机挑一栋：落点必须是"某一栋的屋顶左端"
-        let other = Rect::new(200.0, 200.0, 400.0, 300.0);
-        let on_some_roof = [front, other].iter().any(|r| {
-            (s.desk_pos().0 - (r.x + 26.0)).abs() < 3.0
-                && (s.desk_pos().1 - (r.top() - 2.0)).abs() < 3.0
-        });
-        assert!(on_some_roof, "应停在某栋房子的屋顶上，实际 {:?}", s.desk_pos());
+        // 终点 = 球的反方向的屏幕底角（球在左上 → 去右下角）
+        let (sw, _sh) = s.screen();
+        let goal = (sw - consts::GOAL_INSET, consts::GOAL_EDGE);
+        let p = s.desk_pos();
+        assert!(
+            (p.0 - goal.0).abs() < 6.0 && (p.1 - goal.1).abs() < 6.0,
+            "应停在球反方向的屏幕底角 {:?}，实际 {:?}",
+            goal,
+            p
+        );
 
         // 停 2 分钟 → 奔跑回家
         advance(&mut s, consts::DOCK_STAY + 2.0);
         assert!(
-            matches!(s.state(), PetState::Returning | PetState::Attaching | PetState::InBall),
+            matches!(
+                s.state(),
+                PetState::Returning | PetState::Attaching | PetState::InBall
+            ),
             "2 分钟后应跑回球里：{:?}",
             s.state()
         );
@@ -1853,8 +2427,13 @@ mod tests {
         assert_eq!(s.state(), PetState::Free, "悬停时不该走开");
 
         // 一段时间里能演到好几种"逗猫"动作
-        let pool = [PetAction::Hop, PetAction::Graze, PetAction::Spin,
-                    PetAction::Bite, PetAction::Hiss];
+        let pool = [
+            PetAction::Hop,
+            PetAction::Graze,
+            PetAction::Spin,
+            PetAction::Bite,
+            PetAction::Hiss,
+        ];
         let mut seen: Vec<PetAction> = Vec::new();
         for _ in 0..1200 {
             s.tick(50);
@@ -1865,14 +2444,19 @@ mod tests {
         }
         let hit = seen.iter().filter(|a| pool.contains(a)).count();
         assert!(hit >= 3, "悬停应轮播多段动作，实际 {:?}", seen);
-        assert!(s.action() != PetAction::Walk && s.action() != PetAction::Run,
-               "悬停时不该走路：{:?}", s.action());
+        assert!(
+            s.action() != PetAction::Walk && s.action() != PetAction::Run,
+            "悬停时不该走路：{:?}",
+            s.action()
+        );
 
         // 指针离开 → 恢复空闲节奏
         s.set_hover(false);
         advance(&mut s, 1.0);
-        assert!(!s.action().is_moving() || s.action() == PetAction::Walk,
-               "离开悬停后应回到普通节奏");
+        assert!(
+            !s.action().is_moving() || s.action() == PetAction::Walk,
+            "离开悬停后应回到普通节奏"
+        );
     }
 
     #[test]
@@ -1943,10 +2527,7 @@ mod tests {
         assert!(s.ball_pos().0.abs() <= 0.41);
         assert!((s.ball_pos().1 - anchor.1).abs() < 0.02);
         advance(&mut s, STAY_MIN + 5.0);
-        assert!(matches!(
-            s.state(),
-            PetState::Leaving | PetState::Absent
-        ));
+        assert!(matches!(s.state(), PetState::Leaving | PetState::Absent));
     }
 
     #[test]
@@ -2048,7 +2629,11 @@ mod tests {
         s.set_candidates(&[win]);
         s.desk_pos = (200.0, 150.0);
         let path = s.border_route(win, (win.x + 26.0, win.top() - 2.0));
-        assert!(path.len() >= 3, "路线应至少三段（进场 + 沿边框）：{:?}", path);
+        assert!(
+            path.len() >= 3,
+            "路线应至少三段（进场 + 沿边框）：{:?}",
+            path
+        );
         // 第一个点必须落在窗口边框上（不是随便斜穿过去）
         let (x0, y0, _) = path[0];
         let on_edge = (x0 - win.x).abs() < 1.0
@@ -2057,52 +2642,103 @@ mod tests {
             || (y0 - win.top()).abs() < 1.0;
         assert!(on_edge, "第一个航点应在边框上：{:?}", (x0, y0));
         // 路线里必须出现"爬"（竖直边）
-        assert!(path.iter().any(|p| p.2 == 1), "竖直边应使用爬墙动作：{:?}", path);
+        assert!(
+            path.iter().any(|p| p.2 == 1),
+            "竖直边应使用爬墙动作：{:?}",
+            path
+        );
         // 沿边框的每一步都必须贴着某条边或横平竖直
         for w in path.windows(2) {
             let (a, b) = (w[0], w[1]);
             let same_x = (a.0 - b.0).abs() < 0.01;
             let same_y = (a.1 - b.1).abs() < 0.01;
-            assert!(same_x || same_y || (a.0 - win.x).abs() < 1.0, "应沿边框移动：{:?} -> {:?}", a, b);
+            assert!(
+                same_x || same_y || (a.0 - win.x).abs() < 1.0,
+                "应沿边框移动：{:?} -> {:?}",
+                a,
+                b
+            );
         }
     }
 
     #[test]
-    fn roam_targets_nearest_window_without_focus() {
+    fn roam_heads_to_corner_opposite_the_ball() {
+        // 球在右半屏 → 去左下角
         let mut s = PetSim::new(31);
-        // 远的窗排在最前（模拟"前台是别的 App"），近的窗排在后面
-        let far = Rect::new(1600.0, 700.0, 600.0, 400.0);
-        let near = Rect::new(320.0, 420.0, 500.0, 300.0);
-        s.set_candidates(&[far, near]);
-        s.desk_pos = (200.0, 400.0);
+        s.set_screen(1280.0, 720.0);
+        s.set_ball((1100.0, 620.0), 60.0);
+        s.set_candidates(&[Rect::new(600.0, 300.0, 500.0, 300.0)]);
+        s.desk_pos = (900.0, 400.0);
         assert!(s.start_roam(), "有候选就该出发");
-        assert_eq!(s.roam_rect, Some(near), "应挑离自己最近的窗口，而不是列表第一个");
+        assert_eq!(
+            s.roam_target,
+            (consts::GOAL_INSET, consts::GOAL_EDGE),
+            "球在右上应向屏幕左下方的底边去（侧边留 226pt，别贴边）"
+        );
+        // 球在左半屏 → 去右下角
+        let mut s2 = PetSim::new(32);
+        s2.set_screen(1280.0, 720.0);
+        s2.set_ball((150.0, 600.0), 60.0);
+        s2.set_candidates(&[Rect::new(600.0, 300.0, 500.0, 300.0)]);
+        s2.desk_pos = (500.0, 400.0);
+        assert!(s2.start_roam());
+        assert_eq!(
+            s2.roam_target,
+            (1280.0 - consts::GOAL_INSET, consts::GOAL_EDGE),
+            "球在左上应向屏幕右下方的底边去"
+        );
     }
 
     #[test]
-    fn roam_replans_when_window_is_dragged_away() {
-        let mut s = PetSim::new(32);
-        let win = Rect::new(600.0, 400.0, 900.0, 620.0);
-        s.set_candidates(&[win]);
-        s.desk_pos = (300.0, 300.0);
-        assert!(s.start_roam());
-        assert_eq!(s.state(), PetState::Roaming);
-        let before = s.roam_target;
-        // 窗被拖到右上
-        let moved = Rect::new(1100.0, 700.0, 900.0, 620.0);
-        s.set_candidates(&[moved]);
-        assert_ne!(s.roam_target, before, "窗口被拖走时应重排目标点");
-        assert_eq!(s.roam_rect, Some(moved));
-        assert_eq!(s.roam_idx, 0, "航点要从当前位置重新开始");
-        assert!(!s.roam_path.is_empty());
-        // 新路线的第一个点应该落在新窗口的边框上
-        let (x0, y0, _) = s.roam_path[0];
-        // 屋顶航点会比 top 低 2pt（脚尖压在窗顶），所以给 3pt 容差
-        let on_edge = (x0 - moved.x).abs() < 3.0
-            || (x0 - (moved.x + moved.w)).abs() < 3.0
-            || (y0 - moved.y).abs() < 3.0
-            || (y0 - moved.top()).abs() < 3.0;
-        assert!(on_edge, "重排后第一点应贴新窗口边框：{:?}", (x0, y0));
+    fn released_pet_drops_onto_the_nearest_window_roof() {
+        let mut s = PetSim::new(51);
+        s.set_screen(1280.0, 720.0);
+        s.set_ball((1150.0, 650.0), 60.0);
+        let a = Rect::new(100.0, 200.0, 400.0, 300.0); // 顶 500
+        let b = Rect::new(700.0, 260.0, 400.0, 300.0); // 顶 560
+        s.set_candidates(&[a, b]);
+        // 从球里拖出来，松手时悬在 b 上方偏右
+        s.detach_to((1000.0, 600.0));
+        advance(&mut s, DETACH + 0.05);
+        assert!(s.begin_desk_drag(1000.0, 600.0));
+        s.end_desk_drag(1000.0, 620.0);
+        assert_eq!(s.state(), PetState::Free, "松手离开球 → 自由态");
+        // 掉一会儿：落点必须是最近那扇窗（b）的上沿
+        advance(&mut s, 1.2);
+        let (x, y) = s.desk_pos;
+        assert!(
+            (y - (b.top() - 2.0)).abs() < 3.0,
+            "应落在最近窗口 b 的上沿：{:?}",
+            (x, y)
+        );
+        assert!(
+            x >= b.x && x <= b.x + b.w,
+            "落点 x 应夹在那扇窗的跨度内：{:?}",
+            (x, y)
+        );
+    }
+
+    #[test]
+    fn front_window_cuts_away_the_roof_behind_it() {
+        let mut s = PetSim::new(61);
+        // 0 = 最前面的窗（盖住 x 400..800），1 = 后面的窗，屋顶 518 正被它压住
+        let front = Rect::new(400.0, 100.0, 400.0, 500.0);
+        let back = Rect::new(200.0, 120.0, 800.0, 400.0);
+        s.set_candidates(&[front, back]);
+        let spans = s.roof_spans(1);
+        assert!(
+            spans.iter().all(|(a, b)| *b <= 401.0 || *a >= 799.0),
+            "被前面窗口压住的屋顶段要剪掉：{:?}",
+            spans
+        );
+        let x = s.clamp_roof_x(1, 600.0).expect("两侧还露着，应该有落点");
+        assert!(
+            x <= 401.0 || x >= 799.0,
+            "落点不能站在被压住的屋顶上：{}",
+            x
+        );
+        // 反过来，最前面那扇窗自己整条屋顶都是看得见的
+        assert_eq!(s.roof_spans(0).len(), 1);
     }
 
     #[test]
@@ -2117,7 +2753,11 @@ mod tests {
         s.desk_pos = (200.0, a.top() - 2.0);
         assert_eq!(s.building_of(), Some(0), "站在 a 的屋顶上就该认为自己在 a");
         let path = s.roof_route(2);
-        assert!(path.iter().filter(|p| p.2 == 1).count() >= 1, "跨楼应至少跳一次：{:?}", path);
+        assert!(
+            path.iter().filter(|p| p.2 == 1).count() >= 1,
+            "跨楼应至少跳一次：{:?}",
+            path
+        );
         // 每个跳跃落点都必须落在某栋屋顶平面上
         for p in path.iter().filter(|p| p.2 == 1) {
             let ok = [a, b, c].iter().any(|r| {
@@ -2127,8 +2767,16 @@ mod tests {
         }
         // 最后一定停在 c 的屋顶左端
         let last = *path.last().unwrap();
-        assert!((last.1 - (c.top() - 2.0)).abs() < 1e-3, "终点应在 c 的屋顶：{:?}", last);
-        assert!((last.0 - (c.x + 26.0)).abs() < 6.0, "终点应在 c 左端：{:?}", last);
+        assert!(
+            (last.1 - (c.top() - 2.0)).abs() < 1e-3,
+            "终点应在 c 的屋顶：{:?}",
+            last
+        );
+        assert!(
+            (last.0 - (c.x + 26.0)).abs() < 6.0,
+            "终点应在 c 左端：{:?}",
+            last
+        );
     }
 
     #[test]
@@ -2159,7 +2807,11 @@ mod tests {
         s.set_candidates(&[Rect::new(200.0, 300.0, 500.0, 300.0)]);
         s.roam_cool = 0.0;
         advance(&mut s, ROAM_IDLE_MAX + 5.0);
-        assert!(s.roam_count >= 1, "有候选时应开始漫游，实际 {:?}", s.state());
+        assert!(
+            s.roam_count >= 1,
+            "有候选时应开始漫游，实际 {:?}",
+            s.state()
+        );
     }
 
     #[test]
@@ -2191,5 +2843,265 @@ mod tests {
         assert!((pose.scale_px - s.kind().ball_width_q() * 250.0).abs() < 1e-3);
         assert_eq!(pose.view_px, [500.0, 500.0]);
     }
-}
 
+    /// 一条贴底的屋顶：宠物站在上面，目标是同一屋顶的另一侧。
+    fn crw_roof_sim(seed: u64, ball_x: f32) -> PetSim {
+        let mut s = PetSim::new(seed);
+        s.set_screen(1000.0, 600.0);
+        s.set_ball((ball_x, 500.0), 60.0);
+        s.set_candidates(&[Rect::new(0.0, 0.0, 900.0, 24.0)]);
+        s.desk_pos = (600.0, 22.0);
+        assert!(s.start_roam());
+        s
+    }
+
+    fn run_until_docking(s: &mut PetSim) {
+        for _ in 0..4000 {
+            if s.state() == PetState::Docking {
+                return;
+            }
+            s.tick(16);
+        }
+        panic!("漫游没到达对角：{:?} @ {:?}", s.state(), s.desk_pos());
+    }
+
+    #[test]
+    fn crw_keeps_coherent_heading_and_roof_corridor() {
+        let mut s = crw_roof_sim(71, 900.0);
+        let mut moved = 0;
+        let mut aligned = 0;
+        let mut min_step = f32::MAX;
+        let mut max_step = 0.0f32;
+        for _ in 0..900 {
+            if s.state() != PetState::Roaming || s.roam_idx != 0 {
+                break;
+            }
+            let prev = s.desk_pos;
+            s.tick(16);
+            let now = s.desk_pos;
+            let d = ((now.0 - prev.0).powi(2) + (now.1 - prev.1).powi(2)).sqrt();
+            if d < 1e-4 {
+                continue; // 路上歇脚那一帧不位移
+            }
+            moved += 1;
+            assert!(
+                now.0 <= prev.0 + 0.01,
+                "沿屋顶应朝目标走，不该倒退：{:?} -> {:?} idx={} from={:?} len={} t={} path={:?} crw={:?}",
+                prev,
+                now,
+                s.roam_idx,
+                s.leg_from,
+                s.leg_len,
+                s.leg_t,
+                s.roam_path,
+                s.crw_state()
+            );
+            assert!(
+                (now.1 - 22.0).abs() <= consts::CRW_ROOF_JITTER + 0.01,
+                "脚底不能离开屋顶走廊：{:?}",
+                now
+            );
+            let (h, rel) = s.crw_state();
+            assert!(
+                rel.abs() <= consts::CRW_MAX_TURN + 1e-4,
+                "rel.angle 要限幅：{}",
+                rel
+            );
+            // 目标在左（abs.angle ≈ π）；绝大多数步子应朝那边，不是醉汉打转
+            if angle_delta(h, std::f32::consts::PI).cos() > 0.0 {
+                aligned += 1;
+            }
+            min_step = min_step.min(d);
+            max_step = max_step.max(d);
+        }
+        assert!(moved > 30, "应真的走上一段：{}", moved);
+        assert!(
+            aligned as f32 / moved as f32 > 0.85,
+            "转向应连贯：{}/{}",
+            aligned,
+            moved
+        );
+        assert!(
+            max_step > min_step * 1.5,
+            "步长应服从分布而不是定长：{}..{}",
+            min_step,
+            max_step
+        );
+    }
+
+    #[test]
+    fn crw_reaches_opposite_corner_then_idles_and_faces_ball() {
+        let mut s = crw_roof_sim(72, 900.0);
+        run_until_docking(&mut s);
+        assert!(
+            (s.desk_pos.0 - consts::GOAL_INSET).abs() < 4.0
+                && (s.desk_pos.1 - consts::GOAL_EDGE).abs() < 4.0,
+            "终点应是球反方向的底角：{:?}",
+            s.desk_pos()
+        );
+        assert!(
+            (consts::ARRIVE_IDLE_MIN..=consts::ARRIVE_IDLE_MAX).contains(&s.arrival_idle_left),
+            "到点应先演随机段数的 idle：{}",
+            s.arrival_idle_left
+        );
+        assert!(!s.face_ball, "idle 没演完不该提前转头");
+        for _ in 0..4000 {
+            if s.face_ball {
+                break;
+            }
+            s.tick(16);
+        }
+        assert!(s.face_ball, "idle 结束后应转向球");
+        assert_eq!(s.mirror, 1.0, "动物在左下、球在右上 → 头朝右");
+        assert_eq!(s.look, (1.0, 0.0));
+        for _ in 0..200 {
+            s.tick(16);
+        }
+        assert_eq!(s.mirror, 1.0, "转向后应保持朝球，不被随机动作改掉");
+    }
+
+    #[test]
+    fn arrival_faces_ball_when_ball_is_on_the_left() {
+        let mut s = crw_roof_sim(73, 100.0);
+        run_until_docking(&mut s);
+        for _ in 0..4000 {
+            if s.face_ball {
+                break;
+            }
+            s.tick(16);
+        }
+        assert!(s.face_ball);
+        assert_eq!(s.mirror, -1.0, "动物在右下、球在左上 → 头朝左");
+    }
+
+    #[test]
+    fn crw_crosses_roofs_and_still_lands_in_the_opposite_corner() {
+        let mut s = PetSim::new(74);
+        s.set_screen(1280.0, 720.0);
+        s.set_ball((1100.0, 620.0), 60.0);
+        let high = Rect::new(600.0, 300.0, 500.0, 300.0); // 顶 600
+        let low = Rect::new(0.0, 200.0, 400.0, 300.0); // 顶 500
+        s.set_candidates(&[high, low]);
+        s.desk_pos = (900.0, high.top() - 2.0);
+        assert!(s.start_roam());
+        assert!(
+            s.roam_path.iter().any(|p| p.2 == 1),
+            "这条路线应包含跨屋顶跳跃：{:?}",
+            s.roam_path
+        );
+        run_until_docking(&mut s);
+        assert!(
+            (s.desk_pos.0 - consts::GOAL_INSET).abs() < 4.0
+                && (s.desk_pos.1 - consts::GOAL_EDGE).abs() < 4.0,
+            "CRW 也不能偏离球反方向的底角：{:?}",
+            s.desk_pos()
+        );
+    }
+
+    #[test]
+    fn arrival_idle_count_is_random() {
+        let mut seen = std::collections::HashSet::new();
+        for seed in 0..24u64 {
+            let mut s = crw_roof_sim(seed, 900.0);
+            run_until_docking(&mut s);
+            seen.insert(s.arrival_idle_left);
+        }
+        assert!(seen.len() >= 2, "到达后的 idle 段数应该随机：{:?}", seen);
+    }
+
+    /// 固定成球内 Walk，避免动作轮换把步态测试变成随机游走测试。
+    fn ball_walk_sim(seed: u64) -> PetSim {
+        let mut p = PetSim::new(seed);
+        p.debug_force_stay();
+        p.ball_pos = (0.0, anchor_q(p.kind()).1);
+        p.start_action(PetAction::Walk);
+        p.act_dir = 1.0;
+        p.ball_crw_heading = 0.0;
+        p.ball_crw_rel_angle = 0.0;
+        p
+    }
+
+    #[test]
+    fn ball_pacing_follows_ltraj_crw() {
+        let mut p = ball_walk_sim(81);
+        let anchor_y = p.ball_pos().1;
+        let mut moved = 0;
+        let mut aligned = 0;
+        let mut min_step = f32::MAX;
+        let mut max_step = 0.0f32;
+        for _ in 0..320 {
+            let prev = p.ball_pos();
+            p.tick(16);
+            let now = p.ball_pos();
+            let d = (now.0 - prev.0).abs();
+            if d < 1e-6 {
+                continue;
+            }
+            moved += 1;
+            assert!(
+                (now.1 - anchor_y).abs() < 1e-6,
+                "球内踱步脚底应一直贴地表锚点：{:?}",
+                now
+            );
+            assert!(
+                now.0.abs() <= consts::BALL_CRW_X_LIMIT + 1e-3,
+                "不能越出球内活动区：{:?}",
+                now
+            );
+            let (h, rel) = p.ball_crw_state();
+            assert!(
+                rel.abs() <= consts::BALL_CRW_MAX_TURN + 1e-4,
+                "rel.angle 要限幅：{}",
+                rel
+            );
+            let target_h = if now.0 > consts::BALL_CRW_TURN_AT {
+                std::f32::consts::PI
+            } else if now.0 < -consts::BALL_CRW_TURN_AT {
+                0.0
+            } else if p.act_dir >= 0.0 {
+                0.0
+            } else {
+                std::f32::consts::PI
+            };
+            if angle_delta(h, target_h).cos() > 0.0 {
+                aligned += 1;
+            }
+            min_step = min_step.min(d);
+            max_step = max_step.max(d);
+        }
+        assert!(moved > 50, "球内应真的走上一段：{}", moved);
+        assert!(
+            aligned as f32 / moved as f32 > 0.80,
+            "转向应朝活动方向，不是原地打转：{}/{}",
+            aligned,
+            moved
+        );
+        assert!(
+            max_step > min_step * 1.5,
+            "步长应服从 Gamma 分布而不是定长：{}..{}",
+            min_step,
+            max_step
+        );
+    }
+
+    #[test]
+    fn ball_crw_turns_around_inside_the_activity_area() {
+        let mut p = ball_walk_sim(82);
+        let mut seen_right = false;
+        let mut seen_left = false;
+        for _ in 0..1500 {
+            p.tick(16);
+            let x = p.ball_pos().0;
+            assert!(
+                x.abs() <= consts::BALL_CRW_X_LIMIT + 1e-3,
+                "任何一帧都不能越出活动区：{x}"
+            );
+            if p.act_dir >= 0.0 {
+                seen_right = true;
+            } else {
+                seen_left = true;
+            }
+        }
+        assert!(seen_right && seen_left, "踱步应该左右掉头，不是一路顶到边");
+    }
+}

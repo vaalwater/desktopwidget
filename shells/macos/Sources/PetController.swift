@@ -13,12 +13,14 @@ import Metal
 import QuartzCore
 
 /// 宠窗边长（pt）。固定不 resize，只建一次 surface，避免拖拽时黑闪。
-private let petWindowSize: CGFloat = 96
+// 鹿/牛在球外要再放大 50%（64 * 1.3 * 1.5 = 124.8pt），96pt 的窗会切头，
+// 所以整窗放大到 160pt；anchor/origin 按 96/160 等比缩，脚底相对位置保持不变。
+private let petWindowSize: CGFloat = 160
 /// 脚底锚点在窗口内的位置（比例）：水平居中，距底 18%。
 private let petAnchorX: CGFloat = 0.5
 // 猫舍身：模型脚底在贴图里约 0.10 处（离屏实测），desk_pos 语义是"脚底"，
 // 所以面板原点要按脚底对齐，否则沿窗口上边框走时会陷进窗口 ~7.5pt。
-private let petAnchorY: CGFloat = 0.10
+private let petAnchorY: CGFloat = 0.06 // 0.10 × (96/160)，配合窗口放大
 
 /// 宠物窗的内容视图：持 CAMetalLayer，并把鼠标事件交给控制器。
 final class PetContentView: NSView {
@@ -84,6 +86,8 @@ final class PetController: NSObject, NSMenuDelegate {
     private var hovered = false
 
     private var enabled = true
+    /// 引导页等场景下整体压住宠物：不渲染、不显示、不接受交互。
+    private var suppressed = false
     private var lastFromRight: Int32 = -99
     private var debugLog: Bool { ProcessInfo.processInfo.environment["DA_PET_LOG"] != nil }
     private var scalePt: CGFloat = 64
@@ -99,6 +103,18 @@ final class PetController: NSObject, NSMenuDelegate {
     }
 
     // MARK: - 生命周期
+
+    /// 引导页打开 / 关闭时调用：压住宠物，结束后按核心状态自然恢复。
+    func setSuppressed(_ value: Bool) {
+        guard suppressed != value else { return }
+        suppressed = value
+        if value {
+            panel?.orderOut(nil)
+            dragging = false
+            detached = false
+            hovered = false
+        }
+    }
 
     /// 启动：只在需要时建面板（懒创建）。`DA_PET=0` 时全程不建。
     func start() {
@@ -249,11 +265,19 @@ final class PetController: NSObject, NSMenuDelegate {
     /// 由 `AppDelegate.frameTick` 调用，与球共用同一个 dt。
     func tick(dtMs: UInt32) {
         guard enabled, let shell = shellProvider() else { return }
+        if suppressed {
+            if let panel, panel.isVisible { panel.orderOut(nil) }
+            return
+        }
 
         // 球心与半径：core 用它做"吸附回家"和漫游目标。
         if let window = ballWindow {
             let f = window.frame
             da_pet_set_ball(shell, Float(f.midX), Float(f.midY), Float(f.width / 2.0))
+            // 屏幕尺寸：漫游要往"球反方向的底角"走
+            if let scr = window.screen ?? NSScreen.screens.first {
+                da_pet_set_screen(shell, Float(scr.frame.width), Float(scr.frame.height))
+            }
             // 入场方向跟随球在屏幕的左右位置：球在右半边就从右边入场、向左走。
             if let scr = window.screen ?? NSScreen.main {
                 let fromRight: Int32 = f.midX > scr.frame.midX ? 1 : 0
