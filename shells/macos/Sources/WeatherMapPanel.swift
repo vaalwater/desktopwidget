@@ -1,4 +1,4 @@
-// 5km 气象云图：MapKit `.hybrid` 底图 + RainViewer 多帧雷达回波。
+// 5km 气象云图：MapKit `.hybrid` 底图 + RainViewer 多帧雷达回波；云层图为可选 FY-4B POC。
 //
 // v0 地图固定居中、不可平移缩放，因此雷达图用一层 NSView 按中心对齐绘制，
 // 不走 MKTileOverlay 的 x/y 网格换算，也不依赖 MKMapRect → 屏幕点的缩放口径。
@@ -129,6 +129,358 @@ final class RadarMapService {
         let nowcast = Array((timeline.radar.nowcast ?? []).prefix(6))
         return (makeFrames(past, .past) + makeFrames(nowcast, .nowcast))
             .sorted { $0.time < $1.time }
+    }
+}
+
+// MARK: - FY-4B 云层图（POC）
+
+/// 同一时次的 10.8μm 红外增强图 + GCLR 真彩色细节图。
+private struct FY4BFrame {
+    let time: Date
+    let irURL: URL
+    let detailURL: URL
+}
+
+private enum FY4BError: LocalizedError {
+    case badResponse
+    case noFrames
+
+    var errorDescription: String? {
+        switch self {
+        case .badResponse: return "FY-4B 云图清单获取失败"
+        case .noFrames: return "FY-4B 暂无可用云图"
+        }
+    }
+}
+
+/// 用户主动开启后才拉数据；不随 App 打包任何云图。
+private final class FY4BCloudService {
+    static let shared = FY4BCloudService()
+
+    private let detailListURL = URL(string: "https://img.nsmc.org.cn/CLOUDIMAGE/FY4B/AGRI/GCLR/SEC/xml/FY4B-china-72h.xml")!
+    private let irListURL = URL(string: "https://img.nsmc.org.cn/PORTAL/NSMC/XML/FY4B/FY4B_AGRI_IMG_REGI_COL_LBT_C13.xml")!
+
+    func loadLatest(completion: @escaping (Result<FY4BFrame, Error>) -> Void) {
+        fetchXML(detailListURL) { detailResult in
+            let result: Result<FY4BFrame, Error>
+            switch detailResult {
+            case .failure(let error):
+                result = .failure(error)
+            case .success(let detailXML):
+                guard let detail = Self.latestFrame(in: detailXML) else {
+                    result = .failure(FY4BError.noFrames)
+                    self.finish(result, completion: completion)
+                    return
+                }
+                self.fetchXML(self.irListURL) { irResult in
+                    let result: Result<FY4BFrame, Error>
+                    switch irResult {
+                    case .failure(let error):
+                        result = .failure(error)
+                    case .success(let irXML):
+                        let frames = Self.frames(in: irXML)
+                        let ir = frames.first { abs($0.time.timeIntervalSince(detail.time)) <= 60 }
+                            ?? frames.first
+                        if let ir {
+                            result = .success(FY4BFrame(
+                                time: detail.time,
+                                irURL: ir.irURL,
+                                detailURL: detail.irURL
+                            ))
+                        } else {
+                            result = .failure(FY4BError.noFrames)
+                        }
+                    }
+                    self.finish(result, completion: completion)
+                }
+                return
+            }
+            self.finish(result, completion: completion)
+        }
+    }
+
+    func loadImage(url: URL, completion: @escaping (NSImage?) -> Void) {
+        let file = cacheFile(for: url)
+        if let data = try? Data(contentsOf: file), let image = NSImage(data: data) {
+            DispatchQueue.main.async { completion(image) }
+            return
+        }
+        URLSession.shared.dataTask(with: request(for: url)) { data, response, _ in
+            var image: NSImage?
+            if let data,
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               let decoded = NSImage(data: data) {
+                image = decoded
+                try? FileManager.default.createDirectory(
+                    at: file.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try? data.write(to: file, options: .atomic)
+            }
+            DispatchQueue.main.async { completion(image) }
+        }.resume()
+    }
+
+    private func finish(_ result: Result<FY4BFrame, Error>,
+                        completion: @escaping (Result<FY4BFrame, Error>) -> Void) {
+        DispatchQueue.main.async { completion(result) }
+    }
+
+    private func fetchXML(_ url: URL, completion: @escaping (Result<String, Error>) -> Void) {
+        URLSession.shared.dataTask(with: request(for: url)) { data, response, error in
+            let result: Result<String, Error> = {
+                guard let data,
+                      (response as? HTTPURLResponse)?.statusCode == 200,
+                      let xml = String(data: data, encoding: .utf8) else {
+                    return .failure(error ?? FY4BError.badResponse)
+                }
+                return .success(xml)
+            }()
+            completion(result)
+        }.resume()
+    }
+
+    private func request(for url: URL) -> URLRequest {
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 30
+        )
+        // NSMC 图片服务器需要普通浏览器头和参考页，否则会返回 418。
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("https://www.nsmc.org.cn/", forHTTPHeaderField: "Referer")
+        return request
+    }
+
+    private func cacheFile(for url: URL) -> URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DesktopAssistant/weather-fy4b", isDirectory: true)
+        return dir.appendingPathComponent(url.lastPathComponent)
+    }
+
+    private static func frames(in xml: String) -> [FY4BFrame] {
+        let pattern = #"<image time="([^"]+)"[^>]*url="([^"]+)""#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = xml as NSString
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+
+        var frames: [FY4BFrame] = []
+        for match in regex.matches(in: xml, range: NSRange(xml.startIndex..., in: xml)) {
+            let timeText = ns.substring(with: match.range(at: 1))
+                .replacingOccurrences(of: " (UTC)", with: "")
+            let rawURL = ns.substring(with: match.range(at: 2))
+            guard !rawURL.contains("-thumb.JPG") else { continue }
+            let normalized = rawURL.hasPrefix("//") ? "https:" + rawURL : rawURL
+            guard let url = URL(string: normalized), let time = formatter.date(from: timeText) else { continue }
+            frames.append(FY4BFrame(time: time, irURL: url, detailURL: url))
+        }
+        return frames
+    }
+
+    private static func latestFrame(in xml: String) -> FY4BFrame? {
+        frames(in: xml).first
+    }
+}
+
+/// 云层视图：红外亮温决定云区形状，GCLR 只在云区内补一点真彩色细节。
+/// 两张产品都没有公开 georef，经纬度范围和两图间仿射都是 POC 近似值，不能用于定量判断。
+final class CloudImageView: NSView {
+    var center: CLLocationCoordinate2D?
+    var visibleMeters: Double = 13_000
+    var alpha: CGFloat = 0.82
+
+    private var irImage: NSImage?
+    private var detailImage: NSImage?
+    private var composed: NSImage?
+
+    private static let west: Double = 70
+    private static let east: Double = 140
+    private static let south: Double = 15
+    private static let north: Double = 55
+
+    // 由同帧图像的云区掩膜粗配准得到；非官方 georef。
+    private static let detailXScale: CGFloat = 0.78
+    private static let detailXOffset: CGFloat = 0.18
+    private static let detailYScale: CGFloat = 0.90
+    private static let detailYOffset: CGFloat = 0.08
+
+    private var didLogDraw = false
+
+    func configure(irImage: NSImage,
+                   detailImage: NSImage?,
+                   center: CLLocationCoordinate2D,
+                   visibleMeters: Double) {
+        self.irImage = irImage
+        self.detailImage = detailImage
+        self.center = center
+        self.visibleMeters = visibleMeters
+        composed = nil
+        daMapDebug(String(
+            format: "da-cloud: configure ir=%.0fx%.0f detail=%.0fx%.0f bounds=%.0fx%.0f center=%.4f,%.4f",
+            irImage.size.width, irImage.size.height,
+            detailImage?.size.width ?? 0, detailImage?.size.height ?? 0,
+            bounds.width, bounds.height, center.latitude, center.longitude
+        ))
+        refresh()
+    }
+
+    /// 位置或视野变化后按同一批源图重裁，不重新取数。
+    func refresh() {
+        composed = nil
+        rebuild()
+        setNeedsDisplay(bounds)
+    }
+
+    func clear() {
+        irImage = nil
+        detailImage = nil
+        composed = nil
+        center = nil
+        setNeedsDisplay(bounds)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if composed == nil { rebuild() }
+        guard let composed else { return }
+        if !didLogDraw {
+            didLogDraw = true
+            daMapDebug(String(format: "da-cloud: draw enhanced alpha=%.2f", alpha))
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        composed.draw(
+            in: bounds,
+            from: NSRect(origin: .zero, size: bounds.size),
+            operation: .sourceOver,
+            fraction: alpha
+        )
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    private func rebuild() {
+        guard let irImage, let center,
+              bounds.width > 1, bounds.height > 1,
+              let irCG = irImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+
+        let width = Int(bounds.width.rounded())
+        let height = Int(bounds.height.rounded())
+        let cosLat = max(0.1, cos(center.latitude * .pi / 180))
+        let lonHalf = visibleMeters / (2 * 111_320 * cosLat)
+        let latHalf = visibleMeters / (2 * 110_540)
+        let uCenter = (center.longitude - Self.west) / (Self.east - Self.west)
+        let vCenter = (Self.north - center.latitude) / (Self.north - Self.south)
+        let uHalf = lonHalf / (Self.east - Self.west)
+        let vHalf = latHalf / (Self.north - Self.south)
+        guard uCenter - uHalf >= 0, uCenter + uHalf <= 1,
+              vCenter - vHalf >= 0, vCenter + vHalf <= 1 else { return }
+
+        let irRect = CGRect(
+            x: (uCenter - uHalf) * CGFloat(irCG.width),
+            y: (vCenter - vHalf) * CGFloat(irCG.height),
+            width: uHalf * 2 * CGFloat(irCG.width),
+            height: vHalf * 2 * CGFloat(irCG.height)
+        )
+        guard let irCrop = irCG.cropping(to: irRect),
+              let irPixels = rgbaPixels(irCrop, width: width, height: height) else { return }
+
+        var detailPixels: [UInt8]?
+        if let detailImage,
+           let detailCG = detailImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            let du = Self.detailXScale * uCenter + Self.detailXOffset
+            let dv = Self.detailYScale * vCenter + Self.detailYOffset
+            let duHalf = Self.detailXScale * uHalf
+            let dvHalf = Self.detailYScale * vHalf
+            if du - duHalf >= 0, du + duHalf <= 1,
+               dv - dvHalf >= 0, dv + dvHalf <= 1 {
+                let detailRect = CGRect(
+                    x: (du - duHalf) * CGFloat(detailCG.width),
+                    y: (dv - dvHalf) * CGFloat(detailCG.height),
+                    width: duHalf * 2 * CGFloat(detailCG.width),
+                    height: dvHalf * 2 * CGFloat(detailCG.height)
+                )
+                if let crop = detailCG.cropping(to: detailRect) {
+                    detailPixels = rgbaPixels(crop, width: width, height: height)
+                }
+            }
+        }
+
+        var output = [UInt8](repeating: 0, count: width * height * 4)
+        for index in 0..<(width * height) {
+            let p = index * 4
+            let weight = Self.cloudWeight(r: irPixels[p], g: irPixels[p + 1], b: irPixels[p + 2])
+            guard weight > 0.01 else { continue }
+            var r = CGFloat(irPixels[p])
+            var g = CGFloat(irPixels[p + 1])
+            var b = CGFloat(irPixels[p + 2])
+            if let detail = detailPixels {
+                let mix = 0.20 * weight
+                r = r * (1 - mix) + CGFloat(detail[p]) * mix
+                g = g * (1 - mix) + CGFloat(detail[p + 1]) * mix
+                b = b * (1 - mix) + CGFloat(detail[p + 2]) * mix
+            }
+            output[p] = UInt8(clamping: Int(r.rounded()))
+            output[p + 1] = UInt8(clamping: Int(g.rounded()))
+            output[p + 2] = UInt8(clamping: Int(b.rounded()))
+            output[p + 3] = UInt8(clamping: Int((255 * weight * 0.88).rounded()))
+        }
+
+        guard let provider = CGDataProvider(data: Data(output) as CFData),
+              let image = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+              ) else { return }
+        composed = NSImage(cgImage: image, size: bounds.size)
+        daMapDebug(String(
+            format: "da-cloud: enhanced crop=%.1f,%.1f,%.1fx%.1f detail=%d",
+            irRect.origin.x, irRect.origin.y, irRect.width, irRect.height,
+            detailPixels == nil ? 0 : 1
+        ))
+    }
+
+    private func rgbaPixels(_ image: CGImage, width: Int, height: Int) -> [UInt8]? {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        guard let context = CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return bytes
+    }
+
+    /// 10.8μm 增强图里冷云偏青/白，强对流云顶偏黄/红；地表多为深蓝/绿/灰。
+    private static func cloudWeight(r: UInt8, g: UInt8, b: UInt8) -> CGFloat {
+        let red = CGFloat(r)
+        let green = CGFloat(g)
+        let blue = CGFloat(b)
+        let maximum = max(red, green, blue)
+        let minimum = min(red, green, blue)
+        let luminance = (red + green + blue) / 3
+
+        if green > 165 && blue > 165 && red < 200 { return 0.95 }
+        if red > 180 && green > 120 && blue < 170 { return 1.0 }
+        if red > 190 && green < 140 && blue < 120 { return 1.0 }
+        if luminance > 140 && maximum - minimum > 55 { return 0.70 }
+        return 0
     }
 }
 
@@ -590,9 +942,31 @@ final class RadarImageView: NSView {
 // MARK: - 面板
 
 final class WeatherMapPanel: NSObject, NSWindowDelegate {
+    // MARK: 天气云图开关（引导页、右键菜单设置共用）
+
+    /// 关闭后天气详情只保留预报与趋势，不显示地图、时间轴、视野选择等云图相关内容。
+    static let cloudMapEnabledKey = "da.weatherMapEnabled"
+    static let cloudMapDidChange = Notification.Name("daWeatherMapEnabledDidChange")
+
+    static var isCloudMapEnabled: Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: cloudMapEnabledKey) != nil else { return true }
+        return defaults.bool(forKey: cloudMapEnabledKey)
+    }
+
+    static func setCloudMapEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: cloudMapEnabledKey)
+        NotificationCenter.default.post(name: cloudMapDidChange, object: nil)
+    }
+
     private var panel: NSPanel!
     private var mapView: MKMapView!
     private var radarView: RadarImageView!
+    private var cloudView: CloudImageView!
+    private var cloudButton: NSButton!
+    private var cloudEnabled = false
+    private var cloudFrameTime: Date?
+    private var currentFrameText = "帧：— · 来源 RainViewer"
     private var statusLabel: NSTextField!
     private var trendLabel: NSTextField!
     private var windLabel: NSTextField!
@@ -603,6 +977,16 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
     private var timelineView: TimelineView!
     private var playButton: NSButton!
     private var rangeButton: NSButton!
+    private var refreshButton: NSButton!
+    private var locateButton: NSButton!
+    // 云图关闭态：占位说明 + 快速开启按钮。
+    private var mapHintTitle: NSTextField!
+    private var mapHintBody: NSTextField!
+    private var enableMapButton: NSButton!
+    private var forecastSeparator: NSBox!
+    private var bottomSeparator: NSBox!
+    private var mapEnabled = WeatherMapPanel.isCloudMapEnabled
+    private var mapEnabledObserver: NSObjectProtocol?
     /// 调试可用 DA_MAP_WIDTH=100000 临时覆盖；否则优先用上次保存的档位，默认 13km。
     private static let viewWidthDefaultsKey = "daWeatherMapViewWidthMeters"
     /// 单张 RainViewer 图覆盖约 240km，100km 视野仍可完整覆盖，无需拼接。
@@ -635,14 +1019,20 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
     deinit {
         if let placeObserver { NotificationCenter.default.removeObserver(placeObserver) }
         if let stateObserver { NotificationCenter.default.removeObserver(stateObserver) }
+        if let mapEnabledObserver { NotificationCenter.default.removeObserver(mapEnabledObserver) }
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
     }
 
     func show() {
         if panel == nil { build() }
+        mapEnabled = Self.isCloudMapEnabled
+        applyLayout()
         updateWeather(WeatherService.shared)
-        refreshCenter()
-        reloadRadar()
+        if mapEnabled {
+            refreshCenter()
+            reloadRadar()
+            if cloudEnabled { reloadCloud() }
+        }
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         if refreshTimer == nil {
@@ -670,19 +1060,21 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
         let content = panel.contentView!
 
         // 操作按钮统一放到底部，地图区域保持完整。
-        let refreshButton = NSButton(title: "刷新", target: self, action: #selector(reloadButton))
+        refreshButton = NSButton(title: "刷新", target: self, action: #selector(reloadButton))
         refreshButton.frame = NSRect(x: 20, y: 6, width: 56, height: 26)
-        let locateButton = NSButton(title: "重新定位", target: self, action: #selector(relocate))
+        locateButton = NSButton(title: "重新定位", target: self, action: #selector(relocate))
         locateButton.frame = NSRect(x: 84, y: 6, width: 80, height: 26)
         rangeButton = NSButton(title: "视野 13km", target: self, action: #selector(cycleRange))
         rangeButton.frame = NSRect(x: 172, y: 6, width: 82, height: 26)
         rangeButton.toolTip = "点击切换，或在云图上滚轮缩放（13/25/50/100km）"
         playButton = NSButton(title: "播放", target: self, action: #selector(togglePlayback))
         playButton.frame = NSRect(x: 262, y: 6, width: 64, height: 26)
-        for button in [refreshButton, locateButton, rangeButton!, playButton!] {
+        cloudButton = NSButton(title: "云层图", target: self, action: #selector(toggleCloud))
+        cloudButton.frame = NSRect(x: 342, y: 6, width: 80, height: 26)
+        cloudButton.toolTip = "个人非商用 POC：开启后从 NSMC FY-4B 拉取云层图，数据不随软件分发"
+        for button in [refreshButton!, locateButton!, rangeButton!, playButton!, cloudButton!] {
             button.bezelStyle = .rounded
             button.controlSize = .small
-            button.autoresizingMask = [.minYMargin]
             content.addSubview(button)
         }
         updateRangeButton()
@@ -706,7 +1098,7 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
         forecastRowView.autoresizingMask = [.width, .minYMargin]
         content.addSubview(forecastRowView)
 
-        let forecastSeparator = NSBox()
+        forecastSeparator = NSBox()
         forecastSeparator.boxType = .separator
         forecastSeparator.frame = NSRect(x: 20, y: 534, width: 520, height: 1)
         forecastSeparator.autoresizingMask = [.width, .minYMargin]
@@ -720,6 +1112,11 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
         mapView.isRotateEnabled = false
         mapView.isPitchEnabled = false
         content.addSubview(mapView)
+
+        cloudView = CloudImageView(frame: mapView.frame)
+        cloudView.autoresizingMask = [.width, .height]
+        cloudView.isHidden = true
+        content.addSubview(cloudView)
 
         radarView = RadarImageView(frame: mapView.frame)
         radarView.autoresizingMask = [.width, .height]
@@ -768,6 +1165,37 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
         separator.frame = NSRect(x: 20, y: 34, width: 520, height: 1)
         separator.autoresizingMask = [.width, .minYMargin]
         content.addSubview(separator)
+        bottomSeparator = separator
+
+        // 云图关闭态：说明 + 一键开启，占住原来地图的位置。
+        mapHintTitle = NSTextField(labelWithString: "天气云图已关闭")
+        mapHintTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+        mapHintTitle.textColor = .labelColor
+        mapHintTitle.autoresizingMask = [.width, .minYMargin]
+        content.addSubview(mapHintTitle)
+
+        mapHintBody = NSTextField(wrappingLabelWithString:
+            "开启后显示 5km 雷达回波（RainViewer）与风云卫星云图，可播放时间轴、切换视野。可在「设置 › 天气云图」里随时改回来。"
+        )
+        mapHintBody.font = .systemFont(ofSize: 11)
+        mapHintBody.textColor = .secondaryLabelColor
+        mapHintBody.autoresizingMask = [.width, .minYMargin]
+        content.addSubview(mapHintBody)
+
+        enableMapButton = NSButton(title: "开启天气云图", target: self, action: #selector(enableCloudMap))
+        enableMapButton.bezelStyle = .rounded
+        enableMapButton.controlSize = .small
+        enableMapButton.frame = NSRect(x: 172, y: 6, width: 110, height: 26)
+        enableMapButton.autoresizingMask = [.minYMargin]
+        content.addSubview(enableMapButton)
+
+        mapEnabledObserver = NotificationCenter.default.addObserver(
+            forName: Self.cloudMapDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.applyMapEnabled()
+        }
 
         // 天气预报换地点后，打开的云图自动跟着换中心，不等问题下次打开。
         placeObserver = NotificationCenter.default.addObserver(
@@ -796,12 +1224,166 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
                   let content = eventWindow.contentView else { return event }
             let point = content.convert(event.locationInWindow, from: nil)
             guard self.mapView.frame.contains(point) else { return event }
+            guard self.mapEnabled else { return event }
             self.handleMapScroll(event)
             return nil
         }
+
+        applyLayout()
     }
 
-    @objc private func reloadButton() { reloadRadar() }
+    // MARK: 云图开关的布局
+
+    /// 两种版式：云图开 = 710 高的完整地图版；云图关 = 360 高的天气摘要版。
+    /// 视图全部用显式 frame，窗口不可缩放，切换时先量好尺寸再统一摆位，避免 autoresizing 打架。
+    private func applyLayout() {
+        guard let panel, panel.contentView != nil else { return }
+        let top = panel.frame.maxY
+
+        if mapEnabled {
+            panel.setContentSize(NSSize(width: 560, height: 710))
+            weatherHeaderLabel.frame = NSRect(x: 20, y: 674, width: 520, height: 22)
+            weatherNowLabel.frame = NSRect(x: 20, y: 648, width: 520, height: 18)
+            forecastRowView.frame = NSRect(x: 20, y: 548, width: 520, height: 96)
+            forecastSeparator.frame = NSRect(x: 20, y: 534, width: 520, height: 1)
+            mapView.frame = NSRect(x: 20, y: 196, width: 520, height: 326)
+            cloudView.frame = mapView.frame
+            radarView.frame = mapView.frame
+            timelineView.frame = NSRect(x: 20, y: 150, width: 520, height: 36)
+            statusLabel.frame = NSRect(x: 20, y: 111, width: 520, height: 18)
+            trendLabel.frame = NSRect(x: 20, y: 87, width: 520, height: 20)
+            windLabel.frame = NSRect(x: 20, y: 63, width: 520, height: 18)
+            timeLabel.frame = NSRect(x: 20, y: 39, width: 520, height: 18)
+            bottomSeparator.frame = NSRect(x: 20, y: 34, width: 520, height: 1)
+            refreshButton.frame = NSRect(x: 20, y: 6, width: 56, height: 26)
+            locateButton.frame = NSRect(x: 84, y: 6, width: 80, height: 26)
+            rangeButton.frame = NSRect(x: 172, y: 6, width: 82, height: 26)
+            playButton.frame = NSRect(x: 262, y: 6, width: 64, height: 26)
+            cloudButton.frame = NSRect(x: 342, y: 6, width: 80, height: 26)
+        } else {
+            panel.setContentSize(NSSize(width: 560, height: 360))
+            weatherHeaderLabel.frame = NSRect(x: 20, y: 318, width: 520, height: 22)
+            weatherNowLabel.frame = NSRect(x: 20, y: 292, width: 520, height: 18)
+            forecastRowView.frame = NSRect(x: 20, y: 192, width: 520, height: 96)
+            forecastSeparator.frame = NSRect(x: 20, y: 178, width: 520, height: 1)
+            mapHintTitle.frame = NSRect(x: 20, y: 146, width: 520, height: 20)
+            mapHintBody.frame = NSRect(x: 20, y: 96, width: 520, height: 44)
+            trendLabel.frame = NSRect(x: 20, y: 70, width: 520, height: 20)
+            windLabel.frame = NSRect(x: 20, y: 50, width: 520, height: 18)
+            bottomSeparator.frame = NSRect(x: 20, y: 34, width: 520, height: 1)
+            refreshButton.frame = NSRect(x: 20, y: 6, width: 56, height: 26)
+            locateButton.frame = NSRect(x: 84, y: 6, width: 80, height: 26)
+            enableMapButton.frame = NSRect(x: 172, y: 6, width: 110, height: 26)
+        }
+
+        // 窗口贴顶收缩/展开，视觉上是从底部抽走地图，而不是整体跳一下。
+        var frame = panel.frame
+        frame.origin.y = top - frame.height
+        panel.setFrame(frame, display: true)
+
+        [mapView, radarView, timelineView, statusLabel, timeLabel].forEach { $0?.isHidden = !mapEnabled }
+        cloudView.isHidden = !mapEnabled || !cloudEnabled
+        rangeButton.isHidden = !mapEnabled
+        playButton.isHidden = !mapEnabled
+        cloudButton.isHidden = !mapEnabled
+        mapHintTitle.isHidden = mapEnabled
+        mapHintBody.isHidden = mapEnabled
+        enableMapButton.isHidden = mapEnabled
+    }
+
+    /// 开关变化后同步布局与内容；面板开着时立刻重建/清空地图数据。
+    private func applyMapEnabled() {
+        let enabled = Self.isCloudMapEnabled
+        guard enabled != mapEnabled else { return }
+        mapEnabled = enabled
+        applyLayout()
+        guard panel.isVisible else { return }
+        if enabled {
+            refreshCenter()
+            reloadRadar()
+            if cloudEnabled { reloadCloud() }
+        } else {
+            radarView.pause()
+            radarView.setFrames([], autoPlay: false)
+            cloudView.clear()
+            cloudFrameTime = nil
+            currentFrameText = "帧：—"
+            statusLabel.stringValue = "中心：云图已关闭"
+            updateTimeline()
+            updatePlayButton()
+        }
+    }
+
+    @objc private func enableCloudMap() {
+        // 只写开关，布局与取数交给 applyMapEnabled（贴顶展开，不整窗跳动）。
+        Self.setCloudMapEnabled(true)
+    }
+
+    @objc private func reloadButton() {
+        reloadRadar()
+        if cloudEnabled && mapEnabled { reloadCloud() }
+    }
+
+    @objc private func toggleCloud() {
+        guard mapEnabled else { return }
+        cloudEnabled.toggle()
+        cloudButton.title = cloudEnabled ? "关闭云层" : "云层图"
+        cloudView.isHidden = !cloudEnabled
+        if cloudEnabled {
+            reloadCloud()
+        } else {
+            cloudView.clear()
+            cloudFrameTime = nil
+            refreshTimeLabel()
+        }
+    }
+
+    /// 只在用户主动打开开关后拉取；图片缓存只落用户本机，不随 App 分发。
+    private func reloadCloud() {
+        guard cloudEnabled else { return }
+        guard WeatherService.shared.forecastPlace != nil else {
+            cloudView.clear()
+            setFrameText("云图：\(locationHint())")
+            return
+        }
+        setFrameText("云图：加载中…")
+        FY4BCloudService.shared.loadLatest { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let frame):
+                FY4BCloudService.shared.loadImage(url: frame.irURL) { irImage in
+                    guard self.cloudEnabled else { return }
+                    guard let irImage else {
+                        self.setFrameText("云图不可用 · 来源 NSMC FY-4B")
+                        return
+                    }
+                    FY4BCloudService.shared.loadImage(url: frame.detailURL) { detailImage in
+                        guard self.cloudEnabled else { return }
+                        guard let place = WeatherService.shared.forecastPlace else {
+                            self.cloudView.clear()
+                            self.setFrameText("云图：\(self.locationHint())")
+                            return
+                        }
+                        self.cloudFrameTime = frame.time
+                        self.cloudView.configure(
+                            irImage: irImage,
+                            detailImage: detailImage,
+                            center: CLLocationCoordinate2D(latitude: place.lat, longitude: place.lon),
+                            visibleMeters: self.viewWidthMeters
+                        )
+                        daMapDebug(String(
+                            format: "da-cloud: loaded ir=%@ detail=%@",
+                            frame.irURL.lastPathComponent,
+                            frame.detailURL.lastPathComponent
+                        ))
+                        self.refreshTimeLabel()
+                    }
+                }
+            case .failure(let error):
+                self.setFrameText("云图不可用：\(error.localizedDescription)")
+            }
+        }
+    }
 
     @objc private func cycleRange() {
         changeRange(by: 1)
@@ -877,15 +1459,17 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
         lastTrend = nil
         trendLabel.stringValue = "趋势：—"
         windLabel.stringValue = "风向：—"
-        timeLabel.stringValue = frameMessage
+        setFrameText(frameMessage)
         updatePlayButton()
     }
 
     private func refreshCenter() {
+        guard mapEnabled else { return }
         // 云图中心 = 天气预报实际取数位置；没有授权位置就只显示状态，不画旧坐标。
         guard let place = WeatherService.shared.forecastPlace else {
             statusLabel.stringValue = "中心：\(locationHint()) · 底图：混合"
             radarView.setNeedsDisplay(radarView.bounds)
+            cloudView.clear()
             return
         }
         let center = CLLocationCoordinate2D(latitude: place.lat, longitude: place.lon)
@@ -902,6 +1486,10 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
         radarView.showsOverlay = true
         radarView.setNeedsDisplay(radarView.bounds)
 
+        cloudView.center = center
+        cloudView.visibleMeters = viewWidthMeters
+        cloudView.refresh()
+
         let source = ProcessInfo.processInfo.environment["DA_WEATHER_LAT"] != nil ? "调试注入" : "系统定位"
         statusLabel.stringValue = String(
             format: "中心：%@ %.4f,%.4f（%@） · 底图：混合",
@@ -914,6 +1502,8 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
     }
 
     private func reloadRadar() {
+        // 云图关闭时只保留天气预报，不再请求雷达/云图。
+        guard mapEnabled else { return }
         // 取数、外推和雷达瓦片都按同一个天气预报位置来，避免中心和图层错位。
         guard let place = WeatherService.shared.forecastPlace else {
             let hint = locationHint()
@@ -922,7 +1512,7 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
             return
         }
         let center = CLLocationCoordinate2D(latitude: place.lat, longitude: place.lon)
-        timeLabel.stringValue = "帧：加载中… · 来源 RainViewer"
+        setFrameText("帧：加载中… · 来源 RainViewer")
         RadarMapService.shared.loadTimeline { [weak self] result in
             guard let self else { return }
             switch result {
@@ -930,7 +1520,7 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
                 daMapDebug("da-radar: timeline frames=\(frames.count)")
                 self.loadImages(for: frames, center: center)
             case .failure(let error):
-                self.timeLabel.stringValue = "雷达不可用：\(error.localizedDescription) · 来源 RainViewer"
+                self.setFrameText("雷达不可用：\(error.localizedDescription) · 来源 RainViewer")
             }
         }
         WeatherTrendService.shared.load(lat: place.lat, lon: place.lon) { [weak self] result in
@@ -969,7 +1559,7 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
             guard let self, WeatherService.shared.forecastPlace != nil else { return }
             let ordered = loaded.compactMap { $0 }.sorted { $0.time < $1.time }
             guard !ordered.isEmpty else {
-                self.timeLabel.stringValue = "雷达图片不可用 · 来源 RainViewer"
+                self.setFrameText("雷达图片不可用 · 来源 RainViewer")
                 return
             }
             daMapDebug("da-radar: display frames=\(ordered.count)")
@@ -1087,13 +1677,27 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
 
     private func updateFrameLabel(_ frame: DisplayRadarFrame, index: Int) {
         let total = radarView.frames.count
-        timeLabel.stringValue = String(
+        setFrameText(String(
             format: "帧：%@ %@（%d/%d） · 来源 RainViewer",
             frame.kind.label,
             Self.clockFormatter.string(from: frame.time),
             index + 1,
             total
-        )
+        ))
+    }
+
+    private func setFrameText(_ text: String) {
+        currentFrameText = text
+        refreshTimeLabel()
+    }
+
+    private func refreshTimeLabel() {
+        var text = currentFrameText
+        if cloudEnabled, !text.contains("NSMC FY-4B") {
+            let stamp = cloudFrameTime.map { Self.clockFormatter.string(from: $0) } ?? "—"
+            text += " · 云图 \(stamp) NSMC FY-4B"
+        }
+        timeLabel.stringValue = text
     }
 
     private func updatePlayButton() {
