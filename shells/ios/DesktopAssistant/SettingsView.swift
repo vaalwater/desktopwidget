@@ -12,12 +12,22 @@ struct SettingsView: View {
     @State private var showLocationAlert = false
     @State private var jamendoKey = ""
     @State private var copiedCode = false
+    @State private var cacheHint = ""
+    @State private var pruneHint = ""
+    @State private var pruneConfirmDays: Int?
+    @State private var perfMode = PerfMode.isOn
+
+    /// 字节数转成人看的单位，缓存大小用。
+    private static func byteText(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
 
     private let sceneNames = ["山地湖", "沙漠", "海洋", "小岛", "乡村", "城市"]
     private let sceneIcons = ["mountain.2.fill", "sun.max.fill", "water.waves", "leaf.fill", "house.fill", "building.2.fill"]
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             Form {
                 Section {
                     HStack {
@@ -64,6 +74,51 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Picker("保留时长", selection: Binding(
+                        get: { Int(store.snapshot.retentionDays) },
+                        set: { store.setRetention(days: UInt32($0)) }
+                    )) {
+                        Text("30 天").tag(30)
+                        Text("90 天（默认）").tag(90)
+                        Text("180 天").tag(180)
+                        Text("365 天").tag(365)
+                        Text("永久保留").tag(0)
+                    }
+
+                    Menu {
+                        ForEach([30, 60, 90, 180, 365], id: \.self) { days in
+                            Button("删除 \(days) 天前的消息") { pruneConfirmDays = days }
+                        }
+                    } label: {
+                        HStack {
+                            Label("立即清理旧消息", systemImage: "clock.arrow.circlepath")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !pruneHint.isEmpty {
+                        Text(pruneHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Button {
+                        store.clearFinished()
+                    } label: {
+                        Label("清空已完成记录", systemImage: "trash")
+                    }
+                    .disabled(store.snapshot.jobs.allSatisfy { !$0.isDone })
+                } header: {
+                    Text("消息保留")
+                } footer: {
+                    Text("消息会保存在本机，重启 App 后仍在。超过保留期的消息会被自动清理，对应的接收文件一并从磁盘删除；收藏的消息和文件不会被删除。清理只处理接收目录内的文件，不会动你其它文件。")
+                }
+
+                Section {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
                             ForEach(0..<sceneNames.count, id: \.self) { index in
@@ -98,11 +153,40 @@ struct SettingsView: View {
                         set: { on in env.setMusicEnabled(on) }
                     ))
                     .disabled(!env.musicConfigured)
+                    Toggle(isOn: Binding(
+                        get: { env.musicHiFi },
+                        set: { env.setMusicHiFi($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("高清音质")
+                            Text("192kbps。关闭时 96kbps，更省流量、加载更快；切换在下一首生效。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Button {
+                        let freed = env.clearMusicCache()
+                        cacheHint = freed > 0 ? "已清理 \(Self.byteText(freed))" : "没有可清理的缓存"
+                    } label: {
+                        HStack {
+                            Text("清理音乐缓存")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(env.musicCacheBytes > 0 ? Self.byteText(env.musicCacheBytes) : "无缓存")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(env.musicCacheBytes == 0)
+                    if !cacheHint.isEmpty {
+                        Text(cacheHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 } header: {
                     Text("音乐")
                 } footer: {
                     if env.usingTrialKey {
-                        Text("已内置桌面版试听 Key，安装后可直接使用，共 10 次播放/切歌调用，已用 \(env.jamendoTrialCalls)/10。用完后填写自己的 Client ID 可继续使用。")
+                        Text("已内置桌面版试听 Key，安装后可直接使用，共 30 次播放/切歌调用，已用 \(env.jamendoTrialCalls)/30。用完后填写自己的 Client ID 可继续使用。")
                     } else {
                         Text("正在使用你自己的 Jamendo Client ID，不再限制调用次数。")
                     }
@@ -154,13 +238,26 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Button {
-                        store.clearFinished()
-                    } label: {
-                        Label("清空已完成记录", systemImage: "trash")
+                    Toggle(isOn: Binding(
+                        get: { perfMode },
+                        set: { on in
+                            perfMode = on
+                            PerfMode.set(on)
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("省电模式")
+                            Text("关闭宠物、帧率降到 15fps，更省电。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    .disabled(store.snapshot.jobs.allSatisfy { !$0.isDone })
+                } header: {
+                    Text("省电设置")
+                } footer: {
+                    Text("打开后环境页的宠物不再出场，动画降到 15fps，云层与粒子改用省电档；消息、文件传输和其它页面不受影响。")
                 }
+                .id("power")
 
                 Section {
                     LabeledContent("传输状态", value: store.snapshot.running ? "运行中" : "未启动")
@@ -175,6 +272,23 @@ struct SettingsView: View {
                     Text("发现使用 UDP 47200 广播；文件走局域网 TCP。两端需在同一 Wi-Fi，且路由器未开启 AP 隔离。")
                 }
             }
+            .alert("删除旧消息？", isPresented: Binding(
+                get: { pruneConfirmDays != nil },
+                set: { if !$0 { pruneConfirmDays = nil } }
+            )) {
+                Button("删除", role: .destructive) {
+                    if let days = pruneConfirmDays {
+                        let result = store.prune(days: UInt32(days))
+                        pruneHint = result.0 == 0
+                            ? "没有超过 \(days) 天的消息"
+                            : "已删除 \(result.0) 条消息，并物理删除 \(result.1) 个文件"
+                    }
+                    pruneConfirmDays = nil
+                }
+                Button("取消", role: .cancel) { pruneConfirmDays = nil }
+            } message: {
+                Text("将永久删除 \(pruneConfirmDays ?? 90) 天前的消息，以及它们对应的接收文件（收藏的除外），此操作不可恢复。")
+            }
             .alert("定位不可用", isPresented: $showLocationAlert) {
                 Button("去设置") {
                     if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -186,6 +300,15 @@ struct SettingsView: View {
                 Text("系统定位服务未开启，或「仔坞」的定位权限已关闭。请到 设置 → 隐私与安全性 → 定位服务 中允许使用位置。")
             }
             .onAppear {
+                #if DEBUG
+                // 布局回归：`DA_IOS_SETTINGS_SCROLL=power` 直接把设置页滚到省电分区。
+                if ProcessInfo.processInfo.environment["DA_IOS_SETTINGS_SCROLL"] == "power" {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        withAnimation { proxy.scrollTo("power", anchor: .bottom) }
+                    }
+                }
+                #endif
+                env.refreshMusicCacheSize()
                 refreshLocationStatus()
                 let savedKey = UserDefaults.standard.string(forKey: "daJamendoClientID") ?? ""
                 // 内置试用 Key 不显示成“用户已填写”，留空让用户直接输入自己的。
@@ -204,6 +327,7 @@ struct SettingsView: View {
                         onDone()
                     }
                 }
+            }
             }
         }
     }

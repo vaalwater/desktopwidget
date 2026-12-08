@@ -279,9 +279,15 @@ struct EnvironmentView: View {
                         withAnimation(.easeInOut(duration: 0.18)) { audioExpanded = true }
                     } label: {
                         HStack(spacing: 0) {
-                            Image(systemName: (env.musicPlaying || env.musicBusy) ? "pause.fill" : "music.note")
-                                .font(.system(size: 13, weight: .semibold))
-                                .frame(width: 34, height: 34)
+                            Group {
+                                if env.musicBusy {
+                                    ProgressView().scaleEffect(0.68)
+                                } else {
+                                    Image(systemName: env.musicPlaying ? "pause.fill" : "music.note")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                            }
+                            .frame(width: 34, height: 34)
                             Rectangle()
                                 .fill(Color.white.opacity(0.18))
                                 .frame(width: 0.5, height: 16)
@@ -420,15 +426,28 @@ struct EnvironmentView: View {
             Button {
                 env.toggleMusic()
             } label: {
-                Image(systemName: (env.musicPlaying || env.musicBusy) ? "pause.fill" : "play.fill")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(.black)
-                    .frame(width: 42, height: 42)
-                    .background(.white, in: Circle())
+                ZStack {
+                    Circle()
+                        .fill(.white)
+                        .frame(width: 42, height: 42)
+                    if env.musicBusy {
+                        // 加载中：转圈替代图标，明确“已经收到点击，正在取歌”。
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .tint(.black)
+                    } else {
+                        Image(systemName: env.musicPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 17, weight: .bold))
+                            .foregroundStyle(.black)
+                    }
+                }
             }
+            .disabled(env.musicBusy)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(env.trackTitle.isEmpty ? (env.musicPlaying ? "正在加载…" : "听点什么") : env.trackTitle)
+                Text(env.musicBusy
+                     ? (env.trackTitle.isEmpty ? "正在加载…" : "正在切换…")
+                     : (env.trackTitle.isEmpty ? "听点什么" : env.trackTitle))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
@@ -443,15 +462,17 @@ struct EnvironmentView: View {
             Button { env.prevTrack() } label: {
                 Image(systemName: "backward.fill")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(.white.opacity(env.musicBusy ? 0.35 : 0.9))
                     .frame(width: 28, height: 28)
             }
+            .disabled(env.musicBusy)
             Button { env.nextTrack() } label: {
                 Image(systemName: "forward.fill")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(.white.opacity(env.musicBusy ? 0.35 : 0.9))
                     .frame(width: 28, height: 28)
             }
+            .disabled(env.musicBusy)
             Button { showMusicSettings = true } label: {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 14, weight: .semibold))
@@ -667,6 +688,17 @@ struct MusicSettingsView: View {
                         get: { env.repeatOne },
                         set: { env.setRepeatOne($0) }
                     ))
+                    Toggle(isOn: Binding(
+                        get: { env.musicHiFi },
+                        set: { env.setMusicHiFi($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("高清音质")
+                            Text("192kbps。关闭时 96kbps，更省流量、加载更快；切换在下一首生效。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 } header: {
                     Text("播放")
                 }
@@ -1007,14 +1039,39 @@ struct PeerRow: View {
     }
 }
 
+enum FileSortKind: String, CaseIterable, Identifiable {
+    case time = "时间"
+    case type = "类型"
+    case peer = "接收人"
+    var id: String { rawValue }
+}
+
 struct InboxView: View {
     @EnvironmentObject private var store: TransferStore
     @State private var preview: URL?
+    @State private var sort: FileSortKind = .time
 
     private var jobs: [TransferJob] {
-        store.snapshot.jobs
-            .filter { $0.isDone || ($0.isOutgoing && $0.isFailed) }
-            .sorted { $0.createdAt > $1.createdAt }
+        let list = store.snapshot.jobs
+            .filter { ($0.isDone || ($0.isOutgoing && $0.isFailed)) && !$0.isText }
+        switch sort {
+        case .time:
+            return list.sorted { $0.createdAt > $1.createdAt }
+        case .type:
+            return list.sorted {
+                let a = ($0.fileName as NSString).pathExtension.lowercased()
+                let b = ($1.fileName as NSString).pathExtension.lowercased()
+                if a != b { return a < b }
+                return $0.createdAt > $1.createdAt
+            }
+        case .peer:
+            return list.sorted {
+                if $0.peerName != $1.peerName {
+                    return $0.peerName.localizedStandardCompare($1.peerName) == .orderedAscending
+                }
+                return $0.createdAt > $1.createdAt
+            }
+        }
     }
 
     var body: some View {
@@ -1024,6 +1081,21 @@ struct InboxView: View {
                     .font(.system(size: 34, weight: .bold))
                     .foregroundStyle(.white)
                 Spacer()
+                Menu {
+                    Picker("排序", selection: $sort) {
+                        ForEach(FileSortKind.allCases) { kind in
+                            Text("按\(kind.rawValue)").tag(kind)
+                        }
+                    }
+                } label: {
+                    Label("按\(sort.rawValue)", systemImage: "arrow.up.arrow.down")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+                .padding(.trailing, 8)
                 Button("清空已完成") { store.clearFinished() }
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.white.opacity(0.8))
@@ -1071,6 +1143,16 @@ struct InboxView: View {
                                     .foregroundStyle(.white.opacity(0.55))
                             }
                             Spacer()
+                            Button {
+                                store.setFavorite(job, !job.favorite)
+                            } label: {
+                                Image(systemName: job.favorite ? "star.fill" : "star")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(job.favorite ? Color.yellow : Color.white.opacity(0.45))
+                                    .frame(width: 32, height: 32)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(job.favorite ? "取消收藏" : "收藏")
                             Image(systemName: "chevron.right")
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.35))

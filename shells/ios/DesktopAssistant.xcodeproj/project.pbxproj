@@ -273,7 +273,7 @@
 					"-framework", "CoreFoundation",
 					"-framework", "Foundation",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.vaalwater.desktopassistant;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rongweiwei.docklet;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -317,7 +317,7 @@
 					"-framework", "CoreFoundation",
 					"-framework", "Foundation",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.vaalwater.desktopassistant;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rongweiwei.docklet;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_EMIT_LOC_STRINGS = YES;

@@ -52,9 +52,11 @@ struct TransferJob: Decodable, Identifiable {
     var text: String?
     var createdAt: Int64 = 0
     var updatedAt: Int64 = 0
+    /// 收藏：收藏的消息不会被保留期清理，收藏的文件也不会被物理删除。
+    var favorite: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, direction, state, size, transferred, error, note, kind, text
+        case id, direction, state, size, transferred, error, note, kind, text, favorite
         case peerID = "peer_id"
         case peerName = "peer_name"
         case fileName = "file_name"
@@ -130,6 +132,8 @@ struct TransferSnapshot: Decodable {
     var notifications: [Notice] = []
     var eventSeq: UInt64 = 0
     var error: String?
+    /// 消息保留天数（0 = 永久），默认 90。
+    var retentionDays: UInt32 = 90
 
     enum CodingKeys: String, CodingKey {
         case selfID = "self_id"
@@ -137,6 +141,7 @@ struct TransferSnapshot: Decodable {
         case code, running, peers, jobs, notifications, error
         case receiveDir = "receive_dir"
         case eventSeq = "event_seq"
+        case retentionDays = "retention_days"
     }
 
     init() {}
@@ -153,6 +158,7 @@ struct TransferSnapshot: Decodable {
         notifications = try c.decodeIfPresent([Notice].self, forKey: .notifications) ?? []
         eventSeq = try c.decodeIfPresent(UInt64.self, forKey: .eventSeq) ?? 0
         error = try c.decodeIfPresent(String.self, forKey: .error)
+        retentionDays = try c.decodeIfPresent(UInt32.self, forKey: .retentionDays) ?? 90
     }
 
     func jobs(for peerID: String) -> [TransferJob] {

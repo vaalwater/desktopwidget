@@ -1,4 +1,6 @@
+import AVFoundation
 import Foundation
+import MediaPlayer
 import UIKit
 
 /// 环境页的「大脑」：持有 C 侧 DaShell，把天气、环境音效和 Jamendo 音乐接到 SwiftUI。
@@ -28,17 +30,27 @@ final class EnvEngine: ObservableObject {
     @Published var musicAlert: String?
     /// 刚发起一次播放，等待首个状态回包；用于把 Key 无效等启动失败报给用户。
     private var awaitingPlayback = false
-    static let jamendoTrialLimit = 10
+    static let jamendoTrialLimit = 30
     var musicAvailable: Bool { musicEnabled && musicConfigured }
     var jamendoTrialRemaining: Int { max(0, Self.jamendoTrialLimit - jamendoTrialCalls) }
     var jamendoTrialExhausted: Bool { usingTrialKey && jamendoTrialCalls >= Self.jamendoTrialLimit }
     @Published var ambienceVolume: Double = 0.35
     @Published private(set) var musicPlaying = false
     @Published private(set) var musicBusy = false
+    /// 上一次播放类操作的时刻，用来吞掉连点：连点会重复消费试用次数并重复下发 FFI。
+    private var lastMusicActionAt = Date.distantPast
+    /// 播放/切歌的连点冷却；短于一次加载，但足够挡掉手指的双击三击。
+    private static let musicActionCooldown: TimeInterval = 0.6
+    /// 加载态最短保持到此刻：核心 state 回包里外有几十毫秒空档，不设下限会出现转圈闪一下又消失。
+    private var busyHoldUntil = Date.distantPast
     @Published private(set) var trackTitle = ""
     @Published private(set) var trackArtist = ""
     @Published private(set) var musicError = ""
     @Published var musicVolume: Double = 0.6
+    /// 高清音质：关（默认）走 96kbps，省流量、首播更快；开走 192kbps。
+    @Published private(set) var musicHiFi = UserDefaults.standard.bool(forKey: "daMusicHiFi")
+    /// 已下载曲目占用的字节数，设置页展示用。
+    @Published private(set) var musicCacheBytes: UInt64 = 0
     @Published var musicMood: Int = 0
     @Published var repeatOne = false
     /// 当前景色（0…5），和桌面版共用 `daSceneIndex` 语义。
@@ -153,6 +165,7 @@ final class EnvEngine: ObservableObject {
         guard self.shell == nil else { return }
         self.shell = shell
         attached = true
+        configureNowPlaying()
 
         #if DEBUG
         if let raw = ProcessInfo.processInfo.environment["DA_IOS_SCENE"], let scene = Int(raw) {
@@ -186,10 +199,21 @@ final class EnvEngine: ObservableObject {
         }
         #endif
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
+        schedulePoll(interval: 0.8)
+    }
+
+    /// 轮询节奏随加载态变化：加载中 0.2s 抢首帧，空闲 0.8s 省电。
+    /// 只重建真正需要换挡时的 timer，避免每次 poll 都新建对象。
+    private func schedulePoll(interval: TimeInterval) {
+        if let pollTimer, abs(pollTimer.timeInterval - interval) < 0.01 { return }
+        pollTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.poll() }
         }
-        if let pollTimer { RunLoop.main.add(pollTimer, forMode: .common) }
+        // 音乐状态轮询对几十毫秒的抖动不敏感，给合并窗口省唤醒。
+        timer.tolerance = interval * 0.2
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
     }
 
     private func startWeather() {
@@ -345,8 +369,35 @@ final class EnvEngine: ObservableObject {
         setenv("DA_JAMENDO_CLIENT_ID", activeKey, 1)
         if let shell {
             activeKey.withCString { da_music_set_client_id(shell, $0) }
+            da_music_set_hifi(shell, musicHiFi ? 1 : 0)
         }
         if musicEnabled { musicError = "" }
+    }
+
+    /// 重新统计曲目缓存占用。
+    func refreshMusicCacheSize() {
+        guard let shell else {
+            musicCacheBytes = 0
+            return
+        }
+        musicCacheBytes = da_music_cache_bytes(shell)
+    }
+
+    /// 清空曲目缓存，返回释放的字节数。正在播放的那首不影响。
+    @discardableResult
+    func clearMusicCache() -> UInt64 {
+        guard let shell else { return 0 }
+        let freed = da_music_clear_cache(shell)
+        refreshMusicCacheSize()
+        return freed
+    }
+
+    /// 切换音质档位：写盘并下发给核心，下一首曲目生效。
+    func setMusicHiFi(_ on: Bool) {
+        musicHiFi = on
+        UserDefaults.standard.set(on, forKey: "daMusicHiFi")
+        guard let shell else { return }
+        da_music_set_hifi(shell, on ? 1 : 0)
     }
 
     /// 只有有可用 Key（内置试用或自己的）才能打开；关闭时停止当前音乐并清空曲目文案。
@@ -390,27 +441,71 @@ final class EnvEngine: ObservableObject {
         return true
     }
 
+    /// 连点防抖 + 加载中拒收。加载期间再点不会重复请求 Jamendo，只在本地被吞掉。
+    private func canStartMusicAction() -> Bool {
+        if musicBusy { return false }
+        let now = Date()
+        guard now.timeIntervalSince(lastMusicActionAt) >= Self.musicActionCooldown else { return false }
+        lastMusicActionAt = now
+        return true
+    }
+
+    /// 点击后先本地置忙 + 切快轮询，UI 立刻进“正在加载”，不必等下一次 0.8s 轮询。
+    private func enterMusicLoading() {
+        busyHoldUntil = Date().addingTimeInterval(0.5)
+        if !musicBusy { musicBusy = true }
+        schedulePoll(interval: 0.2)
+    }
+
     func toggleMusic() {
         guard let shell, musicAvailable else { return }
-        if !musicPlaying && !beginJamendoCall() { return }
-        if !musicPlaying && !isMuted && ambienceVolume > 0 {
+        if musicPlaying {
+            // 暂停不吃防抖：随时可停，也不消费试用次数。
+            musicLog("pause by toggle")
+            da_music_play_pause(shell)
+            poll()
+            return
+        }
+        guard !musicBusy else { return }
+        // 暂停态的“继续”同样可能触发网络，按一次播放计；连点只算第一次。
+        guard canStartMusicAction() else { return }
+        if !isMuted && ambienceVolume > 0 {
             // 和桌面版一致：音乐开始后背景音效让位。
             ambienceVolume = 0
             UserDefaults.standard.set(0.0, forKey: "daAmbienceVolume")
             da_shell_set_ambience_volume(shell, 0)
+        }
+        // 先置忙再下发：即使核心要联网换曲，按钮也会立刻变加载态。
+        enterMusicLoading()
+        guard beginJamendoCall() else {
+            musicBusy = false
+            schedulePoll(interval: 0.8)
+            return
         }
         da_music_play_pause(shell)
         poll()
     }
 
     func nextTrack() {
-        guard let shell, beginJamendoCall() else { return }
+        guard let shell, canStartMusicAction() else { return }
+        enterMusicLoading()
+        guard beginJamendoCall() else {
+            musicBusy = false
+            schedulePoll(interval: 0.8)
+            return
+        }
         da_music_next(shell)
         poll()
     }
 
     func prevTrack() {
-        guard let shell, beginJamendoCall() else { return }
+        guard let shell, canStartMusicAction() else { return }
+        enterMusicLoading()
+        guard beginJamendoCall() else {
+            musicBusy = false
+            schedulePoll(interval: 0.8)
+            return
+        }
         da_music_prev(shell)
         poll()
     }
@@ -443,11 +538,13 @@ final class EnvEngine: ObservableObject {
         let playing = da_music_playing(shell)
         // @Published 即使赋同值也会触发整棵 SwiftUI 树重算；轮询先比较再写。
         if musicPlaying != playing { musicPlaying = playing }
-        let busy = state == 1
+        // 核心还没回包时也保持加载态，避免转圈闪断。
+        let busy = state == 1 || Date() < busyHoldUntil
         if musicBusy != busy { musicBusy = busy }
+        schedulePoll(interval: busy ? 0.2 : 0.8)
         #if DEBUG
         if ProcessInfo.processInfo.environment["DA_IOS_MUSIC_LOG"] == "1" {
-            NSLog("DAIOS music state=%u playing=%d title=%@", state, playing ? 1 : 0, trackTitle)
+            NSLog("DAIOS music state=%u playing=%d error=%u title=%@", state, playing ? 1 : 0, da_music_error(shell), trackTitle)
         }
         #endif
 
@@ -462,6 +559,7 @@ final class EnvEngine: ObservableObject {
         let artist = musicString(shell, 2)
         if trackTitle != title { trackTitle = title }
         if trackArtist != artist { trackArtist = artist }
+        syncNowPlaying(shell, title: title, artist: artist, playing: playing)
         let coreError = musicMessage(da_music_error(shell))
         let error = jamendoTrialExhausted
             ? "Jamendo 试用已结束，请在设置里填写自己的 Client ID"
@@ -477,6 +575,54 @@ final class EnvEngine: ObservableObject {
             }
         }
     }
+
+    // MARK: - 锁屏 / 控制中心
+
+    /// 把 Rust 核心的音乐状态接到系统「正在播放」：锁屏卡片 + 远程控制。
+    private func configureNowPlaying() {
+        let bridge = NowPlayingBridge.shared
+        // 先把会话类别设成 .playback（默认 soloAmbient 会在静音键/锁屏时被静音），
+        // 真正的激活推迟到第一次播放，避免打断用户正在听的其它 App。
+        bridge.prepare()
+        bridge.onPlay = { [weak self] in self?.systemResume() }
+        bridge.onPause = { [weak self] in self?.systemPause() }
+        bridge.onToggle = { [weak self] in self?.toggleMusic() }
+        bridge.onNext = { [weak self] in self?.nextTrack() }
+        bridge.onPrevious = { [weak self] in self?.prevTrack() }
+    }
+
+    private func syncNowPlaying(_ shell: OpaquePointer, title: String, artist: String, playing: Bool) {
+        guard !title.isEmpty else {
+            NowPlayingBridge.shared.clear()
+            return
+        }
+        NowPlayingBridge.shared.update(
+            trackID: musicString(shell, 0),
+            title: title,
+            artist: artist,
+            album: musicString(shell, 3),
+            imageURL: musicString(shell, 8),
+            duration: Double(da_music_track_duration(shell)),
+            position: Double(da_music_position(shell)),
+            isPlaying: playing
+        )
+    }
+
+    /// 锁屏点播放：只恢复已加载的曲目，不计入试用次数。
+    private func systemResume() {
+        guard let shell, !musicPlaying, musicAvailable, !isMuted else { return }
+        da_music_play_pause(shell)
+        poll()
+    }
+
+    private func systemPause() {
+        guard let shell, musicPlaying else { return }
+        musicLog("pause by system")
+        da_music_play_pause(shell)
+        poll()
+    }
+
+
 
     private func musicString(_ shell: OpaquePointer, _ field: UInt32) -> String {
         var buffer = [CChar](repeating: 0, count: 512)
@@ -495,4 +641,317 @@ final class EnvEngine: ObservableObject {
         default: return ""
         }
     }
+}
+// MARK: - 系统「正在播放」
+
+/// 把 Rust 核心播放的音乐暴露给系统：锁屏/控制中心卡片与远程控制。
+/// 核心用 miniaudio 直接输出，Swift 这边只负责会话、元数据和命令转发。
+@MainActor
+final class NowPlayingBridge: NSObject {
+    static let shared = NowPlayingBridge()
+
+    var onPlay: (() -> Void)?
+    var onPause: (() -> Void)?
+    var onToggle: (() -> Void)?
+    var onNext: (() -> Void)?
+    var onPrevious: (() -> Void)?
+
+    private var sessionConfigured = false
+    private var trackID = ""
+    private var title = ""
+    private var artist = ""
+    private var album = ""
+    private var imageURL = ""
+    private var duration: Double = 0
+    private var position: Double = 0
+    private var playing = false
+    private var wasPlayingBeforeInterruption = false
+
+    private let artworkCache = NSCache<NSString, UIImage>()
+    private var artworkTask: URLSessionDataTask?
+    private var artworkRequestKey = ""
+
+    private override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleInterruption(_:)),
+            name: AVAudioSession.interruptionNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleMediaServicesReset(_:)),
+            name: AVAudioSession.mediaServicesWereResetNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleDidEnterBackground(_:)),
+            name: UIApplication.didEnterBackgroundNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleDidBecomeActive(_:)),
+            name: UIApplication.didBecomeActiveNotification, object: nil
+        )
+        setupRemoteCommands()
+    }
+
+    // MARK: 会话
+
+    /// 启动时只声明类别，不激活，避免一开 App 就抢占别人的音乐。
+    func prepare() {
+        guard !sessionConfigured else { return }
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+            sessionConfigured = true
+        } catch {
+            NSLog("DAIOS audio session category failed: %@", error.localizedDescription)
+        }
+    }
+
+    func configureSession() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            // 不用 .mixWithOthers：否则系统不会把本 App 当成 Now Playing，锁屏没有卡片，
+            // 且默认 soloAmbient 会在熄屏/静音键时直接静音。
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+            sessionConfigured = true
+        } catch {
+            NSLog("DAIOS audio session configure failed: %@", error.localizedDescription)
+        }
+    }
+
+    private func activateSession() {
+        guard sessionConfigured else {
+            configureSession()
+            return
+        }
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            NSLog("DAIOS audio session activate failed: %@", error.localizedDescription)
+        }
+    }
+
+    // MARK: 元数据
+
+    func update(
+        trackID: String,
+        title: String,
+        artist: String,
+        album: String,
+        imageURL: String,
+        duration: Double,
+        position: Double,
+        isPlaying: Bool
+    ) {
+        if trackID != self.trackID {
+            self.trackID = trackID
+            artworkRequestKey = ""
+        }
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.imageURL = imageURL
+        self.duration = duration
+        self.position = position.isFinite ? max(0, position) : 0
+        if isPlaying && !playing {
+            activateSession()
+        }
+        self.playing = isPlaying
+        publish()
+    }
+
+    func clear() {
+        trackID = ""
+        title = ""
+        artist = ""
+        album = ""
+        imageURL = ""
+        duration = 0
+        position = 0
+        playing = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    private func publish() {
+        guard !title.isEmpty else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: title,
+            MPMediaItemPropertyArtist: artist,
+            MPMediaItemPropertyAlbumTitle: album,
+            MPMediaItemPropertyPlaybackDuration: NSNumber(value: max(0, duration)),
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: NSNumber(value: position),
+            MPNowPlayingInfoPropertyPlaybackRate: NSNumber(value: playing ? 1.0 : 0.0),
+            MPNowPlayingInfoPropertyIsLiveStream: false,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyExternalContentIdentifier: "jamendo:\(trackID)",
+        ]
+        if let artwork = artwork() {
+            info[MPMediaItemPropertyArtwork] = artwork
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
+        logPublishIfNeeded()
+        loadArtworkIfNeeded()
+    }
+
+    private var lastLoggedState = ""
+
+    private func logPublishIfNeeded() {
+        #if DEBUG
+        guard ProcessInfo.processInfo.environment["DA_IOS_MUSIC_LOG"] == "1" else { return }
+        let signature = "\(trackID)|\(playing)|\(Int(position))"
+        guard signature != lastLoggedState else { return }
+        lastLoggedState = signature
+        let session = AVAudioSession.sharedInstance()
+        NSLog(
+            "DAIOS nowplaying title=%@ playing=%d category=%@ opts=%lu info=%d rate=%.2f pos=%.1f",
+            title, playing ? 1 : 0, session.category.rawValue, session.categoryOptions.rawValue,
+            MPNowPlayingInfoCenter.default().nowPlayingInfo == nil ? 0 : 1,
+            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double ?? -1,
+            position
+        )
+        #endif
+    }
+
+    private func artwork() -> MPMediaItemArtwork? {
+        guard let image = artworkCache.object(forKey: trackID as NSString) else { return nil }
+        return MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+    }
+
+    private func loadArtworkIfNeeded() {
+        guard artworkCache.object(forKey: trackID as NSString) == nil,
+              artworkRequestKey != trackID,
+              let url = URL(string: imageURL) else { return }
+        artworkRequestKey = trackID
+        artworkTask?.cancel()
+        artworkTask = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data, let image = UIImage(data: data) else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.artworkCache.setObject(image, forKey: self.trackID as NSString)
+                self.publish()
+            }
+        }
+        artworkTask?.resume()
+    }
+
+    // MARK: 远程控制
+
+    private func setupRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget(self, action: #selector(remotePlay(_:)))
+        center.pauseCommand.addTarget(self, action: #selector(remotePause(_:)))
+        center.togglePlayPauseCommand.addTarget(self, action: #selector(remoteToggle(_:)))
+        center.nextTrackCommand.addTarget(self, action: #selector(remoteNext(_:)))
+        center.previousTrackCommand.addTarget(self, action: #selector(remotePrevious(_:)))
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = true
+        center.previousTrackCommand.isEnabled = true
+        // 核心暂不支持拖动定位，禁用进度拖动，避免锁屏上拖了没反应。
+        center.changePlaybackPositionCommand.isEnabled = false
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+    }
+
+    @objc private func remotePlay(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        onPlay?()
+        return .success
+    }
+
+    @objc private func remotePause(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        onPause?()
+        return .success
+    }
+
+    @objc private func remoteToggle(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        onToggle?()
+        return .success
+    }
+
+    @objc private func remoteNext(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        onNext?()
+        return .success
+    }
+
+    @objc private func remotePrevious(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        onPrevious?()
+        return .success
+    }
+
+    // MARK: 系统事件
+
+    @objc private func handleInterruption(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            musicLog("interruption began while playing=\(playing ? 1 : 0)")
+            wasPlayingBeforeInterruption = playing
+            if playing {
+                playing = false
+                onPause?()
+                publish()
+            }
+        case .ended:
+            let options = AVAudioSession.InterruptionOptions(
+                rawValue: info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            )
+            if wasPlayingBeforeInterruption, options.contains(.shouldResume) {
+                wasPlayingBeforeInterruption = false
+                activateSession()
+                onPlay?()
+            } else {
+                wasPlayingBeforeInterruption = false
+                publish()
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    @objc private func handleRouteChange(_ notification: Notification) {
+        guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        // 拔耳机自动暂停，和系统音乐 App 一致。
+        if reason == .oldDeviceUnavailable, playing {
+            musicLog("route change oldDeviceUnavailable, pausing")
+            playing = false
+            onPause?()
+            publish()
+        }
+    }
+
+    @objc private func handleMediaServicesReset(_ notification: Notification) {
+        sessionConfigured = false
+        configureSession()
+        publish()
+    }
+
+    @objc private func handleDidEnterBackground(_ notification: Notification) {
+        if playing { activateSession() }
+        publish()
+    }
+
+    @objc private func handleDidBecomeActive(_ notification: Notification) {
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+        publish()
+    }
+}
+
+
+/// 只在 DA_IOS_MUSIC_LOG=1 时打印，用来追“谁把音乐停了”。
+/// 放在文件级：EnvEngine 和 NowPlayingBridge 都要用。
+func musicLog(_ message: String) {
+    #if DEBUG
+    guard ProcessInfo.processInfo.environment["DA_IOS_MUSIC_LOG"] == "1" else { return }
+    NSLog("DAIOS %@", message)
+    #endif
 }

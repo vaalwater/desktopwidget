@@ -101,6 +101,33 @@ final class TransferStore: ObservableObject {
         if let session { da_transfer_session_free(session) }
     }
 
+    #if DEBUG
+    /// 布局回归用的假数据，只在 DA_IOS_DEMO=1 时注入。
+    static var demoJobs: [TransferJob] {
+        let now = Int64(Date().timeIntervalSince1970)
+        var a = TransferJob()
+        a.id = "demo-1"; a.peerID = "p1"; a.peerName = "书房的 Mac mini"
+        a.direction = "receive"; a.state = "received"; a.kind = "file"
+        a.fileName = "会议记录.pdf"; a.size = 2_400_000; a.transferred = 2_400_000
+        a.createdAt = now - 3600 * 5; a.updatedAt = a.createdAt; a.favorite = true
+        var b = TransferJob()
+        b.id = "demo-2"; b.peerID = "p2"; b.peerName = "阿伟的手机"
+        b.direction = "send"; b.state = "received"; b.kind = "text"
+        b.text = "文件收到了，谢谢！"; b.createdAt = now - 3600 * 2; b.updatedAt = b.createdAt
+        var c = TransferJob()
+        c.id = "demo-3"; c.peerID = "p2"; c.peerName = "阿伟的手机"
+        c.direction = "receive"; c.state = "received"; c.kind = "file"
+        c.fileName = "海边日落.png"; c.size = 5_100_000; c.transferred = 5_100_000
+        c.createdAt = now - 600; c.updatedAt = c.createdAt
+        var d = TransferJob()
+        d.id = "demo-4"; d.peerID = "p1"; d.peerName = "书房的 Mac mini"
+        d.direction = "receive"; d.state = "received"; d.kind = "file"
+        d.fileName = "assets.zip"; d.size = 88_000_000; d.transferred = 88_000_000
+        d.createdAt = now - 86400 * 3; d.updatedAt = d.createdAt
+        return [a, b, c, d]
+    }
+    #endif
+
     func refresh() {
         guard let session else { return }
         var buffer = [CChar](repeating: 0, count: 256 * 1024)
@@ -117,6 +144,9 @@ final class TransferStore: ObservableObject {
             snapshot = decoded
             lastError = decoded.error
             #if DEBUG
+            if ProcessInfo.processInfo.environment["DA_IOS_DEMO"] == "1" {
+                snapshot.jobs = Self.demoJobs + decoded.jobs
+            }
             if ProcessInfo.processInfo.environment["DA_IOS_LOG_CODE"] == "1" {
                 NSLog("DAIOS code=%@ port_running=%d", decoded.code, decoded.running ? 1 : 0)
             }
@@ -264,6 +294,32 @@ final class TransferStore: ObservableObject {
         guard let session else { return }
         _ = da_transfer_session_clear_finished(session)
         refresh()
+    }
+
+    // MARK: - 收藏与保留期
+
+    /// 收藏 / 取消收藏单条消息。收藏的文件不会被保留期清理。
+    func setFavorite(_ job: TransferJob, _ on: Bool) {
+        guard let session else { return }
+        _ = job.id.withCString { da_transfer_session_set_favorite(session, $0, on ? 1 : 0) }
+        refresh()
+    }
+
+    /// 消息保留天数，0 = 永久。
+    func setRetention(days: UInt32) {
+        guard let session else { return }
+        _ = da_transfer_session_set_retention(session, days)
+        refresh()
+    }
+
+    /// 清理 N 天前的消息；返回 (消息条数, 物理删除的文件数)。
+    @discardableResult
+    func prune(days: UInt32) -> (Int, Int) {
+        guard let session else { return (0, 0) }
+        var files: UInt32 = 0
+        let msgs = da_transfer_session_prune(session, days, &files)
+        refresh()
+        return (Int(max(0, msgs)), Int(files))
     }
 
     func cancel(_ job: TransferJob) {

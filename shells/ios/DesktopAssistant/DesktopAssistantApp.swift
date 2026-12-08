@@ -6,6 +6,8 @@ struct DesktopAssistantApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        // 锁屏播放需要 .playback 会话；只设类别，首次播放时才激活。
+        NowPlayingBridge.shared.prepare()
         // Jamendo 的 client id 由 Info.plist 注入，Rust 侧从环境变量读取。
         if let id = Bundle.main.object(forInfoDictionaryKey: "DAJamendoClientID") as? String, !id.isEmpty {
             setenv("DA_JAMENDO_CLIENT_ID", id, 1)

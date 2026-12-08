@@ -71,6 +71,15 @@ struct SceneShellView: UIViewRepresentable {
         private var shell: OpaquePointer?
         private var link: CADisplayLink?
         private var lastTimestamp: CFTimeInterval = 0
+        /// 期望帧率：平时 30，点/拖宠物时短暂 60。
+        private var desiredFps: Float = 30
+        /// 热节流或低电量：整机已经在省电，场景也要跟着降。
+        private var constrained = false
+        /// 性能优先：整机不算吃紧，但用户主动要求省电时也走同一条降级路径。
+        private var perfMode = PerfMode.isOn
+        /// 严重热节流（.critical）：压到 20fps，普通节流 24。
+        private var critical = false
+        private var powerObservers: [NSObjectProtocol] = []
         private var stageBottom: CGFloat = 0
         private var draggingPet = false
 
@@ -131,7 +140,8 @@ struct SceneShellView: UIViewRepresentable {
 
             let link = CADisplayLink(target: self, selector: #selector(step(_:)))
             // 云层/宠物都是慢动作，环境页默认 30fps；拖动/点击动作短暂升 60。
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 30)
+            // 下限给到 15：热节流时系统可以继续往下压，而不是硬撑 30。
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 60, preferred: 30)
             link.add(to: .main, forMode: .common)
             link.isPaused = !EnvEngine.shared.sceneActive
             self.link = link
@@ -140,12 +150,88 @@ struct SceneShellView: UIViewRepresentable {
                 self.link?.isPaused = !active
                 if active { self.lastTimestamp = 0 }
             }
+            watchPowerState()
+            powerObservers.append(
+                NotificationCenter.default.addObserver(
+                    forName: PerfMode.didChange, object: nil, queue: .main
+                ) { [weak self] _ in self?.applyPerfMode() }
+            )
+            if perfMode { applyPerfModeToCore() }
+        }
+
+        /// 拨动「性能优先」：立即改帧率、shader 档位和宠物，不用重启 App。
+        private func applyPerfMode() {
+            perfMode = PerfMode.isOn
+            applyPerfModeToCore()
+            refreshPowerState()
+            NSLog("DAIOS 性能优先 %@", perfMode ? "开" : "关")
+        }
+
+        private func applyPerfModeToCore() {
+            guard let shell else { return }
+            // 宠物藏在 core 里画，只有 da_pet_hide/show 能真正让它停渲染。
+            if perfMode { da_pet_hide(shell) } else { da_pet_show(shell) }
+        }
+
+        /// 热节流 / 低电量联动：系统已经在省电时，场景降帧 + 让 shader 走省电档
+        /// （云层少两个 octave、粒子减到六成）。不做这件事的话，手机烫起来只能靠
+        /// 系统强杀帧率，视觉上就是突然一顿一顿。
+        private func watchPowerState() {
+            let center = NotificationCenter.default
+            powerObservers.append(
+                center.addObserver(
+                    forName: ProcessInfo.thermalStateDidChangeNotification,
+                    object: nil, queue: .main
+                ) { [weak self] _ in self?.refreshPowerState() }
+            )
+            powerObservers.append(
+                center.addObserver(
+                    forName: .NSProcessInfoPowerStateDidChange,
+                    object: nil, queue: .main
+                ) { [weak self] _ in self?.refreshPowerState() }
+            )
+            refreshPowerState()
+        }
+
+        private func refreshPowerState() {
+            let info = ProcessInfo.processInfo
+            let nowCritical = info.thermalState == .critical
+            var nowConstrained = info.isLowPowerModeEnabled
+                || info.thermalState == .serious
+                || nowCritical
+                || perfMode
+            #if DEBUG
+            // 模拟器上没法真的让手机发烫，留个强制开关做视觉回归（对应 macOS 的 DA_LOWPOWER）。
+            if let forced = ProcessInfo.processInfo.environment["DA_IOS_LOWPOWER"] {
+                nowConstrained = forced == "1"
+            }
+            #endif
+            critical = nowCritical
+            if nowConstrained != constrained {
+                constrained = nowConstrained
+                if let shell { da_shell_set_low_power(shell, nowConstrained) }
+                NSLog("DAIOS 省电档 %@（thermal=%d lowPower=%d）",
+                      nowConstrained ? "开" : "关",
+                      info.thermalState.rawValue,
+                      info.isLowPowerModeEnabled ? 1 : 0)
+            }
+            applyFrameRate()
+        }
+
+        /// 真正改 CADisplayLink 的档位：期望值受省电档上限压制。
+        private func applyFrameRate() {
+            // 性能优先：压到 15fps；热节流继续叠加（取更严的那一档）。
+            let perfCap: Float = 15
+            let cap: Float = perfMode ? perfCap : (constrained ? (critical ? 20 : 24) : 60)
+            let preferred = min(desiredFps, cap)
+            link?.preferredFrameRateRange = CAFrameRateRange(
+                minimum: 15, maximum: 60, preferred: min(max(preferred, 15), 60)
+            )
         }
 
         private func setFps(_ fps: Float) {
-            link?.preferredFrameRateRange = CAFrameRateRange(
-                minimum: 30, maximum: 60, preferred: fps
-            )
+            desiredFps = fps
+            applyFrameRate()
         }
 
         /// SwiftUI 左上原点 → core 舞台坐标（左下原点，减去底栏高度），并限制在可拖范围内。
@@ -188,7 +274,31 @@ struct SceneShellView: UIViewRepresentable {
         func stop() {
             link?.invalidate()
             link = nil
+            powerObservers.forEach { NotificationCenter.default.removeObserver($0) }
+            powerObservers.removeAll()
             EnvEngine.shared.onSceneActiveChange = nil
         }
+    }
+}
+
+/// 通用设置里的「性能优先」：关宠物、帧率降到 15fps、shader 走省电档。
+/// 和 macOS 用同一个 UserDefaults 键，默认关闭。
+enum PerfMode {
+    static let key = "da.perfMode"
+    static let didChange = Notification.Name("da.perfModeChanged")
+
+    static var isOn: Bool {
+        #if DEBUG
+        // 模拟器上没法点开关时用来做回归：`DA_IOS_PERF=1|0`。
+        if let forced = ProcessInfo.processInfo.environment["DA_IOS_PERF"] {
+            return forced == "1"
+        }
+        #endif
+        return UserDefaults.standard.bool(forKey: key)
+    }
+
+    static func set(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: key)
+        NotificationCenter.default.post(name: didChange, object: nil)
     }
 }

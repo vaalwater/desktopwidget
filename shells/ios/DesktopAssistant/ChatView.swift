@@ -239,7 +239,8 @@ struct ChatView: View {
                             job: job,
                             thumbnail: thumbnail(for: job),
                             onOpen: { open(job) },
-                            onRetry: { retry(job) }
+                            onRetry: { retry(job) },
+                            onFavorite: { store.setFavorite(job, !job.favorite) }
                         )
                     }
 

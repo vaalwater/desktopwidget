@@ -3,7 +3,7 @@ import Security
 
 /// 设备口令存 Keychain：添加过一次后，发送时直接取，不再每次输入。
 enum PeerCodeStore {
-    private static let service = "com.vaalwater.desktopassistant.peer-code"
+    private static let service = "com.rongweiwei.docklet.peer-code"
 
     private static func query(_ peerID: String) -> [String: Any] {
         [

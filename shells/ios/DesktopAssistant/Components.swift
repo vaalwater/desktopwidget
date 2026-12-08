@@ -179,6 +179,7 @@ struct MessageRow: View {
     var thumbnail: UIImage?
     var onOpen: (() -> Void)?
     var onRetry: (() -> Void)?
+    var onFavorite: (() -> Void)?
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 7) {
@@ -203,6 +204,16 @@ struct MessageRow: View {
                     if let err = job.error, !err.isEmpty {
                         Text("· \(err)").lineLimit(1)
                     }
+                    // 收藏：收藏的消息不会被保留期清理，收藏的文件也不会被删除。
+                    Button {
+                        onFavorite?()
+                    } label: {
+                        Image(systemName: job.favorite ? "star.fill" : "star")
+                            .font(.system(size: 11))
+                            .foregroundStyle(job.favorite ? Color.yellow : Color.secondary.opacity(0.6))
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(job.favorite ? "取消收藏" : "收藏")
                 }
                 .font(.system(size: 10))
                 .foregroundStyle(job.isFailed ? Color.red.opacity(0.85) : Color.secondary.opacity(0.75))
