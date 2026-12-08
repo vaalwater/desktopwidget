@@ -48,6 +48,8 @@ void da_shell_set_wind(DaShell *shell, float ms);
 void da_shell_set_weather_code(DaShell *shell, uint32_t code, float wind_kmh);
 void da_shell_clear_weather(DaShell *shell);
 void da_shell_set_paused(DaShell *shell, bool paused);
+/// 省电档：热节流/低电量时置 true，shader 降云层 octave、粒子减到六成。
+void da_shell_set_low_power(DaShell *shell, bool on);
 /// 景色：0 山地湖 1 沙漠 2 海洋 3 小岛 4 乡村 5 城市。
 void da_shell_set_scene(DaShell *shell, uint32_t scene);
 
@@ -114,8 +116,13 @@ uint32_t da_music_state(DaShell *shell);
 uint32_t da_music_error(DaShell *shell);
 bool da_music_playing(DaShell *shell);
 void da_music_set_client_id(DaShell *shell, const char *client_id);
+void da_music_set_hifi(DaShell *shell, int on);
+uint64_t da_music_cache_bytes(DaShell *shell);
+uint64_t da_music_clear_cache(DaShell *shell);
 bool da_music_has_client_id(DaShell *shell);
 uint32_t da_music_track_duration(DaShell *shell);
+/// 当前曲目播放位置（秒）；无曲目时为 0。
+float da_music_position(DaShell *shell);
 /// 曲目字段写入 out（含结尾 0），成功返回 0。
 int32_t da_music_track_string(DaShell *shell, uint32_t field, char *out, size_t cap);
 
@@ -166,6 +173,8 @@ void da_pet_hover(DaShell *shell, int32_t on);
 void da_pet_go_home(DaShell *shell);
 /// 「藏起来 1 小时」。
 void da_pet_hide(DaShell *shell);
+/// 取消藏起来，让宠物回到场（性能优先模式关闭时用）。
+void da_pet_show(DaShell *shell);
 /// 右键「换一只」。
 void da_pet_cycle_kind(DaShell *shell);
 /// 桌面宠物 bbox（屏幕 pt，写入 x y w h）；不可见返回 0。
@@ -211,12 +220,26 @@ int32_t da_transfer_send_text(DaShell *shell, const char *peer_id_hex, const cha
                               const char *code, const char *note);
 /// 刷新连接口令，返回数字（1..10000），0 = 失败。
 uint32_t da_transfer_refresh_code(DaShell *shell);
+/// 口令验证并添加设备：0 成功 / 1 口令错误 / 2 连接失败 / -1 参数错。
+int32_t da_transfer_verify_peer(DaShell *shell, const char *peer_id_hex,
+                                const char *code, const char *group);
+/// 立即广播一次在线心跳。0 成功 / -1 失败。
+int32_t da_transfer_announce(DaShell *shell);
 /// 取消未完成任务。
 int32_t da_transfer_cancel(DaShell *shell, const char *job_id_hex);
 /// 清掉已完成 / 失败 / 取消的任务。
 int32_t da_transfer_clear_finished(DaShell *shell);
 /// 自定义接收文件夹：0 成功，-1 参数错，-2 不可写/创建失败。
 int32_t da_transfer_set_receive_dir(DaShell *shell, const char *path);
+
+/* 收藏 / 取消收藏单条消息（ABI v16）。 */
+int32_t da_transfer_set_favorite(DaShell *shell, const char *job_id_hex, int32_t favorite);
+
+/* 消息保留天数。0 = 永久保留。 */
+int32_t da_transfer_set_retention(DaShell *shell, uint32_t days);
+
+/* 清理 N 天前的消息；返回删掉的消息条数，removed_files 回传物理删除的文件数（可为 NULL）。 */
+int32_t da_transfer_prune(DaShell *shell, uint32_t days, uint32_t *removed_files);
 
 /* ---- 移动端会话（ABI v11 起；iOS 壳使用） ---- */
 DaTransferSession *da_transfer_session_new(void);
@@ -240,6 +263,11 @@ int32_t da_transfer_session_announce(DaTransferSession *session);
 uint32_t da_transfer_session_refresh_code(DaTransferSession *session);
 int32_t da_transfer_session_cancel(DaTransferSession *session, const char *job_id_hex);
 int32_t da_transfer_session_clear_finished(DaTransferSession *session);
+
+/* 消息收藏与保留期（ABI v16，iOS 会话版）。 */
+int32_t da_transfer_session_set_favorite(DaTransferSession *session, const char *job_id_hex, int32_t favorite);
+int32_t da_transfer_session_set_retention(DaTransferSession *session, uint32_t days);
+int32_t da_transfer_session_prune(DaTransferSession *session, uint32_t days, uint32_t *removed_files);
 int32_t da_transfer_session_set_receive_dir(DaTransferSession *session, const char *path);
 
 #ifdef __cplusplus

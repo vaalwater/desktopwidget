@@ -977,7 +977,11 @@ final class RadarImageView: NSView {
             withTimeInterval: 1.0 / 30.0,
             repeats: true
         ) { [weak self] _ in self?.tick() }
-        if let animationTimer { RunLoop.main.add(animationTimer, forMode: .common) }
+        if let animationTimer {
+            // 交叉淡入淡出对 1~2 帧的抖动完全不敏感，给个合并窗口省唤醒。
+            animationTimer.tolerance = 0.01
+            RunLoop.main.add(animationTimer, forMode: .common)
+        }
     }
 
     func pause() {
@@ -1168,7 +1172,11 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
             refreshTimer = Timer.scheduledTimer(withTimeInterval: 5 * 60, repeats: true) { [weak self] _ in
                 self?.reloadRadar()
             }
-            if let refreshTimer { RunLoop.main.add(refreshTimer, forMode: .common) }
+            if let refreshTimer {
+                // 5 分钟一次的网络刷新，晚个半分钟无所谓。
+                refreshTimer.tolerance = 30
+                RunLoop.main.add(refreshTimer, forMode: .common)
+            }
         }
     }
 

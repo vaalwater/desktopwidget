@@ -30,7 +30,7 @@ enum RecordingStorage {
     static var directory: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = caches.appendingPathComponent("桌面小助理录屏", isDirectory: true)
+        let dir = caches.appendingPathComponent("仔坞Docklet录屏", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -602,6 +602,8 @@ final class RecordingFrameHUD {
             self.view?.elapsed = self.elapsed
             self.view?.blinkOn.toggle()
         }
+        // 计时显示与光标闪烁，晚几十毫秒完全看不出来。
+        timer.tolerance = 0.08
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         v.elapsed = 0
@@ -1584,7 +1586,7 @@ final class ScreenRecorderController {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "需要「屏幕录制」权限"
-        alert.informativeText = "录屏需要屏幕录制权限。请在「系统设置 → 隐私与安全性 → 屏幕录制」里勾选「桌面小助理」，然后重新启动 App。"
+        alert.informativeText = "录屏需要屏幕录制权限。请在「系统设置 → 隐私与安全性 → 屏幕录制」里勾选「仔坞Docklet」，然后重新启动 App。"
         alert.alertStyle = .warning
         alert.addButton(withTitle: "打开系统设置")
         alert.addButton(withTitle: "稍后")

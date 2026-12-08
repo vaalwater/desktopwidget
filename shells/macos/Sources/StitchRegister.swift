@@ -49,9 +49,16 @@ enum StitchRegister {
     /// 最后一次成功匹配的三项分数（排查"为什么置信度低"用）
     static var lastScore: (gradient: Double, holdout: Double, luma: Double, lumaHold: Double, overlap: Double)?
 
-    /// 上一次失败的诊断（单线程使用，抓帧都在主线程）
+    /// 上一次失败的诊断。**只在主线程写**：后台（鬼影实时探测）走 `matchValue`，
+    /// 它把诊断装进返回值，不碰这两个 static。
     static var lastFailure: (reason: Failure, score: Double, holdout: Double, luma: Double, d: CGPoint)?
         = nil
+
+    /// 一次匹配的诊断结果（纯值，可在后台线程传递）
+    struct Notes {
+        var failure: (reason: Failure, score: Double, holdout: Double, luma: Double, d: CGPoint)?
+        var score: (gradient: Double, holdout: Double, luma: Double, lumaHold: Double, overlap: Double)?
+    }
 
     enum Prior {
         /// 已知得很准（只有相机在动）
@@ -97,49 +104,69 @@ enum StitchRegister {
     }
 
     static func match(previous: CGImage, current: CGImage, prior: Prior) -> StitchMatch? {
+        let (match, notes) = matchValue(previous: previous, current: current, prior: prior)
+        lastScore = notes.score
+        lastFailure = notes.failure
+        return match
+    }
+
+    /// 纯函数版本：不读写任何 static，可以放心在后台线程跑（鬼影实时探测用）。
+    static func matchValue(
+        previous: CGImage, current: CGImage, prior: Prior
+    ) -> (match: StitchMatch?, notes: Notes) {
         // 框坐标是小数，两次裁切可能差 1px；按公共尺寸对齐再比
         let width = min(previous.width, current.width)
         let height = min(previous.height, current.height)
-        guard width >= 32, height >= 32 else { return nil }
+        guard width >= 32, height >= 32 else {
+            return (nil, Notes(failure: (.sizeMismatch, 0, 0, 0, .zero), score: nil))
+        }
         let prevImage = (previous.width == width && previous.height == height)
             ? previous : previous.cropping(to: CGRect(x: 0, y: 0, width: width, height: height))
         let curImage = (current.width == width && current.height == height)
             ? current : current.cropping(to: CGRect(x: 0, y: 0, width: width, height: height))
         guard let prevImage, let curImage else {
-            lastFailure = (.sizeMismatch, 0, 0, 0, .zero)
-            return nil
+            return (nil, Notes(failure: (.sizeMismatch, 0, 0, 0, .zero), score: nil))
         }
-        lastFailure = nil
-        if let match = matchAligned(previous: prevImage, current: curImage, prior: prior) {
-            return match
+        let first = matchAligned(previous: prevImage, current: curImage, prior: prior)
+        if let match = first.match {
+            return (match, first.notes)
         }
         // 先验救不回来就放开重打一次：抓帧时的真实位移未必等于鼠标位移
         // （滚轮、滚动条、惯性滑动都不产生 leftMouseDragged），死守先验会把
         // 正确解挤到搜索窗之外，表现就是"明明对齐了却报没对上"。
+        var notes = first.notes
         if prior.point != nil {
-            let kept = lastFailure
-            if let match = matchAligned(previous: prevImage, current: curImage, prior: .none) {
-                return match
+            let kept = first.notes.failure
+            let second = matchAligned(previous: prevImage, current: curImage, prior: .none)
+            if let match = second.match {
+                return (match, second.notes)
             }
-            if let kept, let now = lastFailure, max(kept.score, kept.luma) >= max(now.score, now.luma) {
-                lastFailure = kept
+            if let kept, let now = second.notes.failure,
+               max(kept.score, kept.luma) >= max(now.score, now.luma) {
+                notes.failure = kept
+            } else if let now = second.notes.failure {
+                notes.failure = now
             }
+            notes.score = second.notes.score ?? notes.score
         }
-        return nil
+        return (nil, notes)
     }
 
-    private static func matchAligned(previous: CGImage, current: CGImage, prior: Prior) -> StitchMatch? {
+    private static func matchAligned(
+        previous: CGImage, current: CGImage, prior: Prior
+    ) -> (match: StitchMatch?, notes: Notes) {
+        var notes = Notes(failure: nil, score: nil)
         let width = previous.width, height = previous.height
         let maxDim = max(width, height)
-        guard maxDim >= 32 else { return nil }
+        guard maxDim >= 32 else { return (nil, notes) }
 
         let coarseScale = max(1, Int((Double(maxDim) / 320).rounded(.down)))
         let refineScale = max(1, coarseScale / 2)
 
         guard let prevCoarse = Plane(image: previous, scale: coarseScale),
-              let curCoarse = Plane(image: current, scale: coarseScale) else { return nil }
+              let curCoarse = Plane(image: current, scale: coarseScale) else { return (nil, notes) }
         guard let prevFine = Plane(image: previous, scale: refineScale, gradient: true),
-              let curFine = Plane(image: current, scale: refineScale, gradient: true) else { return nil }
+              let curFine = Plane(image: current, scale: refineScale, gradient: true) else { return (nil, notes) }
         // 亮度平面做交叉验证：梯度只看边缘强弱，碰到周期性网格（表格、代码行）
         // 会把错位也对得很像；亮度还能认出像素级的细纹理差异。
         let prevLuma = Plane(image: previous, scale: refineScale)
@@ -160,7 +187,7 @@ enum StitchRegister {
                 candidates.insert(guess, at: 0)
             }
         }
-        guard !candidates.isEmpty else { return nil }
+        guard !candidates.isEmpty else { return (nil, notes) }
         candidates = Array(candidates.prefix(4))
 
         let ratio = Double(coarseScale) / Double(refineScale)
@@ -172,9 +199,9 @@ enum StitchRegister {
         let coarseRadius = min(24, max(2, Int(prior.tolerance / CGFloat(coarseScale)) + 3))
 
         func note(_ reason: Failure, _ score: Double, _ holdout: Double, _ luma: Double, _ d: CGPoint) {
-            let best = lastFailure
+            let best = notes.failure
             if best == nil || max(score, luma) > max(best!.score, best!.luma) {
-                lastFailure = (reason, score, holdout, luma, d)
+                notes.failure = (reason, score, holdout, luma, d)
             }
         }
 
@@ -228,7 +255,7 @@ enum StitchRegister {
             let evidence = structureRatio(
                 prevFine, dx: fineBest.x, dy: fineBest.y, threshold: 0.12
             )
-            lastScore = (
+            notes.score = (
                 fineBest.score, holdout, lumaScore ?? -1, lumaHold ?? -1, Double(overlap)
             )
             var blended = lumaScore.map { fineBest.score * 0.4 + holdout * 0.25 + $0 * 0.35 }
@@ -283,16 +310,16 @@ enum StitchRegister {
         }
 
         guard let drift = prior.drift else {
-            return results.max(by: { $0.confidence < $1.confidence })
+            return (results.max(by: { $0.confidence < $1.confidence }), notes)
         }
         // 方向只做"同分时的取舍"：和鬼影同向的候选加一点点分，
         // 分数本身差得多时完全不影响结果
         func directionalScore(_ m: StitchMatch) -> Double {
             m.dx * Double(drift.x) + m.dy * Double(drift.y) > 0 ? 0.05 : -0.05
         }
-        return results.max {
+        return (results.max {
             ($0.confidence + directionalScore($0)) < ($1.confidence + directionalScore($1))
-        }
+        }, notes)
     }
 
     /// 1/160 分辨率（步长 2）全范围 NCC 扫描，只用来给精层提供起点。

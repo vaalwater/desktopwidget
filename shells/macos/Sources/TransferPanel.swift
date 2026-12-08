@@ -1,4 +1,4 @@
-// 文件传输面板：IM 形态（DESIGN §8.9.7）。
+// 网上邻居面板：IM 形态（DESIGN §8.9.7）。
 //
 // 左侧会话列表（设备），右侧消息流；文件以气泡形式出现。
 // 本机口令、对方口令、接收文件夹统一收进左下角「通用设置」菜单。
@@ -10,6 +10,7 @@ private struct Conversation {
     var name: String
     var platform: String
     var status: String
+    var trusted: Bool
     var lastText: String
     var lastAt: Int
 }
@@ -47,8 +48,9 @@ private final class ConversationCell: NSTableCellView {
     func configure(_ c: Conversation) {
         nameLabel.stringValue = c.name
         let state = c.status == "online" ? "在线" : (c.status == "busy" ? "传输中" : "离线")
+        let verify = c.trusted ? state : "未验证 · \(state)"
         let preview = c.lastText.isEmpty ? "暂无传输" : c.lastText
-        detailLabel.stringValue = "\(state) · \(preview)"
+        detailLabel.stringValue = "\(verify) · \(preview)"
         switch c.status {
         case "online": dot.layer?.backgroundColor = NSColor.systemGreen.cgColor
         case "busy": dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
@@ -70,6 +72,23 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var textButton: NSButton!
     private var fileButton: NSButton!
     private var pendingFile: URL?
+    private var chatViews: [NSView] = []
+    private var filesButton: NSButton!
+    private var filesPane: NSView!
+    private var filesTable: NSTableView!
+    private var filesScroll: NSScrollView!
+    private var filesEmpty: NSTextField!
+    private var sortControl: NSSegmentedControl!
+    private var showingFiles = false
+    /// 程序化选中会话（恢复选中、刷新后重排）不应被当成用户点击，
+    /// 否则每次刷新都会把文件页弹回会话页，看起来像在两张页面之间来回跳。
+    private var syncingSelection = false
+    /// `DA_DEMO_FILES=1` 只在启动后自动翻一次文件页，避免和用户操作打架。
+    private var didAutoOpenFiles = false
+    private var fileSort: FileSort = .time
+    private var retentionDays: UInt32 = 90
+    /// 通用设置里"删除 N 天前"操作完成后给用户看的统计。
+    private var lastPruneNote = ""
 
     private var peers: [[String: Any]] = []
     private var jobs: [[String: Any]] = []
@@ -117,7 +136,7 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             backing: .buffered,
             defer: false
         )
-        panel.title = "桌面小助理 · 文件传输"
+        panel.title = "仔坞Docklet · 网上邻居"
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.delegate = self
@@ -133,7 +152,7 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         sidebar.state = .active
         content.addSubview(sidebar)
 
-        let title = NSTextField(labelWithString: "文件传输")
+        let title = NSTextField(labelWithString: "网上邻居")
         title.frame = NSRect(x: 16, y: 580, width: 188, height: 24)
         title.font = NSFont.systemFont(ofSize: 17, weight: .semibold)
         sidebar.addSubview(title)
@@ -143,6 +162,14 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         subtitle.font = NSFont.systemFont(ofSize: 10.5)
         subtitle.textColor = .secondaryLabelColor
         sidebar.addSubview(subtitle)
+
+        let addButton = NSButton(title: "添加", target: self, action: #selector(addPeer))
+        addButton.bezelStyle = .rounded
+        addButton.frame = NSRect(x: 12, y: 524, width: 196, height: 28)
+        addButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "添加")
+        addButton.imagePosition = .imageLeading
+        addButton.toolTip = "用口令验证并添加附近设备"
+        sidebar.addSubview(addButton)
 
         conversationTable = NSTableView()
         conversationTable.rowHeight = 56
@@ -156,13 +183,21 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         col.width = 204
         conversationTable.addTableColumn(col)
 
-        let scroll = NSScrollView(frame: NSRect(x: 8, y: 58, width: 204, height: 496))
+        let scroll = NSScrollView(frame: NSRect(x: 8, y: 88, width: 204, height: 428))
         scroll.documentView = conversationTable
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         sidebar.addSubview(scroll)
+
+        filesButton = NSButton(title: "文件", target: self, action: #selector(toggleFiles(_:)))
+        filesButton.bezelStyle = .rounded
+        filesButton.frame = NSRect(x: 12, y: 52, width: 196, height: 28)
+        filesButton.image = NSImage(systemSymbolName: "folder", accessibilityDescription: "文件")
+        filesButton.imagePosition = .imageLeading
+        filesButton.toolTip = "查看所有传过的文件"
+        sidebar.addSubview(filesButton)
 
         let generalButton = NSButton(title: "通用设置", target: self, action: #selector(showGeneralMenu(_:)))
         generalButton.bezelStyle = .rounded
@@ -243,7 +278,178 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         hint.font = NSFont.systemFont(ofSize: 10)
         hint.textColor = .tertiaryLabelColor
         composer.addSubview(hint)
+
+        chatViews = [chatTitle, chatStatus, sep, messagesScroll, emptyLabel, composer]
+
+        buildFilesPane(content: content)
     }
+
+    /// 文件页：和会话页共用右侧区域，靠显示/隐藏切换。
+    private func buildFilesPane(content: NSView) {
+        let pane = NSView(frame: NSRect(x: 232, y: 0, width: 512, height: 620))
+        pane.isHidden = true
+        content.addSubview(pane)
+        filesPane = pane
+
+        let title = NSTextField(labelWithString: "文件")
+        title.frame = NSRect(x: 12, y: 580, width: 200, height: 22)
+        title.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        pane.addSubview(title)
+
+        let sub = NSTextField(labelWithString: "传过的所有文件；收藏的不会被清理")
+        sub.frame = NSRect(x: 12, y: 560, width: 420, height: 17)
+        sub.font = NSFont.systemFont(ofSize: 11)
+        sub.textColor = .secondaryLabelColor
+        pane.addSubview(sub)
+
+        sortControl = NSSegmentedControl(
+            labels: ["时间", "类型", "接收人"], trackingMode: .selectOne,
+            target: self, action: #selector(sortChanged(_:))
+        )
+        sortControl.frame = NSRect(x: 300, y: 558, width: 200, height: 22)
+        sortControl.selectedSegment = 0
+        sortControl.controlSize = .small
+        pane.addSubview(sortControl)
+
+        let sep2 = NSBox(frame: NSRect(x: 0, y: 548, width: 512, height: 1))
+        sep2.boxType = .separator
+        pane.addSubview(sep2)
+
+        filesTable = NSTableView(frame: NSRect(x: 0, y: 0, width: 512, height: 0))
+        filesTable.rowHeight = 34
+        // 不让表格按宽度拉伸列：否则最后一列（收藏）会被推到可视区外面。
+        filesTable.columnAutoresizingStyle = .noColumnAutoresizing
+        filesTable.intercellSpacing = NSSize(width: 2, height: 2)
+        filesTable.headerView = nil
+        filesTable.usesAlternatingRowBackgroundColors = false
+        filesTable.selectionHighlightStyle = .regular
+        filesTable.allowsEmptySelection = true
+        filesTable.target = self
+        filesTable.doubleAction = #selector(revealSelectedFile)
+        filesTable.delegate = self
+        filesTable.dataSource = self
+        for (id, w, align) in [
+            ("fname", 170.0, NSTextAlignment.left),
+            ("ftype", 45.0, NSTextAlignment.left),
+            ("fpeer", 120.0, NSTextAlignment.left),
+            ("ftime", 90.0, NSTextAlignment.right),
+            ("ffav", 36.0, NSTextAlignment.center),
+        ] {
+            let c = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
+            c.width = w
+            c.headerCell.alignment = align
+            filesTable.addTableColumn(c)
+        }
+
+        filesScroll = NSScrollView(frame: NSRect(x: 0, y: 8, width: 512, height: 532))
+        filesScroll.documentView = filesTable
+        filesScroll.hasVerticalScroller = true
+        filesScroll.scrollerStyle = .overlay
+        filesScroll.autohidesScrollers = true
+        filesScroll.drawsBackground = false
+        pane.addSubview(filesScroll)
+
+        filesEmpty = NSTextField(labelWithString: "还没有传过文件")
+        filesEmpty.frame = NSRect(x: 52, y: 260, width: 408, height: 20)
+        filesEmpty.alignment = .center
+        filesEmpty.font = NSFont.systemFont(ofSize: 12)
+        filesEmpty.textColor = .tertiaryLabelColor
+        pane.addSubview(filesEmpty)
+    }
+
+    // MARK: - 会话 / 文件 切换
+
+    private enum FileSort: Int {
+        case time = 0, type = 1, peer = 2
+    }
+
+    @objc private func toggleFiles(_ sender: Any?) {
+        setShowingFiles(!showingFiles)
+    }
+
+    private func setShowingFiles(_ on: Bool) {
+        guard on != showingFiles else { return }
+        showingFiles = on
+        for v in chatViews { v.isHidden = on }
+        filesPane.isHidden = !on
+        filesButton.title = on ? "返回会话" : "文件"
+        filesButton.image = NSImage(
+            systemSymbolName: on ? "bubble.left.and.bubble.right" : "folder",
+            accessibilityDescription: nil
+        )
+        if on {
+            rebuildFiles(force: true)
+        } else {
+            rebuildMessages(force: true)
+        }
+    }
+
+    /// 文件页数据：只取文件类任务，按当前排序方式排。
+    private func sortedFiles() -> [[String: Any]] {
+        let files = jobs.filter { ($0["kind"] as? String) != "text" }
+        func at(_ j: [String: Any]) -> Int {
+            (j["updated_at"] as? NSNumber)?.intValue ?? 0
+        }
+        switch fileSort {
+        case .time:
+            return files.sorted { at($0) > at($1) }
+        case .type:
+            return files.sorted {
+                let a = ext($0), b = ext($1)
+                if a != b { return a < b }
+                return at($0) > at($1)
+            }
+        case .peer:
+            return files.sorted {
+                let a = $0["peer_name"] as? String ?? "", b = $1["peer_name"] as? String ?? ""
+                if a != b { return a.localizedStandardCompare(b) == .orderedAscending }
+                return at($0) > at($1)
+            }
+        }
+    }
+
+    private func ext(_ j: [String: Any]) -> String {
+        let name = j["file_name"] as? String ?? ""
+        let e = (name as NSString).pathExtension
+        return e.isEmpty ? "其他" : e.lowercased()
+    }
+
+    private func rebuildFiles(force: Bool) {
+        filesTable.reloadData()
+        filesEmpty.isHidden = !sortedFiles().isEmpty
+    }
+
+    @objc private func sortChanged(_ sender: NSSegmentedControl) {
+        fileSort = FileSort(rawValue: sender.selectedSegment) ?? .time
+        rebuildFiles(force: true)
+    }
+
+    @objc private func revealSelectedFile() {
+        let row = filesTable.clickedRow >= 0 ? filesTable.clickedRow : filesTable.selectedRow
+        let list = sortedFiles()
+        guard row >= 0, row < list.count else { return }
+        guard let path = list[row]["save_path"] as? String, !path.isEmpty else {
+            alertSheet("这个文件不在本机（可能是你发出去的，源文件在你自己选的位置）。")
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    @objc private func toggleFavorite(_ sender: NSButton) {
+        let row = sender.tag
+        let list = showingFiles ? sortedFiles() : selectedJobs()
+        guard row >= 0, row < list.count, let shell = shellProvider() else { return }
+        let job = list[row]
+        let id = job["id"] as? String ?? ""
+        let now = !((job["favorite"] as? Bool) ?? false)
+        let rc = id.withCString { da_transfer_set_favorite(shell, $0, now ? 1 : 0) }
+        if rc == 0 {
+            refresh(force: true)
+        } else {
+            alertSheet("收藏失败，请稍后重试。")
+        }
+    }
+
 
     // MARK: - 数据
 
@@ -265,22 +471,94 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
         peers = obj["peers"] as? [[String: Any]] ?? []
         jobs = obj["jobs"] as? [[String: Any]] ?? []
+        // 调试钩子：`DA_DEMO_MSGS=1` 用一组固定消息替换真实数据，专做气泡布局回归
+        // （样式问题往往要靠真实会话才复现，有了这个钩子就能稳定复现）。
+        if ProcessInfo.processInfo.environment["DA_DEMO_MSGS"] != nil {
+            peers = Self.demoPeers
+            jobs = Self.demoJobs
+        }
+        // `DA_DEMO_FILES=1` 启动后直接翻到文件页，配合上面的假数据做布局回归。
+        if ProcessInfo.processInfo.environment["DA_DEMO_FILES"] != nil, !didAutoOpenFiles {
+            didAutoOpenFiles = true
+            DispatchQueue.main.async { [weak self] in self?.setShowingFiles(true) }
+        }
         receiveDir = obj["receive_dir"] as? String ?? ""
         localCode = obj["code"] as? String ?? "----"
+        retentionDays = (obj["retention_days"] as? NSNumber)?.uint32Value ?? 90
         if ProcessInfo.processInfo.environment["DA_DEBUG_TRANSFER"] != nil {
             NSLog("DATRANSFER code=\(localCode) dir=\(receiveDir)")
         }
 
         rebuildConversations()
-        let convSig = conversations.map { "\($0.id):\($0.status):\($0.lastAt):\($0.lastText)" }.joined(separator: "|")
+        let convSig = conversations.map { "\($0.id):\($0.status):\($0.trusted):\($0.lastAt):\($0.lastText)" }.joined(separator: "|")
         if convSig != lastConvSig {
             lastConvSig = convSig
             conversationTable.reloadData()
         }
         restoreSelection()
         updateHeader()
-        rebuildMessages(force: false)
+        if showingFiles {
+            rebuildFiles(force: false)
+        } else {
+            rebuildMessages(force: false)
+        }
         deliverNotifications(obj["notifications"] as? [[String: Any]] ?? [])
+    }
+
+    // MARK: - 演示数据（仅 `DA_DEMO_MSGS=1` 时启用）
+
+    private static let demoPeerId = "demo-peer"
+
+    private static var demoPeers: [[String: Any]] {
+        [[
+            "id": demoPeerId,
+            "name": "iPhone13-小葡萄",
+            "platform": "ios",
+            "status": "online",
+            "trusted": true,
+        ]]
+    }
+
+    private static var demoJobs: [[String: Any]] {
+        let now = Date().timeIntervalSince1970
+        func job(
+            _ seq: Int, dir: String, kind: String, state: String,
+            text: String = "", file: String = "",
+            done: Int = 0, size: Int = 0, error: String = "",
+            favorite: Bool = false, savePath: String = ""
+        ) -> [String: Any] {
+            [
+                "id": "demo-\(seq)",
+                "peer_id": demoPeerId,
+                "peer_name": "iPhone13-小葡萄",
+                "direction": dir,
+                "kind": kind,
+                "state": state,
+                "text": text,
+                "file_name": file,
+                "transferred": done,
+                "size": size,
+                "error": error,
+                "favorite": favorite,
+                "save_path": savePath,
+                "created_at": now - Double(600 - seq * 20),
+                "updated_at": now - Double(600 - seq * 20),
+            ]
+        }
+        return [
+            job(1, dir: "recv", kind: "text", state: "received", text: "在"),
+            job(2, dir: "send", kind: "file", state: "sent",
+                file: "仔坞图标设计.png", done: 1_360_000, size: 1_360_000),
+            job(3, dir: "recv", kind: "file", state: "received",
+                file: "edited-941C89BC-E72B-4D5B-9DB6-47526B3C46A3.jpg",
+                done: 4_100_000, size: 4_100_000, favorite: true, savePath: "/tmp/tp5_panel.png"),
+            job(4, dir: "send", kind: "text", state: "sent",
+                text: "这是一条比较长的消息，用来检查自动换行之后气泡的高度对不对、时间戳有没有压在文字上。"),
+            job(5, dir: "send", kind: "file", state: "sending",
+                file: "素材包-2026-12.zip", done: 60_000_000, size: 220_000_000),
+            job(6, dir: "recv", kind: "file", state: "failed",
+                file: "录屏.mov", done: 0, size: 180_000_000, error: "连接已断开"),
+        ]
     }
 
     private func rebuildConversations() {
@@ -292,6 +570,7 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
                 name: p["name"] as? String ?? "未命名",
                 platform: p["platform"] as? String ?? "unknown",
                 status: p["status"] as? String ?? "offline",
+                trusted: p["trusted"] as? Bool ?? false,
                 lastText: "",
                 lastAt: 0
             )
@@ -304,6 +583,7 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
                 name: j["peer_name"] as? String ?? "未知设备",
                 platform: "unknown",
                 status: "offline",
+                trusted: false,
                 lastText: "",
                 lastAt: 0
             )
@@ -333,6 +613,8 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func restoreSelection() {
+        syncingSelection = true
+        defer { syncingSelection = false }
         guard !conversations.isEmpty else {
             selectedPeerId = nil
             conversationTable.deselectAll(nil)
@@ -387,18 +669,24 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let width = max(320, messagesScroll.contentView.bounds.width)
         let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: 0))
         var y: CGFloat = 12
-        let maxBubbleWidth = min(380, width - 32)
+        // 右侧要给状态点留出位置：气泡贴到最右边时点会被滚动条压住。
+        let maxBubbleWidth = min(380, width - 48)
 
-        for j in list {
+        for (idx, j) in list.enumerated() {
             let outgoing = (j["direction"] as? String) == "send"
             let bubbleWidth = isText(j) ? textBubbleWidth(j, maxWidth: maxBubbleWidth) : maxBubbleWidth
-            let x = outgoing ? width - 16 - bubbleWidth : 16
+            let x = outgoing ? width - 32 - bubbleWidth : 16
             let h = bubbleHeight(j, width: bubbleWidth)
-            let bubble = makeBubble(j, frame: NSRect(x: x, y: y, width: bubbleWidth, height: h))
+            let bubble = makeBubble(j, row: idx, frame: NSRect(x: x, y: y, width: bubbleWidth, height: h))
             bubble.layer?.zPosition = 1
             doc.addSubview(bubble)
 
-            let dot = NSView(frame: NSRect(x: x - 14, y: h - 15, width: 8, height: 8))
+            // 状态点贴在气泡上沿第一行的外侧。原先 y 用的是 `h - 15`，漏了气泡自身的
+            // 纵向偏移，结果所有点都堆在消息流最顶上，跟气泡对不上。
+            let dotX = outgoing ? x + bubbleWidth + 8 : x - 14
+            let dot = NSView(frame: NSRect(
+                x: min(max(0, dotX), width - 8), y: y + 12, width: 8, height: 8
+            ))
             dot.wantsLayer = true
             dot.layer?.cornerRadius = 2
             dot.layer?.backgroundColor = statusColor(j["state"] as? String ?? "").cgColor
@@ -443,7 +731,7 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         return max(52, ceil(rect.height) + 34)
     }
 
-    private func makeBubble(_ j: [String: Any], frame: NSRect) -> NSView {
+    private func makeBubble(_ j: [String: Any], row: Int, frame: NSRect) -> NSView {
         let bubble = NSView(frame: frame)
         bubble.wantsLayer = true
         bubble.layer?.cornerRadius = 10
@@ -465,11 +753,12 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             bubble.addSubview(body)
 
             let meta = NSTextField(labelWithString: metaText(j))
-            meta.frame = NSRect(x: 12, y: 6, width: frame.width - 24, height: 14)
+            meta.frame = NSRect(x: 12, y: 6, width: frame.width - 46, height: 14)
             meta.font = NSFont.systemFont(ofSize: 9.5)
             meta.textColor = .tertiaryLabelColor
             meta.lineBreakMode = .byTruncatingTail
             bubble.addSubview(meta)
+            bubble.addSubview(favButton(j, row: row, x: frame.width - 26, y: 2))
             return bubble
         }
 
@@ -493,13 +782,32 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         bubble.addSubview(detail)
 
         let meta = NSTextField(labelWithString: metaText(j))
-        meta.frame = NSRect(x: 50, y: 11, width: frame.width - 64, height: 16)
+        meta.frame = NSRect(x: 50, y: 11, width: frame.width - 86, height: 16)
         meta.font = NSFont.systemFont(ofSize: 9.5)
         meta.textColor = (j["state"] as? String) == "failed" ? .systemRed : .tertiaryLabelColor
         meta.lineBreakMode = .byTruncatingTail
         bubble.addSubview(meta)
+        bubble.addSubview(favButton(j, row: row, x: frame.width - 26, y: 6))
 
         return bubble
+    }
+
+    /// 气泡右下角的收藏星；收藏的文件不会被清理。
+    private func favButton(_ j: [String: Any], row: Int, x: CGFloat, y: CGFloat) -> NSButton {
+        let fav = (j["favorite"] as? Bool) ?? false
+        let b = NSButton(frame: NSRect(x: x, y: y, width: 18, height: 16))
+        b.isBordered = false
+        b.image = NSImage(
+            systemSymbolName: fav ? "star.fill" : "star",
+            accessibilityDescription: fav ? "取消收藏" : "收藏"
+        )
+        b.imageScaling = .scaleProportionallyDown
+        b.contentTintColor = fav ? .systemYellow : .tertiaryLabelColor
+        b.toolTip = fav ? "取消收藏（收藏的文件不会被清理）" : "收藏这条消息"
+        b.tag = row
+        b.target = self
+        b.action = #selector(toggleFavorite(_:))
+        return b
     }
 
     private func detailText(_ j: [String: Any]) -> String {
@@ -528,10 +836,14 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     // MARK: - NSTableView
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        conversations.count
+        if tableView === filesTable { return sortedFiles().count }
+        return conversations.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        if tableView === filesTable {
+            return fileCell(column: tableColumn, row: row)
+        }
         guard row < conversations.count else { return nil }
         let id = NSUserInterfaceItemIdentifier("conversation-cell")
         var cell = tableView.makeView(withIdentifier: id, owner: self) as? ConversationCell
@@ -543,7 +855,79 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         return cell
     }
 
+    /// 文件页的单元格：五列都用同一套标识，回收复用。
+    private func fileCell(column: NSTableColumn?, row: Int) -> NSView? {
+        let list = sortedFiles()
+        guard row < list.count else { return nil }
+        let job = list[row]
+        let colId = column?.identifier.rawValue ?? "fname"
+
+        if colId == "ffav" {
+            let id = NSUserInterfaceItemIdentifier("fav-cell")
+            var btn = filesTable.makeView(withIdentifier: id, owner: self) as? NSButton
+            if btn == nil {
+                btn = NSButton(frame: NSRect(x: 2, y: 5, width: 26, height: 24))
+                btn?.identifier = id
+                btn?.isBordered = false
+                btn?.target = self
+                btn?.action = #selector(toggleFavorite(_:))
+            }
+            let fav = (job["favorite"] as? Bool) ?? false
+            // 用文字星星：无边框按钮配 SF Symbol 在列表里会画不出来（模板图 + 空标题）。
+            btn?.title = fav ? "★" : "☆"
+            btn?.font = NSFont.systemFont(ofSize: 14)
+            btn?.contentTintColor = fav ? .systemYellow : .tertiaryLabelColor
+            btn?.toolTip = fav ? "取消收藏（收藏的文件不会被清理）" : "收藏"
+            btn?.tag = row
+            return btn
+        }
+
+        let id = NSUserInterfaceItemIdentifier("file-\(colId)")
+        var cell = filesTable.makeView(withIdentifier: id, owner: self) as? NSTableCellView
+        if cell == nil {
+            let c = NSTableCellView(frame: NSRect(x: 0, y: 0, width: 120, height: 34))
+            c.identifier = id
+            let tf = NSTextField(labelWithString: "")
+            tf.frame = NSRect(x: 2, y: 8, width: 110, height: 18)
+            tf.font = NSFont.systemFont(ofSize: 11.5)
+            tf.lineBreakMode = .byTruncatingMiddle
+            c.textField = tf
+            c.addSubview(tf)
+            cell = c
+        }
+        guard let tf = cell?.textField else { return cell }
+        switch colId {
+        case "fname":
+            tf.frame.size.width = 161
+            tf.stringValue = job["file_name"] as? String ?? "文件"
+            tf.textColor = .labelColor
+            tf.font = NSFont.systemFont(ofSize: 11.5)
+        case "ftype":
+            tf.frame.size.width = 43
+            tf.stringValue = ext(job)
+            tf.textColor = .secondaryLabelColor
+        case "fpeer":
+            tf.frame.size.width = 116
+            let dir = (job["direction"] as? String) == "send" ? "发给" : "来自"
+            tf.stringValue = "\(dir) \(job["peer_name"] as? String ?? "-")"
+            tf.textColor = .secondaryLabelColor
+        case "ftime":
+            tf.frame.size.width = 93
+            let at = (job["updated_at"] as? NSNumber)?.doubleValue ?? 0
+            let df = DateFormatter()
+            df.dateFormat = "MM-dd HH:mm"
+            tf.stringValue = at > 0 ? df.string(from: Date(timeIntervalSince1970: at)) : ""
+            tf.textColor = .tertiaryLabelColor
+        default:
+            tf.stringValue = ""
+        }
+        return cell
+    }
+
     func tableViewSelectionDidChange(_ notification: Notification) {
+        if notification.object as? NSTableView === filesTable { return }
+        // 刷新时自动恢复的选中项不算用户操作，不能因此跳出文件页。
+        if syncingSelection { return }
         let row = conversationTable.selectedRow
         guard row >= 0, row < conversations.count else { return }
         if selectedPeerId != conversations[row].id {
@@ -551,6 +935,7 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             noteField.placeholderString = "输入消息…"
         }
         selectedPeerId = conversations[row].id
+        if showingFiles { setShowingFiles(false) }
         updateHeader()
         rebuildMessages(force: true)
     }
@@ -596,8 +981,67 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let openDir = NSMenuItem(title: "在访达中打开", action: #selector(openReceiveDir), keyEquivalent: "")
         openDir.target = self
         menu.addItem(openDir)
+        menu.addItem(.separator())
+
+        // 消息保留期
+        let keepTitle = retentionDays == 0 ? "消息保留：永久" : "消息保留：\(retentionDays) 天"
+        let keepItem = NSMenuItem(title: keepTitle, action: nil, keyEquivalent: "")
+        let keepMenu = NSMenu()
+        for days in [30, 90, 180, 365] {
+            let it = NSMenuItem(
+                title: "保留 \(days) 天", action: #selector(setRetentionDays(_:)), keyEquivalent: ""
+            )
+            it.target = self
+            it.tag = days
+            it.state = retentionDays == UInt32(days) ? .on : .off
+            keepMenu.addItem(it)
+        }
+        let forever = NSMenuItem(title: "永久保留", action: #selector(setRetentionDays(_:)), keyEquivalent: "")
+        forever.target = self
+        forever.tag = 0
+        forever.state = retentionDays == 0 ? .on : .off
+        keepMenu.addItem(forever)
+        keepItem.submenu = keepMenu
+        menu.addItem(keepItem)
+
+        let pruneTitle = retentionDays == 0
+            ? "删除 N 天前的消息…"
+            : "删除 \(retentionDays) 天前的消息…"
+        let pruneItem = NSMenuItem(title: pruneTitle, action: #selector(pruneOldMessages(_:)), keyEquivalent: "")
+        pruneItem.target = self
+        menu.addItem(pruneItem)
 
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func setRetentionDays(_ sender: NSMenuItem) {
+        guard let shell = shellProvider() else { return }
+        let days = UInt32(max(0, sender.tag))
+        _ = da_transfer_set_retention(shell, days)
+        retentionDays = days
+        alertSheet(days == 0
+            ? "已改为永久保留消息。注意：文件本身还是会越来越大，可以手动清理。"
+            : "已把消息保留期设为 \(days) 天，超出这个时间的消息会在下次启动或手动清理时删除。")
+        refresh(force: true)
+    }
+
+    /// 手动清理：消息记录连同接收目录里的文件一起删，收藏的一律保留。
+    @objc private func pruneOldMessages(_ sender: Any?) {
+        guard let shell = shellProvider() else { return }
+        let days = retentionDays == 0 ? 90 : retentionDays
+        let alert = NSAlert()
+        alert.messageText = "删除 \(days) 天前的消息？"
+        alert.informativeText = "会同时删掉这些消息在接收文件夹里的文件。收藏的消息和文件不会动，你自己发出去的原文件也不会动。"
+        alert.addButton(withTitle: "删除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        var removedFiles: UInt32 = 0
+        let removed = da_transfer_prune(shell, days, &removedFiles)
+        alertSheet(removed < 0
+            ? "清理失败，请稍后重试。"
+            : "已删除 \(removed) 条消息、\(removedFiles) 个文件。")
+        refresh(force: true)
     }
 
     @objc private func refreshCode() {
@@ -614,11 +1058,91 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
     }
 
+    /// 左侧「添加」：复用协议层的口令握手，验证通过才写入「我的设备」。
+    @objc private func addPeer() {
+        guard let shell = shellProvider() else { return }
+        guard !conversations.isEmpty else {
+            alertSheet("附近没有可添加的设备，请确认两台设备已打开且在同一局域网。")
+            return
+        }
+
+        let candidates = conversations.sorted {
+            if $0.trusted != $1.trusted { return !$0.trusted }
+            if ($0.status == "offline") != ($1.status == "offline") { return $0.status != "offline" }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 108))
+
+        let devicePopup = NSPopUpButton(frame: NSRect(x: 0, y: 76, width: 350, height: 26), pullsDown: false)
+        for c in candidates {
+            let suffix = c.trusted ? " · 已验证" : ""
+            let item = NSMenuItem(
+                title: "\(c.name)（\(platformLabel(c.platform))）\(suffix)",
+                action: nil,
+                keyEquivalent: ""
+            )
+            item.representedObject = c.id
+            devicePopup.menu?.addItem(item)
+        }
+        devicePopup.selectItem(at: 0)
+        accessory.addSubview(devicePopup)
+
+        let codeField = NSTextField(frame: NSRect(x: 0, y: 42, width: 350, height: 26))
+        codeField.placeholderString = "对方 4 位连接口令"
+        codeField.alignment = .center
+        codeField.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        accessory.addSubview(codeField)
+
+        let groupField = NSTextField(frame: NSRect(x: 0, y: 8, width: 350, height: 26))
+        groupField.placeholderString = "分组（可选）"
+        groupField.stringValue = "家"
+        accessory.addSubview(groupField)
+
+        let alert = NSAlert()
+        alert.messageText = "添加设备"
+        alert.informativeText = "在对方设备左下角「通用设置」中查看 4 位口令。"
+        alert.accessoryView = accessory
+        alert.addButton(withTitle: "验证并添加")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        guard let peerId = devicePopup.selectedItem?.representedObject as? String else { return }
+        let code = codeField.stringValue.trimmingCharacters(in: .whitespaces)
+        guard code.count == 4, code.allSatisfy({ $0.isNumber }) else {
+            alertSheet("口令应为 4 位数字。")
+            return
+        }
+        let rawGroup = groupField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let group = rawGroup.isEmpty ? "未分组" : rawGroup
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let rc = peerId.withCString { p in
+                code.withCString { c in
+                    group.withCString { g in da_transfer_verify_peer(shell, p, c, g) }
+                }
+            }
+            DispatchQueue.main.async { [self] in
+                switch rc {
+                case 0:
+                    self.peerCodes[peerId] = code
+                    self.selectedPeerId = peerId
+                    self.refresh(force: true)
+                case 1:
+                    self.alertSheet("口令不正确，请核对对方屏幕上的 4 位数字。")
+                case 2:
+                    self.alertSheet("连接失败，请确认两台设备在同一局域网、对方 App 已打开。")
+                default:
+                    self.alertSheet("添加失败，请稍后重试。")
+                }
+            }
+        }
+    }
+
     private func requestCode(for id: String, name: String) -> String? {
         if let code = peerCodes[id] { return code }
         let alert = NSAlert()
         alert.messageText = "输入「\(name)」的连接口令"
-        alert.informativeText = "在对方设备文件传输页左下角「通用设置」中查看 4 位口令。"
+        alert.informativeText = "在对方设备左下角「通用设置」中查看 4 位口令。"
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
@@ -756,7 +1280,7 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     private func alertSheet(_ text: String) {
         let a = NSAlert()
-        a.messageText = "文件传输"
+        a.messageText = "网上邻居"
         a.informativeText = text
         a.addButton(withTitle: "好")
         a.runModal()
@@ -770,6 +1294,8 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             self?.refresh(force: false)
         }
+        // 通知轮询晚 100ms 完全看不出来，但系统就能把这次唤醒和别人合并。
+        timer?.tolerance = 0.1
     }
 
     private func deliverNotifications(_ list: [[String: Any]]) {
@@ -782,7 +1308,7 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         for item in list {
             guard let seq = (item["seq"] as? NSNumber)?.uint64Value, seq > lastSeq else { continue }
             let n = NSUserNotification()
-            n.title = item["title"] as? String ?? "文件传输"
+            n.title = item["title"] as? String ?? "网上邻居"
             n.informativeText = item["body"] as? String ?? ""
             NSUserNotificationCenter.default.deliver(n)
         }
@@ -825,6 +1351,8 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     private func byteString(_ n: Int64) -> String {
+        // ByteCountFormatter 对 0 会输出 "Zero KB"，在气泡里看着像 bug。
+        guard n > 0 else { return "0 KB" }
         let f = ByteCountFormatter()
         f.countStyle = .file
         return f.string(fromByteCount: n)

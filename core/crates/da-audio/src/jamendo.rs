@@ -110,8 +110,40 @@ const RING_FRAMES: usize = RING_SECONDS * SAMPLE_RATE as usize;
 const RING_SAMPLES: usize = RING_FRAMES * CHANNELS;
 const READY_SAMPLES: usize = READY_SECONDS * SAMPLE_RATE as usize * CHANNELS;
 const DECODE_SAMPLES: usize = 4096 * CHANNELS;
-const CACHE_LIMIT: usize = 2 * 1024 * 1024;
+/// 单曲完整缓存上限；超过则放弃缓存但仍可流式播放。
+const CACHE_LIMIT: usize = 16 * 1024 * 1024;
 const INIT_BYTES: usize = 64 * 1024;
+
+/// 音质档位：false = 96kbps(mp31)，true = 192kbps(mp32)。
+/// App 内只有一个播放器实例，用全局开关比一层层往下传参数简单，
+/// 下一次取曲目单时生效，正在放的这首不受影响。
+static HIFI: AtomicBool = AtomicBool::new(false);
+
+pub fn set_hifi(on: bool) {
+    HIFI.store(on, Ordering::Relaxed);
+}
+
+pub fn hifi() -> bool {
+    HIFI.load(Ordering::Relaxed)
+}
+
+/// Jamendo 的 audioformat 参数名有点反直觉：mp31 是 96kbps，mp32 是 192kbps。
+fn audio_format() -> &'static str {
+    if hifi() {
+        "mp32"
+    } else {
+        "mp31"
+    }
+}
+
+/// 缓存文件名带上档位，切换音质时不会误用另一档的旧文件。
+fn cache_suffix() -> &'static str {
+    if hifi() {
+        "hq"
+    } else {
+        "std"
+    }
+}
 const MAX_TRACK_FAILURES: u32 = 3;
 
 #[derive(Clone)]
@@ -340,8 +372,9 @@ impl JamendoClient {
 
     fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>, MusicError> {
         let url = format!(
-            "{API_BASE}playlists/tracks/?client_id={}&format=json&limit={TRACKS_PER_PLAYLIST}&id={playlist_id}&audioformat=mp32",
-            self.client_id
+            "{API_BASE}playlists/tracks/?client_id={}&format=json&limit={TRACKS_PER_PLAYLIST}&id={playlist_id}&audioformat={}",
+            self.client_id,
+            audio_format()
         );
         let value = self.get_json(&url)?;
         let Some(results) = value["results"].as_array() else {
@@ -359,8 +392,9 @@ impl JamendoClient {
     fn fallback_page(&self, page: u32) -> Result<Vec<Track>, MusicError> {
         let offset = (page as usize * MAX_STATION_TRACKS) % 1000;
         let url = format!(
-            "{API_BASE}tracks/?client_id={}&format=json&limit={MAX_STATION_TRACKS}&offset={offset}&audioformat=mp32&include=licenses",
-            self.client_id
+            "{API_BASE}tracks/?client_id={}&format=json&limit={MAX_STATION_TRACKS}&offset={offset}&audioformat={}&include=licenses",
+            self.client_id,
+            audio_format()
         );
         let value = self.get_json(&url)?;
         let Some(results) = value["results"].as_array() else {
@@ -383,7 +417,8 @@ impl JamendoClient {
             .collect())
     }
 
-    /// 流式下载：每块立刻喂给解码器，同时只把前 2MB 落到缓存文件。
+    /// 流式下载：每块立刻喂给解码器，同时完整落盘到缓存（超限则丢弃）。
+    /// 只有下载完成才会把 `.part` 重命名为正式缓存，避免半截文件被当成完整曲目播放。
     fn stream_to(
         &self,
         url: &str,
@@ -397,42 +432,57 @@ impl JamendoClient {
         }
         let mut reader = response.body_mut().as_reader();
 
-        let mut file = match cache_file {
-            Some(path) => match std::fs::File::create(path) {
-                Ok(file) => Some(file),
-                Err(_) => None, // 缓存失败不应阻断播放
-            },
+        let part_path = cache_file.map(|path| path.with_extension("mp3.part"));
+        let mut file = match part_path.as_deref() {
+            Some(path) => std::fs::File::create(path).ok(),
             None => None,
         };
 
         let mut buf = [0u8; 16 * 1024];
         let mut cached = 0usize;
+        let mut overflowed = false;
+        let mut write_failed = false;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 source.abort();
-                return Ok(());
+                break;
             }
             let n = reader.read(&mut buf).map_err(|_| MusicError::Network)?;
             if n == 0 {
                 break;
             }
             source.append(&buf[..n]);
-            let mut cache_failed = false;
-            if let Some(file) = file.as_mut() {
+            if let Some(writer) = file.as_mut() {
                 let room = CACHE_LIMIT.saturating_sub(cached);
                 let take = room.min(n);
-                if take > 0 && file.write_all(&buf[..take]).is_err() {
-                    let _ = file.flush();
-                    cache_failed = true;
+                if take > 0 && writer.write_all(&buf[..take]).is_err() {
+                    write_failed = true;
+                    file = None;
                 } else {
                     cached += take;
+                    if take < n {
+                        overflowed = true;
+                    }
                 }
-            }
-            if cache_failed {
-                file = None;
             }
         }
         source.finish();
+
+        if let Some(writer) = file.as_mut() {
+            let _ = writer.flush();
+        }
+        drop(file);
+
+        if let (Some(part), Some(final_path)) = (part_path.as_deref(), cache_file) {
+            let complete = !cancel.load(Ordering::Relaxed) && !overflowed && !write_failed && cached > 0;
+            if complete {
+                if std::fs::rename(part, final_path).is_err() {
+                    let _ = std::fs::remove_file(part);
+                }
+            } else {
+                let _ = std::fs::remove_file(part);
+            }
+        }
         Ok(())
     }
 }
@@ -895,6 +945,8 @@ pub struct MusicShared {
     history: Mutex<PlayHistory>,
     /// 单曲循环：开启时自然播完只重播当前曲目，且不计播放次数。
     repeat_one: AtomicBool,
+    /// 当前曲目已消费的采样数（含声道），用于锁屏进度。
+    position: AtomicU64,
 }
 
 impl MusicShared {
@@ -912,6 +964,7 @@ impl MusicShared {
             failures: AtomicU32::new(0),
             history: Mutex::new(PlayHistory::load()),
             repeat_one: AtomicBool::new(false),
+            position: AtomicU64::new(0),
         }
     }
 
@@ -1039,7 +1092,17 @@ impl MusicShared {
 
     /// 音频线程调用：从环形缓冲取 PCM，失败时本帧静音而不是阻塞。
     pub fn read_frames(&self, out: &mut [f32]) -> usize {
-        self.ring.read_into(out)
+        let n = self.ring.read_into(out);
+        if n > 0 {
+            self.position.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        n
+    }
+
+    /// 当前曲目播放位置（秒）。
+    pub fn position_seconds(&self) -> f32 {
+        let samples = self.position.load(Ordering::Relaxed) as f32;
+        samples / (SAMPLE_RATE as f32 * CHANNELS as f32)
     }
 
     pub fn take_finished(&self) -> bool {
@@ -1064,6 +1127,7 @@ impl MusicShared {
             *current = Arc::clone(&cancel);
         }
         self.ring.reset();
+        self.position.store(0, Ordering::Relaxed);
         self.set_state(MusicState::Loading);
         (self.epoch.load(Ordering::Acquire), cancel)
     }
@@ -1156,6 +1220,52 @@ impl MusicPlayer {
     /// 用户手选氛围，同样在下一次取曲目单时生效。
     pub fn set_mood(&self, mood: u32) {
         self.mood.store(mood.min(MOOD_SLEEP), Ordering::Relaxed);
+    }
+
+    /// 缓存目录里已下载曲目的总字节数（含临时 .part），用于设置页展示。
+    pub fn cache_bytes(&self) -> u64 {
+        let dir = match self.cache_dir.read() {
+            Ok(dir) => dir.clone(),
+            Err(_) => default_cache_dir(),
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len())
+            .sum()
+    }
+
+    /// 清空已下载的曲目缓存，返回释放的字节数。
+    /// 正在播放的那首已在内存里、不会被打断；正在下载的会自动作废（.part 一并删掉）。
+    pub fn clear_cache(&self) -> u64 {
+        let dir = match self.cache_dir.read() {
+            Ok(dir) => dir.clone(),
+            Err(_) => default_cache_dir(),
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return 0;
+        };
+        let mut freed = 0u64;
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            if std::fs::remove_file(entry.path()).is_ok() {
+                freed += len;
+            }
+        }
+        freed
+    }
+
+    /// 切换音质档位；下一次加载曲目时生效，正在播的这首不打断。
+    pub fn set_hifi(&self, on: bool) {
+        set_hifi(on);
     }
 
     pub fn set_cache_dir(&self, path: impl Into<PathBuf>) {
@@ -1328,6 +1438,75 @@ fn fail_track(
     spawn_load(shared, client, cache_dir);
 }
 
+/// 正在预加载的曲目 id，避免来回切歌时重复下载同一首。
+static PREFETCHING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn prefetching_set() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    PREFETCHING.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 后台预加载下一首：只落缓存文件，不参与当前播放的环形缓冲。
+fn spawn_prefetch(
+    shared: &Arc<MusicShared>,
+    client: &JamendoClient,
+    cache_dir: &Arc<RwLock<PathBuf>>,
+    current_id: &str,
+) {
+    let client = client.clone();
+    let count = shared.track_count();
+    if count < 2 {
+        return;
+    }
+    let next_index = (shared.index() + 1) % count;
+    let track = shared
+        .tracks
+        .read()
+        .ok()
+        .and_then(|tracks| tracks.get(next_index).cloned());
+    let Some(track) = track else { return };
+    if track.id == current_id || track.audio_url.is_empty() {
+        return;
+    }
+
+    let dir = cache_dir
+        .read()
+        .map(|d| d.clone())
+        .unwrap_or_else(|_| default_cache_dir());
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let file = dir.join(format!("{}-{}.mp3", track.id, cache_suffix()));
+    if file.exists() {
+        return;
+    }
+
+    {
+        let mut guard = match prefetching_set().lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        if !guard.insert(track.id.clone()) {
+            return;
+        }
+    }
+
+    let id = track.id.clone();
+    thread::spawn(move || {
+        let sink = Arc::new(StreamSource::new());
+        let cancel = AtomicBool::new(false);
+        let result = client.stream_to(&track.audio_url, &sink, Some(&file), &cancel);
+        if let Err(err) = result {
+            if !matches!(err, MusicError::RateLimited | MusicError::NoClientId) {
+                eprintln!("da_audio: 预加载下一首失败（忽略）{:?}", err);
+            }
+        }
+        if let Ok(mut guard) = prefetching_set().lock() {
+            guard.remove(&id);
+        }
+    });
+}
+
 fn load_current(
     shared: Arc<MusicShared>,
     client: Option<JamendoClient>,
@@ -1378,10 +1557,11 @@ fn load_current(
         }
         return;
     }
-    let file = dir.join(format!("{}.mp3", track.id));
+    let file = dir.join(format!("{}-{}.mp3", track.id, cache_suffix()));
 
     let source = Arc::new(StreamSource::new());
-    if file.exists() {
+    let file_cached = file.exists();
+    if file_cached {
         match std::fs::read(&file) {
             Ok(bytes) => {
                 source.append(&bytes);
@@ -1400,6 +1580,11 @@ fn load_current(
         let downloader_cancel = Arc::clone(&cancel);
         let downloader_dir = Arc::clone(&cache_dir);
         let downloader_url = track.audio_url.clone();
+        let prefetch_after = Arc::clone(&downloader_shared);
+        let prefetch_client = downloader_client.clone();
+        let prefetch_dir = Arc::clone(&downloader_dir);
+        let prefetch_track = track.id.clone();
+        let prefetch_epoch = epoch;
         thread::spawn(move || {
             if let Err(err) = downloader_client.stream_to(
                 &downloader_url,
@@ -1418,6 +1603,11 @@ fn load_current(
                         &downloader_dir,
                     );
                 }
+            } else if prefetch_after.is_current(prefetch_epoch)
+                && !downloader_cancel.load(Ordering::Relaxed)
+            {
+                // 本曲下载完成后再去预取下一首，两者不再抢同一根管子。
+                spawn_prefetch(&prefetch_after, &prefetch_client, &prefetch_dir, &prefetch_track);
             }
         });
     }
@@ -1444,6 +1634,7 @@ fn load_current(
 
     let mut block = vec![0.0f32; DECODE_SAMPLES];
     let mut started = false;
+    let mut prefetched = false;
     loop {
         if !shared.is_current(epoch) || cancel.load(Ordering::Relaxed) {
             return;
@@ -1464,6 +1655,12 @@ fn load_current(
         }
         if !started && shared.ring.available() >= READY_SAMPLES {
             started = true;
+            if !prefetched && file_cached {
+                prefetched = true;
+                // 只有当前曲目已在本地时才预取下一首：还在下载时并发预取会把带宽分掉，
+                // 直接导致正在播的这一首缓冲见底（真机上出现过播到 8 秒卡停）。
+                spawn_prefetch(&shared, &client, &cache_dir, &track.id);
+            }
             if shared.intent() {
                 shared.playing.store(true, Ordering::Relaxed);
                 shared.set_state(MusicState::Playing);
@@ -1476,6 +1673,9 @@ fn load_current(
     }
 
     shared.ring.mark_done();
+    if !prefetched && shared.is_current(epoch) && !cancel.load(Ordering::Relaxed) {
+        spawn_prefetch(&shared, &client, &cache_dir, &track.id);
+    }
     if !started && shared.intent() && shared.is_current(epoch) && !cancel.load(Ordering::Relaxed) {
         shared.playing.store(true, Ordering::Relaxed);
         shared.set_state(MusicState::Playing);

@@ -257,7 +257,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate, NSTextFieldD
             backing: .buffered,
             defer: false
         )
-        panel.title = "桌面小助理 · 引导"
+        panel.title = "仔坞Docklet · 引导"
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.standardWindowButton(.closeButton)?.isHidden = true

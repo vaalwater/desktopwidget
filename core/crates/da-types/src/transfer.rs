@@ -276,6 +276,9 @@ pub struct TransferJob {
     pub text: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// 用户收藏：收藏的消息不会被保留期清理掉，收藏的文件也不会被物理删除。
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 /// 设备列表项（快照 / UI 用，不含密钥材料）。
@@ -316,6 +319,9 @@ pub struct TransferSnapshot {
     pub notifications: Vec<NotifyItem>,
     pub event_seq: u64,
     pub error: Option<String>,
+    /// 消息保留天数（0 = 永久保留）。默认 90 天，可在通用设置里改。
+    #[serde(default)]
+    pub retention_days: u32,
 }
 
 #[cfg(test)]

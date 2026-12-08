@@ -70,7 +70,7 @@ enum ScreenshotPermission {
         _ = AXIsProcessTrustedWithOptions(options)
         showAlert(
             title: "需要「辅助功能」权限",
-            message: "滚动长截屏要模拟滚轮事件。请在「系统设置 → 隐私与安全性 → 辅助功能」里勾选「桌面小助理」，然后重新启动 App。",
+            message: "滚动长截屏要模拟滚轮事件。请在「系统设置 → 隐私与安全性 → 辅助功能」里勾选「仔坞Docklet」，然后重新启动 App。",
             pane: "Privacy_Accessibility"
         )
         return false

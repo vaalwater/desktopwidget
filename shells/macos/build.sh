@@ -5,8 +5,10 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CORE="$ROOT/core"
-APP="$HERE/build/DesktopAssistant.app"
+APP="$HERE/build/仔坞Docklet.app"
 BIN="$APP/Contents/MacOS/DesktopAssistant"
+OLD_APP="$HERE/build/DesktopAssistant.app"
+APP_ICON_PNG="$HERE/Assets/仔坞图标设计.png"
 
 echo "==> cargo build -p da-ffi (release, staticlib)"
 # miniaudio 默认在运行时用相对路径 dlopen CoreFoundation；桌面包里会失败。
@@ -16,6 +18,31 @@ CFLAGS="${CFLAGS:-} -DMA_NO_RUNTIME_LINKING=1" \
 
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$HERE/build/.module-cache"
 cp "$HERE/Info.plist" "$APP/Contents/Info.plist"
+
+if [ -d "$OLD_APP" ] && [ "$OLD_APP" != "$APP" ]; then
+  echo "==> remove old bundle: $OLD_APP"
+  rm -rf "$OLD_APP"
+fi
+
+echo "==> app icon -> Contents/Resources/AppIcon.icns"
+ICONSET="$HERE/build/AppIcon.iconset"
+rm -rf "$ICONSET"
+mkdir -p "$ICONSET"
+while IFS=: read -r size name; do
+  sips -s format png -z "$size" "$size" "$APP_ICON_PNG" --out "$ICONSET/$name" >/dev/null
+done <<'EOF'
+16:icon_16x16.png
+32:icon_16x16@2x.png
+32:icon_32x32.png
+64:icon_32x32@2x.png
+128:icon_128x128.png
+256:icon_128x128@2x.png
+256:icon_256x256.png
+512:icon_256x256@2x.png
+512:icon_512x512.png
+1024:icon_512x512@2x.png
+EOF
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 # 背景音效的实录循环（da-audio 会去 Contents/Resources/ambience 找）
 AMBIENCE="$ROOT/assets/ambience"

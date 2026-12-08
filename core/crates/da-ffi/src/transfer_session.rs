@@ -269,6 +269,56 @@ pub extern "C" fn da_transfer_session_clear_finished(session: *mut DaTransferSes
     0
 }
 
+/// 收藏 / 取消收藏单条消息：0 成功，-1 参数错，-2 没找到。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_set_favorite(
+    session: *mut DaTransferSession,
+    job_id_hex: *const c_char,
+    favorite: i32,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(job) = (unsafe { str_arg(job_id_hex) }) else {
+        return -1;
+    };
+    if session.core.transfer_set_favorite(job, favorite != 0) {
+        0
+    } else {
+        -2
+    }
+}
+
+/// 消息保留天数（0 = 永久）。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_set_retention(
+    session: *mut DaTransferSession,
+    days: u32,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    session.core.transfer_set_retention(days);
+    0
+}
+
+/// 清理 N 天前的消息；返回消息条数，removed_files 回传物理删除的文件数（可为 NULL）。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_prune(
+    session: *mut DaTransferSession,
+    days: u32,
+    removed_files: *mut u32,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let (msgs, files) = session.core.transfer_prune(days);
+    if let Some(out) = unsafe { removed_files.as_mut() } {
+        *out = files as u32;
+    }
+    msgs as i32
+}
+
 /// 自定义接收目录：0 成功，-1 参数错，-2 不可写。
 #[no_mangle]
 pub extern "C" fn da_transfer_session_set_receive_dir(
@@ -329,6 +379,9 @@ mod tests {
         assert_eq!(da_transfer_session_refresh_code(null), 0);
         assert_eq!(da_transfer_session_cancel(null, std::ptr::null()), -1);
         assert_eq!(da_transfer_session_clear_finished(null), -1);
+        assert_eq!(da_transfer_session_set_favorite(null, std::ptr::null(), 1), -1);
+        assert_eq!(da_transfer_session_set_retention(null, 90), -1);
+        assert_eq!(da_transfer_session_prune(null, 30, std::ptr::null_mut()), -1);
         assert_eq!(
             da_transfer_session_set_receive_dir(null, std::ptr::null()),
             -1

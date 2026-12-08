@@ -9,9 +9,11 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>用当前位置取本地天气和 5km 云图，仅在本机使用</string>
 	<key>CFBundleName</key>
-	<string>DesktopAssistant</string>
+	<string>仔坞Docklet</string>
 	<key>CFBundleDisplayName</key>
-	<string>桌面小助理</string>
+	<string>仔坞Docklet</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleExecutable</key>
 	<string>DesktopAssistant</string>
 	<key>CFBundlePackageType</key>

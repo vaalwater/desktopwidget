@@ -105,6 +105,12 @@ impl PetRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("da-pet encoder"),
         });
+        self.encode(&mut encoder, view, clear);
+        queue.submit(Some(encoder.finish()));
+    }
+
+    /// 把这一层记进调用方给的 encoder 里（不提交）。
+    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: bool) {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("da-pet pass"),
@@ -128,6 +134,5 @@ impl PetRenderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        queue.submit(Some(encoder.finish()));
     }
 }

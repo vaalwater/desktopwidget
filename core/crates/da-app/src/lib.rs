@@ -71,6 +71,9 @@ pub struct Core {
     env: da_env::EnvService,
     /// 每帧 tick 采样一次，state()/world()/音频复用，避免同一帧重复天文计算。
     cached_env: EnvironmentState,
+    /// 距上次环境采样的秒数。太阳/月亮星历变化极慢，30fps 逐帧重算是纯浪费，
+    /// 这里按 `ENV_SAMPLE_INTERVAL` 降频；所有"会改变环境"的 setter 仍立即重采样。
+    env_acc: f32,
     started: Instant,
     elapsed: f32,
     paused: bool,
@@ -90,6 +93,10 @@ pub struct Core {
 
 /// 景色数量（0 山地湖、1 沙漠、2 海洋、3 小岛、4 乡村、5 城市）。
 pub const SCENE_COUNT: u8 = 6;
+
+/// 环境采样的最短间隔（秒）。1 秒内日月位置的变化肉眼不可见，
+/// 但 30fps 逐帧跑星历是实打实的浪费（见 docs/性能瓶颈分析.md P0-2）。
+const ENV_SAMPLE_INTERVAL: f32 = 1.0;
 
 /// 球内箭头热区的命中结果。`q` 与 shader 同口径：-1..1 的窗口坐标，y 向上。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +215,7 @@ impl Core {
         Ok(Self {
             env,
             cached_env,
+            env_acc: 0.0,
             started: Instant::now(),
             elapsed: 0.0,
             paused: false,
@@ -221,8 +229,19 @@ impl Core {
         })
     }
 
+    /// 立即重采样（setter / 解除暂停用；语义与逐帧采样时一致）。
     fn refresh_env(&mut self) {
         self.cached_env = self.env.sample();
+        self.env_acc = 0.0;
+    }
+
+    /// 逐帧推进的环境采样：只有攒够 `ENV_SAMPLE_INTERVAL` 才真正算一次。
+    /// 太阳高度/方位在这一秒内的变化远小于 1e-4，肉眼与 shader 都看不出来。
+    fn tick_env(&mut self, dt: f32) {
+        self.env_acc += dt;
+        if self.env_acc >= ENV_SAMPLE_INTERVAL {
+            self.refresh_env();
+        }
     }
 
     /// 由壳的帧回调驱动。`dt_ms` 用于累计时间相位与省电判定。
@@ -230,9 +249,10 @@ impl Core {
         if self.paused {
             return;
         }
-        self.elapsed += dt_ms as f32 / 1000.0;
+        let dt = dt_ms as f32 / 1000.0;
+        self.elapsed += dt;
         // 宠物与球共用同一个时间源（开发文档 §2.2）。
-        self.refresh_env();
+        self.tick_env(dt);
         self.pet.set_light(&self.cached_env);
         self.pet.tick(dt_ms);
         // P1 会在这里做环境插值；现在每次采样是即时值，视觉上已经连续（daylight 是连续量）。
@@ -357,6 +377,29 @@ impl Core {
         if let Some(svc) = self.transfer.as_ref() {
             svc.clear_finished();
         }
+    }
+
+    /// 改消息保留天数（0 = 永久）。
+    pub fn transfer_set_retention(&self, days: u32) {
+        if let Some(svc) = self.transfer.as_ref() {
+            svc.set_retention_days(days);
+        }
+    }
+
+    /// 清理 N 天前的消息；返回 (消息数, 物理删除的文件数)。
+    pub fn transfer_prune(&self, days: u32) -> (usize, usize) {
+        self.transfer
+            .as_ref()
+            .map(|svc| svc.prune_older_than(days))
+            .unwrap_or((0, 0))
+    }
+
+    /// 收藏 / 取消收藏单条消息。
+    pub fn transfer_set_favorite(&self, job_id: &str, favorite: bool) -> bool {
+        self.transfer
+            .as_ref()
+            .map(|svc| svc.set_favorite(job_id, favorite))
+            .unwrap_or(false)
     }
 
     pub fn transfer_receive_dir(&self) -> Option<std::path::PathBuf> {

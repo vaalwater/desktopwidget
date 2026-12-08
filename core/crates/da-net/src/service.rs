@@ -72,6 +72,10 @@ impl Config {
 use serde::{Deserialize, Serialize};
 
 const VERIFY_MAGIC: &str = "__DA_VERIFY__";
+/// 默认消息保留天数（DESIGN：90 天，可在通用设置里改）。
+pub const DEFAULT_RETENTION_DAYS: u32 = 90;
+/// messages.json 最多留多少条，防止无限膨胀。
+const MAX_PERSISTED_JOBS: usize = 5000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct TrustedPeer {
@@ -106,6 +110,10 @@ struct Inner {
     trusted: HashMap<String, TrustedPeer>,
     peer_locks: HashMap<String, Arc<Mutex<()>>>,
     jobs: Vec<TransferJob>,
+    /// 消息保留天数，0 = 永久。启动时从 settings.json 读，默认 90。
+    retention_days: u32,
+    /// 有改动待落盘；由后台线程每 1.5s 合并写一次，避免进度刷新把磁盘写爆。
+    dirty: bool,
     notifications: VecDeque<NotifyItem>,
     seq: u64,
     bad_code: HashMap<IpAddr, (u32, Instant)>,
@@ -138,7 +146,63 @@ impl Inner {
             j.state = state;
             j.error = error;
             j.updated_at = now_unix();
+            self.dirty = true;
         }
+    }
+
+    /// 把消息列表写到 state_dir/messages.json。调用方已持锁。
+    fn save_jobs(&self) {
+        let path = self.state_dir.join("messages.json");
+        let mut list = self.jobs.clone();
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        list.truncate(MAX_PERSISTED_JOBS);
+        if list.is_empty() {
+            let _ = fs::write(&path, "{\"version\":1,\"jobs\":[]}");
+            return;
+        }
+        let payload = serde_json::json!({ "version": 1, "jobs": list });
+        if let Ok(raw) = serde_json::to_string(&payload) {
+            let _ = fs::write(&path, raw);
+        }
+    }
+
+    fn save_settings(&self) {
+        let path = self.state_dir.join("settings.json");
+        let payload = serde_json::json!({ "retention_days": self.retention_days });
+        if let Ok(raw) = serde_json::to_string_pretty(&payload) {
+            let _ = fs::write(path, raw);
+        }
+    }
+
+    /// 按保留期清理：过期的消息记录删掉，接收来的文件同时物理删除。
+    /// 收藏的消息与收藏的文件一律保留。只删接收目录里的文件，绝不碰用户自己的源文件。
+    fn prune_inner(&mut self, days: u32) -> (usize, usize) {
+        if days == 0 {
+            return (0, 0);
+        }
+        let cutoff = now_unix() - days as i64 * 86_400;
+        let receive = self.receive_dir.clone();
+        let mut removed_msgs = 0usize;
+        let mut removed_files = 0usize;
+        let mut keep = Vec::with_capacity(self.jobs.len());
+        for j in std::mem::take(&mut self.jobs) {
+            if j.updated_at >= cutoff || j.favorite {
+                keep.push(j);
+                continue;
+            }
+            removed_msgs += 1;
+            if j.direction == TransferDirection::Receive {
+                if let Some(p) = j.save_path.as_deref() {
+                    let path = Path::new(p);
+                    if path.starts_with(&receive) && fs::remove_file(path).is_ok() {
+                        removed_files += 1;
+                    }
+                }
+            }
+        }
+        self.jobs = keep;
+        self.dirty = true;
+        (removed_msgs, removed_files)
     }
 
     fn is_canceled(&self, id: &str) -> bool {
@@ -187,6 +251,8 @@ impl Service {
         let id = load_or_create_id(&cfg.state_dir);
         let code = load_or_create_code(&cfg.state_dir);
         let trusted = load_trusted(&cfg.state_dir);
+        let retention_days = load_retention(&cfg.state_dir);
+        let jobs = load_jobs(&cfg.state_dir);
 
         let listener = TcpListener::bind(("0.0.0.0", 0))?;
         listener.set_nonblocking(true)?;
@@ -203,7 +269,9 @@ impl Service {
             peers: HashMap::new(),
             trusted,
             peer_locks: HashMap::new(),
-            jobs: Vec::new(),
+            jobs,
+            retention_days,
+            dirty: false,
             notifications: VecDeque::new(),
             seq: 0,
             bad_code: HashMap::new(),
@@ -212,6 +280,31 @@ impl Service {
             discovery_socket: None,
         }));
         let stopped = Arc::new(AtomicBool::new(false));
+
+        // 启动就按保留期清一遍：上次退出到这次启动之间也可能过期。
+        {
+            let mut g = inner.lock().unwrap();
+            let days = g.retention_days;
+            let (msgs, files) = g.prune_inner(days);
+            if msgs > 0 || files > 0 {
+                log::info!("retention: 启动清理 {msgs} 条消息、{files} 个文件");
+            }
+            g.save_jobs();
+        }
+
+        let save_inner = inner.clone();
+        let save_stopped = stopped.clone();
+        thread::spawn(move || {
+            while !save_stopped.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1500));
+                if let Ok(mut g) = save_inner.lock() {
+                    if g.dirty {
+                        g.dirty = false;
+                        g.save_jobs();
+                    }
+                }
+            }
+        });
 
         let accept_inner = inner.clone();
         let accept_stopped = stopped.clone();
@@ -430,6 +523,7 @@ impl Service {
             notifications: g.notifications.iter().cloned().collect(),
             event_seq: g.seq,
             error: g.error.clone(),
+            retention_days: g.retention_days,
         }
     }
 
@@ -479,7 +573,9 @@ impl Service {
                 text: None,
                 created_at: now_unix(),
                 updated_at: now_unix(),
+                favorite: false,
             });
+            g.dirty = true;
             let lock = g
                 .peer_locks
                 .entry(peer_key)
@@ -558,7 +654,9 @@ impl Service {
                 text: Some(text.clone()),
                 created_at: now_unix(),
                 updated_at: now_unix(),
+                favorite: false,
             });
+            g.dirty = true;
             let lock = g
                 .peer_locks
                 .entry(peer_key)
@@ -591,13 +689,51 @@ impl Service {
             if !j.state.is_finished() {
                 j.state = TransferState::Canceled;
                 j.updated_at = now_unix();
+                g.dirty = true;
             }
         }
     }
 
     pub fn clear_finished(&self) {
         let mut g = self.inner.lock().unwrap();
-        g.jobs.retain(|j| !j.state.is_finished());
+        g.jobs.retain(|j| !j.state.is_finished() || j.favorite);
+        g.dirty = true;
+    }
+
+    // MARK: - 消息历史 / 收藏 / 保留期
+
+    pub fn retention_days(&self) -> u32 {
+        self.inner.lock().unwrap().retention_days
+    }
+
+    /// 改保留天数并立即落盘（0 = 永久保留）。
+    pub fn set_retention_days(&self, days: u32) {
+        let mut g = self.inner.lock().unwrap();
+        g.retention_days = days;
+        g.save_settings();
+    }
+
+    /// 手动清理 N 天前的消息；返回 (删掉的消息数, 物理删除的文件数)。
+    pub fn prune_older_than(&self, days: u32) -> (usize, usize) {
+        let mut g = self.inner.lock().unwrap();
+        let r = g.prune_inner(days);
+        g.save_jobs();
+        r
+    }
+
+    /// 收藏 / 取消收藏单条消息。返回是否命中。
+    pub fn set_favorite(&self, job_id: &str, favorite: bool) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let hit = if let Some(j) = g.job_mut(job_id) {
+            j.favorite = favorite;
+            true
+        } else {
+            false
+        };
+        if hit {
+            g.dirty = true;
+        }
+        hit
     }
 
     pub fn stop(&self) {
@@ -643,6 +779,8 @@ impl Drop for Service {
         self.stopped.store(true, Ordering::Relaxed);
         if let Ok(mut g) = self.inner.lock() {
             g.running = false;
+            // 退出前把还没落盘的改动补上，别丢掉最后几条消息。
+            g.save_jobs();
         }
     }
 }
@@ -686,6 +824,41 @@ fn load_trusted(dir: &Path) -> HashMap<String, TrustedPeer> {
         return HashMap::new();
     };
     list.into_iter().map(|p| (p.id.clone(), p)).collect()
+}
+
+fn load_retention(dir: &Path) -> u32 {
+    let path = dir.join("settings.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return DEFAULT_RETENTION_DAYS;
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("retention_days").and_then(|d| d.as_u64()))
+        .map(|d| d as u32)
+        .unwrap_or(DEFAULT_RETENTION_DAYS)
+}
+
+/// 读回历史消息。上次没跑完的任务标成失败，免得重启后一直显示"传输中"。
+fn load_jobs(dir: &Path) -> Vec<TransferJob> {
+    let path = dir.join("messages.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Ok(mut jobs) = serde_json::from_value::<Vec<TransferJob>>(
+        v.get("jobs").cloned().unwrap_or(serde_json::Value::Null),
+    ) else {
+        return Vec::new();
+    };
+    for j in jobs.iter_mut() {
+        if !j.state.is_finished() {
+            j.state = TransferState::Failed;
+            j.error = Some("上次未完成".into());
+        }
+    }
+    jobs
 }
 
 fn accept_loop(listener: TcpListener, inner: Arc<Mutex<Inner>>, stopped: Arc<AtomicBool>) {
@@ -959,7 +1132,9 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
                 text: Some(text.clone()),
                 created_at: now_unix(),
                 updated_at: now_unix(),
+                favorite: false,
             });
+            g.dirty = true;
         }
         if write_frame(
             &mut stream,
@@ -1087,7 +1262,9 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
             text: None,
             created_at: now_unix(),
             updated_at: now_unix(),
+            favorite: false,
         });
+        g.dirty = true;
     }
 
     let mut hasher = Sha256::new();
@@ -1552,6 +1729,87 @@ fn friendly_error(e: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tmp_service(tag: &str) -> Service {
+        let dir = std::env::temp_dir().join(format!("da-net-{tag}-{}-{}", std::process::id(), now_unix()));
+        let _ = fs::create_dir_all(&dir);
+        Service::start(Config {
+            name: "self".into(),
+            receive_dir: dir.join("recv"),
+            state_dir: dir.join("state"),
+            discovery_port: 0,
+        })
+        .unwrap()
+    }
+
+    fn push_old_job(svc: &Service, id: &str, days_ago: i64, save_path: Option<PathBuf>) {
+        let mut g = svc.inner.lock().unwrap();
+        let ts = now_unix() - days_ago * 86_400;
+        g.jobs.push(TransferJob {
+            id: id.into(),
+            peer_id: "peer".into(),
+            peer_name: "peer".into(),
+            direction: TransferDirection::Receive,
+            state: TransferState::Received,
+            file_name: "a.bin".into(),
+            size: 1,
+            transferred: 1,
+            sha256_ok: None,
+            error: None,
+            note: None,
+            save_path: save_path.map(|p| p.to_string_lossy().to_string()),
+            kind: PayloadKind::File,
+            text: None,
+            created_at: ts,
+            updated_at: ts,
+            favorite: false,
+        });
+        g.dirty = true;
+    }
+
+    #[test]
+    fn prune_drops_expired_messages_and_files_but_keeps_favorites() {
+        let svc = tmp_service("prune");
+        let recv = svc.receive_dir();
+        fs::create_dir_all(&recv).unwrap();
+        let old_file = recv.join("old.bin");
+        let fav_file = recv.join("fav.bin");
+        fs::write(&old_file, b"x").unwrap();
+        fs::write(&fav_file, b"y").unwrap();
+        push_old_job(&svc, "old", 40, Some(old_file.clone()));
+        push_old_job(&svc, "fav", 40, Some(fav_file.clone()));
+        assert!(svc.set_favorite("fav", true));
+
+        let (msgs, files) = svc.prune_older_than(30);
+        assert_eq!(msgs, 1, "只该删掉没收藏的那条");
+        assert_eq!(files, 1);
+        assert!(!old_file.exists(), "过期文件应被物理删除");
+        assert!(fav_file.exists(), "收藏的文件必须保留");
+        let snap = svc.snapshot();
+        assert!(snap.jobs.iter().any(|j| j.id == "fav"));
+        assert!(!snap.jobs.iter().any(|j| j.id == "old"));
+    }
+
+    #[test]
+    fn retention_and_messages_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("da-net-persist-{}-{}", std::process::id(), now_unix()));
+        let _ = fs::create_dir_all(&dir);
+        let cfg = || Config {
+            name: "self".into(),
+            receive_dir: dir.join("recv"),
+            state_dir: dir.join("state"),
+            discovery_port: 0,
+        };
+        {
+            let svc = Service::start(cfg()).unwrap();
+            svc.set_retention_days(30);
+            push_old_job(&svc, "keep", 1, None);
+            svc.inner.lock().unwrap().save_jobs();
+        }
+        let svc = Service::start(cfg()).unwrap();
+        assert_eq!(svc.retention_days(), 30, "保留期设置应当持久化");
+        assert!(svc.snapshot().jobs.iter().any(|j| j.id == "keep"), "消息应当读回");
+    }
 
     #[test]
     fn discovery_updates_peer_list() {

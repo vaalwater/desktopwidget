@@ -157,7 +157,7 @@ mod engine {
     use da_types::{MusicError, MusicState, Track};
     use miniaudio::{Device, DeviceConfig, DeviceType, Format};
     #[cfg(target_os = "ios")]
-    use miniaudio::{Backend, Context as MaContext, ContextConfig, IOSSessionCategory, IOSSessionCategoryOption};
+    use miniaudio::{Backend, Context as MaContext, ContextConfig, IOSSessionCategory};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
@@ -621,14 +621,13 @@ mod engine {
                 synth.render(&shared, device.sample_rate() as f32, output);
             });
 
-            // iOS 默认会落到 PlayAndRecord，进后台会被系统挂起；
-            // 显式用 Playback + MixWithOthers，环境音和音乐才能在后台继续。
+            // iOS 默认会落到 PlayAndRecord，进后台会被系统挂起；显式用 Playback。
+            // 注意：不能加 MixWithOthers —— 混音模式的 App 会被系统当成次要音频，
+            // 拿不到锁屏 / 控制中心的 Now Playing 卡片，也不会响应远程控制。
             #[cfg(target_os = "ios")]
             let context = {
                 let mut context_config = ContextConfig::new();
                 context_config.coreaudio_mut().set_session_category(IOSSessionCategory::Playback);
-                context_config.coreaudio_mut()
-                    .set_session_category_options(IOSSessionCategoryOption::MIX_WITH_OTHERS);
                 Some(MaContext::new(&[Backend::CoreAudio], Some(&context_config))
                     .context("miniaudio CoreAudio 上下文初始化失败")?)
             };
@@ -874,6 +873,11 @@ mod engine {
             self.music.shared().current_track()
         }
 
+        /// 当前曲目播放位置（秒），锁屏进度条用。
+        pub fn music_position(&self) -> f32 {
+            self.music.shared().position_seconds()
+        }
+
         pub fn set_cache_dir(&self, path: impl AsRef<std::path::Path>) {
             self.music.set_cache_dir(path.as_ref());
         }
@@ -885,6 +889,21 @@ mod engine {
         /// 设置页里保存 key 后热更新 Jamendo 客户端。
         pub fn set_music_client_id(&mut self, id: &str) {
             self.music.set_client_id(id);
+        }
+
+        /// 高清音质开关：true 取 192kbps，false 取 96kbps。下一首生效。
+        pub fn set_music_hifi(&mut self, on: bool) {
+            self.music.set_hifi(on);
+        }
+
+        /// 已下载曲目占用字节数。
+        pub fn music_cache_bytes(&self) -> u64 {
+            self.music.cache_bytes()
+        }
+
+        /// 清空曲目缓存，返回释放的字节数。
+        pub fn clear_music_cache(&self) -> u64 {
+            self.music.clear_cache()
         }
 
         /// 壳把当前天气码推过来，下一次取曲目单时按天气/时段选关键词。
@@ -1017,6 +1036,19 @@ impl AmbientEngine {
 
     /// 无 audio feature 的占位实现。
     pub fn set_music_client_id(&mut self, _id: &str) {}
+
+    /// 无 audio feature 的占位实现：音质档位不生效。
+    pub fn set_music_hifi(&mut self, _on: bool) {}
+
+    /// 无 audio feature 的占位实现。
+    pub fn music_cache_bytes(&self) -> u64 {
+        0
+    }
+
+    /// 无 audio feature 的占位实现。
+    pub fn clear_music_cache(&self) -> u64 {
+        0
+    }
 
     /// 无 audio feature 的占位实现：天气码不参与选曲。
     pub fn set_music_weather(&self, _code: u32) {}

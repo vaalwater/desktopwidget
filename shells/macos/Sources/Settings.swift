@@ -16,6 +16,20 @@ private func hourString(_ hour: Double) -> String {
     return String(format: "%02d:%02d", hh, mm < 60 ? mm : 0)
 }
 
+/// 性能优先模式的持久化开关。壳（帧循环、宠物）和设置面板共用这一份，
+/// 默认关闭；打开后关掉桌面宠物、帧率砍半、shader 走省电档。
+enum PerfMode {
+    static let key = "da.perfMode"
+    static let didChange = Notification.Name("da.perfModeChanged")
+
+    static var isOn: Bool { UserDefaults.standard.bool(forKey: key) }
+
+    static func set(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: key)
+        NotificationCenter.default.post(name: didChange, object: nil)
+    }
+}
+
 final class SettingsPanel: NSObject, NSWindowDelegate {
     static let hourKey = "da.lockHour"         // -1 = 跟随系统时间
 
@@ -29,6 +43,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     private var quickButtons: [NSButton] = []
     private var statusTimer: Timer?
     private var mapSwitch: TourSwitch!
+    private var perfCheck: NSButton!
 
     init(shellProvider: @escaping () -> OpaquePointer?) {
         self.shellProvider = shellProvider
@@ -81,7 +96,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        panel.title = "桌面小助理 · 设置"
+        panel.title = "仔坞Docklet · 设置"
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.delegate = self
@@ -181,6 +196,27 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         stack.addArrangedSubview(mapNote)
         mapNote.widthAnchor.constraint(equalTo: mapRow.widthAnchor).isActive = true
 
+        // ---- 性能 ----
+        stack.addArrangedSubview(spacer(8))
+        stack.addArrangedSubview(sectionTitle("性能"))
+
+        perfCheck = NSButton(
+            checkboxWithTitle: "性能优先",
+            target: self,
+            action: #selector(perfToggled)
+        )
+        perfCheck.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(perfCheck)
+
+        let perfNote = NSTextField(wrappingLabelWithString:
+            "关闭桌面宠物，渲染降到 15fps，云层走省电档。"
+        )
+        perfNote.font = .systemFont(ofSize: 11)
+        perfNote.textColor = .secondaryLabelColor
+        perfNote.preferredMaxLayoutWidth = 340
+        stack.addArrangedSubview(perfNote)
+        perfNote.widthAnchor.constraint(equalTo: mapRow.widthAnchor).isActive = true
+
         panel.contentView = NSView()
         panel.contentView?.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -190,6 +226,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
             stack.bottomAnchor.constraint(equalTo: panel.contentView!.bottomAnchor),
         ])
         // 内容分两段（时间 + 天气），固定高度比 fittingSize 可靠：后者在宽度未落定时会少算。
+        stack.layoutSubtreeIfNeeded()
         panel.contentView?.layoutSubtreeIfNeeded()
         let needed = stack.arrangedSubviews.reduce(CGFloat(0)) { $0 + $1.fittingSize.height }
             + CGFloat(max(0, stack.arrangedSubviews.count - 1)) * stack.spacing
@@ -215,6 +252,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         updateQuickTitles()
         updateStatus()
         mapSwitch.state = WeatherMapPanel.isCloudMapEnabled ? .on : .off
+        perfCheck.state = PerfMode.isOn ? .on : .off
     }
 
     private func currentLocalHour() -> Double {
@@ -269,6 +307,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
             self?.updateStatus()
         }
         if let statusTimer {
+            statusTimer.tolerance = 0.2
             RunLoop.main.add(statusTimer, forMode: .common)
         }
     }
@@ -282,6 +321,10 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
 
     @objc private func mapToggled() {
         WeatherMapPanel.setCloudMapEnabled(mapSwitch.state == .on)
+    }
+
+    @objc private func perfToggled() {
+        PerfMode.set(perfCheck.state == .on)
     }
 
     @objc private func lockToggled() {

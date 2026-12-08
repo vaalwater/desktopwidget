@@ -1166,8 +1166,14 @@ pub struct Pet3dRenderer {
     shadow_pipe: wgpu::RenderPipeline,
     globals: wgpu::Buffer,
     bones: wgpu::Buffer,
+    /// 延迟加载用：按需建模型时还要重建 bind group。
+    bgl: wgpu::BindGroupLayout,
     models: Vec<Option<Model>>,
     models_ball: Vec<Option<Model>>,
+    /// 与 `models` 一一对应：该只的模型是否已经尝试过加载（`None` 也可能是"加载过但没有"）。
+    loaded: Vec<bool>,
+    /// 当前常驻的 kind；切换时先卸旧的再载新的，常驻只留一只。
+    resident: Option<usize>,
     depth: Option<(u32, u32, wgpu::TextureView)>,
 }
 
@@ -1258,6 +1264,23 @@ const KINDS: [KindCfg; 6] = [
 ];
 
 /// (clip 候选名, 播放倍速)。候选按顺序找，第一个存在就用。
+/// 调试开关只在进程内读一次：这两处原本在 `draw` 里，等于**每帧**一次 `env::var`
+///（分配 + 加锁）。见 docs/性能瓶颈分析.md P0-2。
+static NO_CLIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static FORCED_YAW: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+
+fn no_clip() -> bool {
+    *NO_CLIP.get_or_init(|| std::env::var("DA_PET3D_NOCLIP").is_ok())
+}
+
+fn forced_yaw() -> Option<f32> {
+    *FORCED_YAW.get_or_init(|| {
+        std::env::var("DA_PET3D_YAW")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+    })
+}
+
 fn clip_for(kind: usize, action: PetAction) -> (&'static [&'static str], f32) {
     const IDLE: &[&str] = &["Idle"];
     match kind {
@@ -1505,21 +1528,11 @@ impl Pet3dRenderer {
                     .map(|g| Model::load(device, queue, g, &[], false, &globals, &bones, &bgl))
             })
             .collect();
-        let mut models: Vec<Option<Model>> = KINDS
-            .iter()
-            .map(|c| {
-                Some(Model::load(
-                    device,
-                    queue,
-                    c.glb,
-                    c.skip,
-                    c.static_rig,
-                    &globals,
-                    &bones,
-                    &bgl,
-                ))
-            })
-            .collect();
+        // 启动时**不**解析 6 只 GLB：每只都带一张 2K 贴图和一套几何，
+        // 全量加载是常驻内存最大的一块（实测 RSS 226MB vs 预算 120MB）。
+        // 改成谁上场谁加载，常驻只留一只；换一只的时候再载（见 `ensure_model`）。
+        let mut models: Vec<Option<Model>> = (0..KINDS.len()).map(|_| None).collect();
+        let mut loaded: Vec<bool> = vec![false; KINDS.len()];
         // 调试用：DA_PET3D_GLB=/path/x.glb 拿外部模型顶掉某一只
         if let Ok(p) = std::env::var("DA_PET3D_GLB") {
             if let Ok(bytes) = std::fs::read(&p) {
@@ -1539,6 +1552,7 @@ impl Pet3dRenderer {
                         &bones,
                         &bgl,
                     ));
+                    loaded[k] = true;
                 }
             }
         }
@@ -1548,17 +1562,53 @@ impl Pet3dRenderer {
             shadow_pipe,
             globals,
             bones,
+            bgl,
             models,
             models_ball,
+            loaded,
+            resident: None,
             depth: None,
         }
     }
 
-    /// 这一只有没有 3D 模型（没有就退回 2D 剪影）。
+    /// 需要时才把这一只的 GLB 解析成 GPU 资源（贴图 + 几何 + 蒙皮）。
+    /// 同时常驻的只保留一只：换一只时先把旧的放掉，避免模型随切换累积。
+    fn ensure_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, kind: usize) -> bool {
+        if kind >= KINDS.len() {
+            return false;
+        }
+        if self.loaded[kind] {
+            return self.models[kind].is_some();
+        }
+        if self.resident != Some(kind) {
+            for i in 0..self.models.len() {
+                if i != kind && self.loaded[i] {
+                    self.models[i] = None;
+                    self.loaded[i] = false;
+                }
+            }
+            self.resident = Some(kind);
+        }
+        let cfg = &KINDS[kind];
+        self.models[kind] = Some(Model::load(
+            device,
+            queue,
+            cfg.glb,
+            cfg.skip,
+            cfg.static_rig,
+            &self.globals,
+            &self.bones,
+            &self.bgl,
+        ));
+        self.loaded[kind] = true;
+        self.models[kind].is_some()
+    }
+
+    /// 这一只**能不能**有 3D 模型（模型是懒加载的，未加载不代表没有）。
     pub fn supports(&self, kind: u8) -> bool {
-        self.models
+        KINDS
             .get(kind as usize)
-            .map(|m| m.is_some())
+            .map(|c| !c.glb.is_empty())
             .unwrap_or(false)
     }
 
@@ -1604,17 +1654,40 @@ impl Pet3dRenderer {
         pose: &PetPose,
         opts: Pet3dOpts,
     ) -> bool {
-        let kind = pose.kind.index() as usize;
-        if self.models.get(kind).map(|m| m.is_none()).unwrap_or(true) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("da-pet3d encoder"),
+        });
+        if !self.encode(&mut encoder, device, queue, view, width, height, pose, opts) {
             return false;
         }
-        self.ensure_depth(device, width, height);
+        queue.submit(Some(encoder.finish()));
+        true
+    }
+
+    /// 把宠物 pass 记进调用方给的 encoder 里（不提交）。返回是否真的画了东西。
+    pub fn encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        pose: &PetPose,
+        opts: Pet3dOpts,
+    ) -> bool {
+        let kind = pose.kind.index() as usize;
         let pick_ball = opts.silhouette
             && self
                 .models_ball
                 .get(kind)
                 .map(|m| m.is_some())
                 .unwrap_or(false);
+        // 剪影用球内那套模型时不需要解析桌面模型；否则第一次上场就在这里加载。
+        if !pick_ball && !self.ensure_model(device, queue, kind) {
+            return false;
+        }
+        self.ensure_depth(device, width, height);
         let model = if pick_ball {
             self.models_ball[kind].as_ref()
         } else {
@@ -1628,7 +1701,7 @@ impl Pet3dRenderer {
         let action = PetAction::from_code(pose.action);
         let cfg = &KINDS[kind.min(KINDS.len() - 1)];
         let (candidates, speed) = clip_for(kind, action);
-        let clip = if std::env::var("DA_PET3D_NOCLIP").is_ok() {
+        let clip = if no_clip() {
             None
         } else {
             candidates
@@ -1713,10 +1786,8 @@ impl Pet3dRenderer {
         }
         // 默认 3/4 侧前视角：正对屏幕太"证件照"，纯侧面又看不出体积
         let mut yaw = 0.55f32 + cfg.yaw;
-        if let Ok(v) = std::env::var("DA_PET3D_YAW") {
-            if let Ok(a) = v.parse::<f32>() {
-                yaw = a;
-            }
+        if let Some(a) = forced_yaw() {
+            yaw = a;
         }
         extra_r = Q::rot_y(yaw).mul(extra_r);
         if pose.dragging > 0.001 {
@@ -1800,9 +1871,6 @@ impl Pet3dRenderer {
         }
         queue.write_buffer(&self.bones, 0, bytemuck::cast_slice(&flat));
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("da-pet3d encoder"),
-        });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("da-pet3d pass"),
@@ -1837,7 +1905,6 @@ impl Pet3dRenderer {
             pass.set_index_buffer(model.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..model.indices, 0, 0..1);
         }
-        queue.submit(Some(encoder.finish()));
         true
     }
 }

@@ -82,6 +82,14 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
     static let useFixedCityKey = "daUseFixedCity"
     static let fixedCityKey = "daFixedCity"
 
+    /// 上次用过的位置。TCC 授权按二进制签名记账，每次重新签名（本地构建）都会
+    /// 被当成一个新 App，授权就回到「未决定」；把位置存下来，重装/重签之后也能
+    /// 先把天气显示出来，而不是每次都逼用户再点一次「允许定位」。
+    private static let lastLatKey = "daLastPlaceLat"
+    private static let lastLonKey = "daLastPlaceLon"
+    private static let lastNameKey = "daLastPlaceName"
+    private static let lastAtKey = "daLastPlaceAt"
+
     static func useFixedCity() -> Bool {
         UserDefaults.standard.bool(forKey: useFixedCityKey)
     }
@@ -147,13 +155,32 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
         } else {
             switch CLLocationManager.authorizationStatus() {
             case .authorized, .authorizedAlways:
+                // 先用缓存立刻出天气，再静默取一次新位置修正。
+                if let cached = Self.cachedPlace() {
+                    applyPlace(cached)
+                    setState(.ready)
+                    refresh(force: false)
+                }
                 setState(.locating)
                 locationManager.requestLocation()
             case .denied, .restricted:
-                setState(.denied)
+                // 授权被拒或已被系统重置：有缓存就按缓存显示，别让天气直接空着。
+                if let cached = Self.cachedPlace() {
+                    applyPlace(cached)
+                    setState(.ready)
+                    refresh(force: false)
+                } else {
+                    setState(.denied)
+                }
             case .notDetermined:
-                // 启动不弹授权框；用户打开天气弹窗后点「重新定位」才会弹。
-                setState(.unauthorized)
+                // 启动不弹授权框；有缓存就先用缓存，等用户真正点「重新定位」再请求。
+                if let cached = Self.cachedPlace() {
+                    applyPlace(cached)
+                    setState(.ready)
+                    refresh(force: false)
+                } else {
+                    setState(.unauthorized)
+                }
             @unknown default:
                 setState(.unauthorized)
             }
@@ -163,7 +190,10 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
             self?.refresh(force: false)
         }
-        if let timer { RunLoop.main.add(timer, forMode: .common) }
+        if let timer {
+            timer.tolerance = 60
+            RunLoop.main.add(timer, forMode: .common)
+        }
     }
 
     /// 用户主动点天气弹窗里的「重新定位」时调用：这时才弹系统授权框。
@@ -268,6 +298,11 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         guard Self.debugPlace() == nil else { return }
+        // 已经有位置（缓存或上一次定位）就继续用，不要因为一次取位置失败把天气清空。
+        if place != nil {
+            NSLog("weather: 取位置失败，沿用上次位置（%@）", error.localizedDescription)
+            return
+        }
         // 授权已给但拿不到位置：按“不可用”处理，不退回任何非授权位置。
         setState(.denied)
     }
@@ -281,6 +316,9 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
         case .denied, .restricted:
             setState(.denied)
         case .notDetermined:
+            // 设 delegate 时系统会立刻回调一次 .notDetermined；此时若已经用缓存
+            // 把天气顶起来了，就不要退回「未授权」把数据清掉。
+            if Self.cachedPlace() != nil, place != nil { break }
             setState(.unauthorized)
         @unknown default:
             break
@@ -430,7 +468,27 @@ final class WeatherService: NSObject, CLLocationManagerDelegate {
     }
 
     /// 地点变化时，天气预报请求位置与云图中心同步切换。
+    /// 缓存里上次的位置；没有就返回 nil。
+    static func cachedPlace() -> WeatherPlace? {
+        let d = UserDefaults.standard
+        guard d.object(forKey: lastLatKey) != nil, d.object(forKey: lastLonKey) != nil else { return nil }
+        let lat = d.double(forKey: lastLatKey)
+        let lon = d.double(forKey: lastLonKey)
+        guard (-90...90).contains(lat), (-180...180).contains(lon) else { return nil }
+        let name = d.string(forKey: lastNameKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return WeatherPlace(name: (name?.isEmpty == false ? name! : "上次的位置"), lat: lat, lon: lon)
+    }
+
+    private static func savePlace(_ p: WeatherPlace) {
+        let d = UserDefaults.standard
+        d.set(p.lat, forKey: lastLatKey)
+        d.set(p.lon, forKey: lastLonKey)
+        d.set(p.name, forKey: lastNameKey)
+        d.set(Date().timeIntervalSince1970, forKey: lastAtKey)
+    }
+
     private func applyPlace(_ newPlace: WeatherPlace) {
+        Self.savePlace(newPlace)
         if let current = place, Self.samePlace(current, newPlace) { return }
         place = newPlace
         forecastPlace = newPlace

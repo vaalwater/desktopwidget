@@ -20,6 +20,10 @@ enum WindowScanner {
         }
 
         let screens = NSScreen.screens
+        // 屏幕并集只算一次：原来写在循环里，等于每个窗口都重算一遍。
+        let union = screens.reduce(CGRect.null) { acc, screen in
+            acc.isNull ? screen.frame : acc.union(screen.frame)
+        }
         var seen = Set<String>()
         var result: [CGRect] = []
 
@@ -44,9 +48,6 @@ enum WindowScanner {
 
             // 窗口可能有一部分探出屏幕（比如整扇窗挂在屏幕上方）：钳进屏幕，
             // 这样"屋顶"永远在看得见的地方，宠物不会跳到屏幕外面去。
-            let union = screens.reduce(CGRect.null) { acc, screen in
-                acc.isNull ? screen.frame : acc.union(screen.frame)
-            }
             var rect = CGRect(
                 x: cg.minX,
                 y: flipBase - cg.maxY,

@@ -290,6 +290,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var settingsPanel: SettingsPanel!
     private var pet: PetController?
+    /// 性能优先模式（通用设置里可开关）：关宠物、帧率砍半、shader 走省电档。
+    private var perfMode = PerfMode.isOn
+    /// 半帧计数：性能优先时每两帧只渲染一帧，30fps → 15fps。
+    private var perfSkip = 0
     private var screenshot: ScreenshotController!
     private var screenshotHotKeys: ScreenshotHotKeys?
     private var screenRecorder: ScreenRecorderController!
@@ -365,8 +369,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startTimers()
         pet = PetController(shell: { [weak self] in self?.shell }, ballWindow: window)
         pet?.start()
+        pet?.setPerfMode(perfMode)
+        NotificationCenter.default.addObserver(
+            forName: PerfMode.didChange, object: nil, queue: .main
+        ) { [weak self] _ in self?.perfModeChanged() }
         startWeather()
-        // 调试钩子：`DA_OPEN_TRANSFER=1` 启动后直接打开文件传输页（UI 回归用）。
+        // 调试钩子：`DA_OPEN_TRANSFER=1` 启动后直接打开网上邻居页（UI 回归用）。
         if ProcessInfo.processInfo.environment["DA_OPEN_TRANSFER"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 self?.openTransfer()
@@ -445,6 +453,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if startWithOnboarding {
             showOnboarding()
         }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard let shell else { return }
+        _ = da_transfer_start(shell)
+        _ = da_transfer_announce(shell)
+        applyPowerPolicy()
+    }
+
+    /// 通用设置里「性能优先」被拨动：立即生效，不用重启。
+    private func perfModeChanged() {
+        perfMode = PerfMode.isOn
+        perfSkip = 0
+        pet?.setPerfMode(perfMode)
+        applyPowerPolicy()
+        // 恢复时让宠物重新出场，否则要等下一个漫游周期。
+        if !perfMode, let shell { da_pet_show(shell) }
+        NSLog("DesktopAssistant: perf mode = \(perfMode)")
+    }
+
+    /// 省电档：热节流或低电量时让 shader 降质量（云层少两级 FBM、粒子减到六成）。
+    /// `DA_LOWPOWER=1|0` 可强制，用于视觉回归对比。
+    private func applyPowerPolicy() {
+        guard let shell else { return }
+        let info = ProcessInfo.processInfo
+        let forced = ProcessInfo.processInfo.environment["DA_LOWPOWER"]
+            .flatMap { Int32($0) }
+        let on: Bool
+        switch forced {
+        case 1?: on = true
+        case 0?: on = false
+        default:
+            let hot = info.thermalState == .serious || info.thermalState == .critical
+            // 性能优先也走同一条降级路径：云层 octave 降、粒子减到六成。
+            on = hot || info.isLowPowerModeEnabled || perfMode
+        }
+        da_shell_set_low_power(shell, on)
+        NSLog("DesktopAssistant: low power = \(on) (thermal=\(info.thermalState.rawValue), forced=\(forced.map(String.init) ?? "-"))")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -540,8 +586,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return false
         }
         shell = newShell
-        // 互传服务开机即启动：即使没打开传输面板，Mac 也要能在手机端显示在线。
+        applyPowerPolicy()
+        // 热节流 / 低电量变化时重新评估省电档（合盖外接显示照样会烫）。
+        NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.applyPowerPolicy() }
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main
+        ) { [weak self] _ in self?.applyPowerPolicy() }
+        // 互传服务开机即启动并立即广播：即使没打开网上邻居，Mac 也要能在手机端显示在线。
         _ = da_transfer_start(newShell)
+        _ = da_transfer_announce(newShell)
         // 调试钩子：`DA_WEATHER_AUDIO=1`（bit0 雨 bit1 风 bit2 水）开机即开天气床。
         if let raw = ProcessInfo.processInfo.environment["DA_WEATHER_AUDIO"],
            let mask = UInt32(raw) {
@@ -595,11 +650,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startTimers() {
         lastFrame = DispatchTime.now()
+        // 定时器一律给 tolerance：默认 0 意味着"到点必须立刻唤醒"，
+        // 系统就没法把相邻几次唤醒合并，表现为功耗高、CPU 锯齿。见 docs/性能瓶颈分析.md P1-2。
         frameTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) {
             [weak self] _ in
             self?.frameTick()
         }
         if let frameTimer {
+            frameTimer.tolerance = 0.003
             RunLoop.main.add(frameTimer, forMode: .common)
         }
 
@@ -608,6 +666,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.updateHitTest()
         }
         if let hoverTimer {
+            hoverTimer.tolerance = 0.02
             RunLoop.main.add(hoverTimer, forMode: .common)
         }
 
@@ -617,18 +676,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.refreshMusic()
         }
         if let musicTimer {
+            musicTimer.tolerance = 0.1
             RunLoop.main.add(musicTimer, forMode: .common)
         }
     }
 
     private func frameTick() {
         guard let shell else { return }
+        // 性能优先：两帧只渲染一帧。这里不更新 lastFrame，下一次真正渲染时
+        // elapsed 会自然累积到 ~66ms，模拟速度不变，只是画面变成 15fps。
+        if perfMode {
+            perfSkip += 1
+            if perfSkip % 2 == 1 { return }
+        }
         let now = DispatchTime.now()
         let elapsedMs = Double(now.uptimeNanoseconds - lastFrame.uptimeNanoseconds) / 1_000_000
         lastFrame = now
         // 隐藏、引导、截屏/录屏期间的 orderOut 都应停掉模拟与音频床，
         // 不再让 30fps 定时器空跑完整渲染。
-        let shouldPause = hidden || onboardingActive || !window.isVisible
+        // 另外：整个球被别的窗口盖住（occlusionState 不含 visible）时也停——
+        // 用户看不见的东西没必要每帧算一遍着色器（DESIGN §13 的"停渲"一档）。
+        // 但小动物正在桌面上活动时不能停：它和球是两个窗口，球被盖住不影响它。
+        let occluded = !window.occlusionState.contains(.visible)
+        let petAlive = pet?.needsFrames ?? false
+        let shouldPause = hidden || onboardingActive || !window.isVisible || (occluded && !petAlive)
         if shouldPause != lastCorePaused {
             da_shell_set_paused(shell, shouldPause)
             lastCorePaused = shouldPause
@@ -704,7 +775,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 启动时把版本和"是不是已经有旧实例在跑"说清楚
     private func announceBuild() {
         let stamp = buildStamp()
-        statusItem.button?.toolTip = "桌面小助理 · 构建 \(stamp)"
+        statusItem.button?.toolTip = "仔坞Docklet · 构建 \(stamp)"
         NSLog("da-build: 构建时间 %@ 进程 %d", stamp, ProcessInfo.processInfo.processIdentifier)
         guard let id = Bundle.main.bundleIdentifier else { return }
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: id)
@@ -719,14 +790,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let button = statusItem.button {
             if let symbol = NSImage(
                 systemSymbolName: "circle.hexagongrid.fill",
-                accessibilityDescription: "桌面小助理"
+                accessibilityDescription: "仔坞Docklet"
             ) {
                 symbol.isTemplate = true
                 button.image = symbol
             } else {
                 button.title = "◉"
             }
-            button.toolTip = "桌面小助理"
+            button.toolTip = "仔坞Docklet"
         }
 
         let menu = NSMenu()
@@ -758,7 +829,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(weatherItem)
 
         let transferItem = NSMenuItem(
-            title: "文件传输…",
+            title: "网上邻居…",
             action: #selector(openTransfer),
             keyEquivalent: ""
         )

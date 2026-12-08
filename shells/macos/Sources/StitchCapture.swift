@@ -442,6 +442,10 @@ final class StitchCameraController {
     private(set) var liveCheck: LiveCheck?
     private var liveMisses = 0
     private var liveTimer: Timer?
+    /// 鬼影探测的配准计算跑在这条串行队列上（不进主线程）。
+    private let probeQueue = DispatchQueue(label: "da.stitch.ghostprobe", qos: .userInitiated)
+    /// 上一次探测还没算完就不再发新的：宁可少一次，也不排队。
+    private var probeInFlight = false
 
     /// 鬼影取哪一截内容：默认取上一张的边缘一条；
     /// "中心"功能可以让用户从缩略图里指定一块（内容不在边上时靠这个）
@@ -531,9 +535,14 @@ final class StitchCameraController {
         // 光靠 mouseMoved 更新穿透状态会漏：鼠标从窗口上方直接压到按钮/边框时，
         // 那一下点击可能还被忽略着。定时对一次状态，代价极低。
         passthroughTimer?.invalidate()
-        passthroughTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        // 只决定 ignoresMouseEvents，10Hz 已远超人手能感知的差别；
+        // 原来 30Hz 且 tolerance=0，等于每秒 30 次固定唤醒。
+        let pass = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             self?.updatePassthrough()
         }
+        pass.tolerance = 0.02
+        RunLoop.main.add(pass, forMode: .common)
+        passthroughTimer = pass
     }
 
     func close() {
@@ -543,6 +552,7 @@ final class StitchCameraController {
         flashTimer = nil
         liveTimer?.invalidate()
         liveTimer = nil
+        probeInFlight = false
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         if let dragMonitor { NSEvent.removeMonitor(dragMonitor) }
@@ -2135,9 +2145,12 @@ final class StitchCameraController {
         guard liveTimer == nil else { return }
         // 必须挂 .common：鼠标拖动期间主 runloop 在 eventTracking mode，
         // scheduledTimer 只会进 default mode，一帧都不走。
-        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+        // 0.2 → 0.33s：单次配准搬到后台后，主线程只剩一次抓帧；
+        // 角标晚 0.13s 更新，人手感知不到，但抓帧次数少了四成。
+        let timer = Timer(timeInterval: 1.0 / 3.0, repeats: true) { [weak self] _ in
             self?.probeLive()
         }
+        timer.tolerance = 0.05
         RunLoop.main.add(timer, forMode: .common)
         liveTimer = timer
         probeLive()
@@ -2159,9 +2172,13 @@ final class StitchCameraController {
 
     /// 只看鬼影那一条：鬼影图在这条位置上的像素 vs 实时画面同一位置的像素。
     /// 拿整屏跟上一张比量的是"这一屏变了多少"，鬼影对上了反而分数低。
-    private func probeGhostBand(current: CGImage) -> (ok: Bool, percent: Double, distance: Double)? {
+    ///
+    /// 这里只做**几何裁剪**（微秒级），真正的相关计算交给后台队列（见 `probeLive`）：
+    /// 一个宽 3000px 的条带做稠密 NCC 搜索是几十毫秒到上百毫秒的量级，
+    /// 原来每 200ms 在主线程跑一次，正是拼接面板"发涩"的根源。
+    private func ghostProbeInputs(current: CGImage) -> (template: CGImage, sample: CGImage)? {
         // 没有鬼影要画 = 相对位移已经归零，内容正好对上就是 100%
-        guard let layout = ghostLayout() else { return (true, 100, 0) }
+        guard let layout = ghostLayout() else { return nil }
         let frame = frameInWindow
         let band = layout.dest.intersection(frame)
         guard band.width >= 32, band.height >= 24,
@@ -2191,14 +2208,41 @@ final class StitchCameraController {
             height: band.height * sy
         )
         guard let sample = current.cropping(to: crop.integral) else { return nil }
+        return (template, sample)
+    }
 
-        guard let match = StitchRegister.match(previous: template, current: sample, prior: .none) else {
-            return (false, 0, 999)
+    /// 把后台算好的结论落到角标上（主线程）。
+    private func applyGhostProbe(hadInput: Bool, match: StitchMatch?) {
+        guard !closed, ghost != nil else { return }
+        guard hadInput else {
+            // 这一帧算不出来：留着上次结论别闪；连着多次都不行才换成"等待"
+            liveMisses += 1
+            if liveMisses >= 5 {
+                liveCheck = LiveCheck(ok: false, text: "等待画面…")
+                view.needsDisplay = true
+            }
+            return
+        }
+        liveMisses = 0
+        guard let match else {
+            liveCheck = LiveCheck(ok: false, text: "鬼影没对上 · 把那条内容挪到鬼影下面")
+            view.needsDisplay = true
+            return
         }
         let dist = (match.dx * match.dx + match.dy * match.dy).squareRoot()
         let percent = max(0, min(100, (1 - dist / 64) * 100))
         let ok = match.confidence >= 0.45 && dist <= 6
-        return (ok, percent, dist)
+        if ok {
+            liveCheck = LiveCheck(
+                ok: true, text: String(format: "鬼影对齐 %.0f%% · 可以按", percent)
+            )
+        } else {
+            liveCheck = LiveCheck(
+                ok: false,
+                text: String(format: "鬼影对齐 %.0f%% · 还差 %.0f px", percent, dist)
+            )
+        }
+        view.needsDisplay = true
     }
 
     private func probeLive() {
@@ -2235,31 +2279,29 @@ final class StitchCameraController {
             liveCheck = check.ok
                 ? LiveCheck(ok: true, text: String(format: "已对上 · 偏 %.0f px，可以按", dist))
                 : LiveCheck(ok: false, text: check.message ?? "对不上")
-        } else {
-            guard let probe = probeGhostBand(current: cropped) else {
-                // 这一帧算不出来：留着上次结论别闪；连着多次都不行才换成"等待"
-                liveMisses += 1
-                if liveMisses >= 5 {
-                    liveCheck = LiveCheck(ok: false, text: "等待画面…")
-                    view.needsDisplay = true
-                }
-                return
-            }
-            liveMisses = 0
-            if probe.ok {
-                liveCheck = LiveCheck(
-                    ok: true, text: String(format: "鬼影对齐 %.0f%% · 可以按", probe.percent)
-                )
-            } else if probe.distance >= 999 {
-                liveCheck = LiveCheck(ok: false, text: "鬼影没对上 · 把那条内容挪到鬼影下面")
-            } else {
-                liveCheck = LiveCheck(
-                    ok: false,
-                    text: String(format: "鬼影对齐 %.0f%% · 还差 %.0f px", probe.percent, probe.distance)
-                )
+            view.needsDisplay = true
+            return
+        }
+
+        // 上一帧还在算就跳过这一拍：宁可角标慢 0.2s，也不排队把主线程拖住。
+        guard !probeInFlight else { return }
+        guard let input = ghostProbeInputs(current: cropped) else {
+            applyGhostProbe(hadInput: false, match: nil)
+            return
+        }
+        probeInFlight = true
+        probeQueue.async { [weak self] in
+            // 纯函数版本：不碰 StitchRegister 的 static，可以安全地在后台跑。
+            let verdict = StitchRegister.matchValue(
+                previous: input.template, current: input.sample, prior: .none
+            )
+            let match = verdict.match
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.probeInFlight = false
+                self.applyGhostProbe(hadInput: true, match: match)
             }
         }
-        view.needsDisplay = true
     }
 
     /// 检视窗里点某一块 = 删掉重拍：撤掉这一块，收干净基准，让用户重新定中心。

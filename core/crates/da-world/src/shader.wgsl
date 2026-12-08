@@ -33,6 +33,12 @@ struct Uniforms {
 @group(0) @binding(1) var city_tex: texture_2d<f32>;
 @group(0) @binding(2) var city_samp: sampler;
 
+/// 省电档开关（热节流 / 低电量时由壳置 1）。落在 `sky_top.w` 这个原本空着的槽位
+/// （`glow.w` 已经被 iOS 的画布宽高比占用，别动它）。
+fn isLowPower() -> bool {
+    return u.sky_top.w > 0.5;
+}
+
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -585,11 +591,15 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // 无云时直接跳过 8 octave 的 3D FBM；这是全屏 shader 最大的一笔计算。
     if (coverage > 0.002) {
         let altFade = smoothstep(0.02, 0.10, n.y) * smoothstep(0.82, 0.66, n.y);
-        let shape = cloudFBM(cpShape * vec3<f32>(1.6, 0.5, 1.6), 3);
+        // 省电档：形状 3→2、细节 4→3，7 次 3D 噪声降到 5 次。
+        // 云形是低频的，少一级在手机屏上看不出结构差别，只少一点毛边。
+        let octShape = select(3, 2, isLowPower());
+        let octDetail = select(4, 3, isLowPower());
+        let shape = cloudFBM(cpShape * vec3<f32>(1.6, 0.5, 1.6), octShape);
         let threshold = mix(0.52, 0.10, coverage);
         let shaped = clamp((shape - threshold) / max(1.0 - threshold, 1e-4), 0.0, 1.0);
         // 细节 5 → 4 octave：最后一级对可见云形贡献很小，先省 1/8 噪声。
-        let detail = cloudFBM(cpDetail * vec3<f32>(9.6, 3.0, 9.6), 4);
+        let detail = cloudFBM(cpDetail * vec3<f32>(9.6, 3.0, 9.6), octDetail);
         let detailStrength = 0.35;
         let density = max((shaped - detail * detailStrength) * altFade, 0.0);
         let cloudCover = smoothstep(0.015, 0.14, density);
@@ -1402,6 +1412,10 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         // 强度参与：越强粒子越多、越实
         let inten = select(u.snow, u.rain, isRain);
         count = floor(count * 1.40 * (0.55 + 0.65 * clamp(inten, 0.0, 1.0)));
+        // 省电档：粒子数砍到六成。雨雪是纯装饰，热起来先减它不影响场景语义。
+        if (isLowPower()) {
+            count = floor(count * 0.6);
+        }
         aLo = aLo * (0.75 + 0.35 * inten);
         aHi = aHi * (0.75 + 0.35 * inten);
         // 风：原式里 wind 直接乘 speed.x，这里换成 uv 尺度的横漂

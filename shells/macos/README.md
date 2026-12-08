@@ -86,24 +86,24 @@ P0-5 会把同一组能力换成 uniffi 生成绑定，窗口/生命周期设计
 
 ```bash
 ./build.sh
-open build/DesktopAssistant.app
+open build/仔坞Docklet.app
 # 或直接跑二进制看 stderr：
-./build/DesktopAssistant.app/Contents/MacOS/DesktopAssistant
+./build/仔坞Docklet.app/Contents/MacOS/DesktopAssistant
 # 调试：启动即下雨（菜单里已不再提供下雨开关，仅保留调试入口）
-DA_RAIN=0.6 ./build/DesktopAssistant.app/Contents/MacOS/DesktopAssistant
+DA_RAIN=0.6 ./build/仔坞Docklet.app/Contents/MacOS/DesktopAssistant
 # 看不同时刻的天色（钉住本地时钟；不设则跟随真实时间）
-DA_HOUR=6.6 ./build/DesktopAssistant.app/Contents/MacOS/DesktopAssistant
+DA_HOUR=6.6 ./build/仔坞Docklet.app/Contents/MacOS/DesktopAssistant
 # 启动即打开设置面板（截图回归用）
-DA_SETTINGS=1 ./build/DesktopAssistant.app/Contents/MacOS/DesktopAssistant
+DA_SETTINGS=1 ./build/仔坞Docklet.app/Contents/MacOS/DesktopAssistant
 # 直接看某一景（0 山地湖 1 沙漠 2 海洋 3 小岛 4 乡村 5 城市）
-DA_SCENE=2 ./build/DesktopAssistant.app/Contents/MacOS/DesktopAssistant
+DA_SCENE=2 ./build/仔坞Docklet.app/Contents/MacOS/DesktopAssistant
 ```
 
 `build.sh` 做三件事：
 
 1. `cargo build --release -p da-ffi`，产出 `libda_ffi.a`；
 2. `swiftc` 编译 `Sources/*.swift`（含 `Screenshot.swift`），链接 staticlib 与系统 framework（Carbon / ApplicationServices 用于全局热键与权限判定）；
-3. 组装 `build/DesktopAssistant.app`，ad-hoc 签名。
+3. 组装 `build/仔坞Docklet.app`，ad-hoc 签名。
 
 ## 已实现
 

@@ -88,8 +88,12 @@ final class PetController: NSObject, NSMenuDelegate {
     private var enabled = true
     /// 引导页等场景下整体压住宠物：不渲染、不显示、不接受交互。
     private var suppressed = false
+    /// 性能优先模式：整只宠物停掉（不扫描窗口、不渲染、不交互）。
+    private var perfMode = false
     private var lastFromRight: Int32 = -99
-    private var debugLog: Bool { ProcessInfo.processInfo.environment["DA_PET_LOG"] != nil }
+    /// 环境变量只读一次：`ProcessInfo.environment` 每次访问都要现拼一份字典，
+    /// 而它在 `positionPanel` 里是**每帧**被问到的。
+    private lazy var debugLog: Bool = ProcessInfo.processInfo.environment["DA_PET_LOG"] != nil
     private var scalePt: CGFloat = 64
     private var frameParity = 0
     private var lastStateCode: UInt32 = 0
@@ -225,6 +229,7 @@ final class PetController: NSObject, NSMenuDelegate {
         let hit = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             self?.pollHit()
         }
+        hit.tolerance = 0.004
         RunLoop.main.add(hit, forMode: .common)
         hitTimer = hit
 
@@ -232,13 +237,32 @@ final class PetController: NSObject, NSMenuDelegate {
         let scan = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.pushCandidates()
         }
+        scan.tolerance = 0.2
         RunLoop.main.add(scan, forMode: .common)
         scanTimer = scan
         pushCandidates()
     }
 
+    /// 性能优先模式开/关：开时把宠物整体收起来，不留后台扫描与渲染。
+    func setPerfMode(_ on: Bool) {
+        guard perfMode != on else { return }
+        perfMode = on
+        if on {
+            panel?.orderOut(nil)
+            dragging = false
+            detached = false
+            hovered = false
+        }
+    }
+
+    /// 宠物窗此刻是否在显示：球被遮挡时，只要它还在桌面上就不能停主循环。
+    var needsFrames: Bool {
+        guard enabled, !suppressed, !perfMode else { return false }
+        return panel?.isVisible ?? false
+    }
+
     private func pushCandidates() {
-        guard enabled, let shell = shellProvider() else { return }
+        guard enabled, !perfMode, let shell = shellProvider() else { return }
         var rects = WindowScanner.candidates(excluding: ProcessInfo.processInfo.processIdentifier)
         // 联调：`DA_PET_FAKE_WIN="x,y,w,h"` 指定一个假窗口，免得受"看不到别的窗口"影响
         if let spec = ProcessInfo.processInfo.environment["DA_PET_FAKE_WIN"] {
@@ -265,6 +289,10 @@ final class PetController: NSObject, NSMenuDelegate {
     /// 由 `AppDelegate.frameTick` 调用，与球共用同一个 dt。
     func tick(dtMs: UInt32) {
         guard enabled, let shell = shellProvider() else { return }
+        if perfMode {
+            if let panel, panel.isVisible { panel.orderOut(nil) }
+            return
+        }
         if suppressed {
             if let panel, panel.isVisible { panel.orderOut(nil) }
             return
@@ -331,7 +359,7 @@ final class PetController: NSObject, NSMenuDelegate {
         if abs(panel.frame.origin.x - origin.x) > 0.2 || abs(panel.frame.origin.y - origin.y) > 0.2 {
             panel.setFrameOrigin(origin)
         }
-        if ProcessInfo.processInfo.environment["DA_PET_LOG"] != nil, logTick % 60 == 0 {
+        if debugLog, logTick % 60 == 0 {
             NSLog("[panel] pos=(%.0f,%.0f) origin=(%.0f,%.0f) size=%.0f screen=%@",
                   xy[0], xy[1], origin.x, origin.y, petWindowSize, NSScreen.screens.first?.frame.debugDescription ?? "-")
         }

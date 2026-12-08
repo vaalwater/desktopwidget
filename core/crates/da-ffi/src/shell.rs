@@ -6,7 +6,7 @@
 //! 这层是**临时桥**：P0-5 会把同一组能力换成 uniffi 生成绑定，
 //! 届时 Swift 侧只换 import，不换窗口/生命周期设计。
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void, CStr};
 
 use da_types::pet::PetPose;
 use da_types::PrecipKind;
@@ -54,6 +54,8 @@ pub struct DaShell {
     pet3d: da_world::Pet3dRenderer,
     /// `DA_PET_LOG=1` 时每秒打一行状态。
     log_frames: u32,
+    /// 省电档：热节流 / 低电量时置位，shader 减云层 octave、粒子减到六成。
+    low_power: bool,
     /// iOS 全屏场景：方形铺满、无球体裁剪、宠物用球外形象站在画面里。
     stage: bool,
     /// 舞台的逻辑尺寸（pt），用于把桌面宠物 AI 的坐标投到全屏画布。
@@ -155,8 +157,13 @@ impl DaView {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        // 一帧只建一个 encoder、只 submit 一次：球 / 宠物 / 上屏三层记进同一条命令缓冲。
+        // 三次 submit 会各带一次 GPU 前端同步，30fps 下是白花的固定开销。
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("da-shell frame"),
+        });
         if let Some(renderer) = self.ball_renderer.as_ref() {
-            renderer.draw(device, queue, &self.offscreen.view);
+            renderer.encode(&mut encoder, &self.offscreen.view);
         }
         // 球内动物：叠在场景之上、blit 之前，所以和球一起被超采样。
         if let Some((renderer, pose)) = pet {
@@ -167,7 +174,8 @@ impl DaView {
                     if let Some(r3) = pet3d {
                         // 球内：真 3D 但压成深色剪影，并裁进圆盘
                         let r = ow as f32 * 0.5 * 0.985;
-                        painted = r3.draw(
+                        painted = r3.encode(
+                            &mut encoder,
                             device,
                             queue,
                             &self.offscreen.view,
@@ -184,7 +192,8 @@ impl DaView {
                     }
                 } else if let Some(r3) = pet3d {
                     // iOS 全屏：站着的桌面宠物，保留本色，不裁圆盘、不画地面阴影。
-                    painted = r3.draw(
+                    painted = r3.encode(
+                        &mut encoder,
                         device,
                         queue,
                         &self.offscreen.view,
@@ -201,12 +210,13 @@ impl DaView {
                 }
                 if !painted {
                     renderer.update(queue, pose);
-                    renderer.draw(device, queue, &self.offscreen.view, false);
+                    renderer.encode(&mut encoder, &self.offscreen.view, false);
                 }
             }
         }
         self.blitter
-            .draw(device, queue, &self.offscreen.bind_group, &view);
+            .encode(&mut encoder, &self.offscreen.bind_group, &view);
+        queue.submit(Some(encoder.finish()));
         frame.present();
         0
     }
@@ -232,11 +242,15 @@ impl DaView {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("da-pet frame"),
+        });
         let (ow, oh) = self.offscreen.size();
         let mut painted = false;
         if pose.motion > 0.5 {
             if let Some(r3) = pet3d {
-                painted = r3.draw(
+                painted = r3.encode(
+                    &mut encoder,
                     device,
                     queue,
                     &self.offscreen.view,
@@ -247,7 +261,7 @@ impl DaView {
                 );
             }
         }
-        if std::env::var("DA_PET3D_LOG").is_ok() {
+        if pet3d_log_enabled() {
             eprintln!(
                 "pet3d: motion={:.2} kind={} alpha={:.2} act={} p={:.2} scale={:.1} origin={:?} off={}x{} painted={}",
                 pose.motion, pose.kind.index(), pose.alpha, pose.action, pose.act_p, pose.scale_px, pose.origin_px, ow, oh, painted
@@ -256,11 +270,12 @@ impl DaView {
         if !painted {
             if let Some(renderer) = self.pet_renderer.as_ref() {
                 renderer.update(queue, pose);
-                renderer.draw(device, queue, &self.offscreen.view, true);
+                renderer.encode(&mut encoder, &self.offscreen.view, true);
             }
         }
         self.blitter
-            .draw(device, queue, &self.offscreen.bind_group, &view);
+            .encode(&mut encoder, &self.offscreen.bind_group, &view);
+        queue.submit(Some(encoder.finish()));
         frame.present();
         0
     }
@@ -388,6 +403,7 @@ impl DaShell {
             pet_renderer,
             pet3d,
             log_frames: 0,
+            low_power: false,
             stage,
             stage_pt: None,
             stage_bottom_pt: 0.0,
@@ -463,7 +479,7 @@ impl DaShell {
         } else {
             self.ball_pet_pose()
         };
-        if std::env::var("DA_PET_LOG").is_ok() {
+        if pet_log_enabled() {
             self.log_frames += 1;
             if self.log_frames % 30 == 0 {
                 let pet = self.core.pet();
@@ -485,6 +501,10 @@ impl DaShell {
         }
         let stage = self.stage;
         let mut uniform = world.to_uniform();
+        if self.low_power {
+            // sky_top.w 是空槽位：0 = 全质量、1 = 省电档（见 shader 的 isLowPower）。
+            uniform[15] = 1.0;
+        }
         if stage {
             // 关闭圆盘裁剪 / 描边 / 球内箭头，场景铺满整个视口。
             uniform[28] = 1.0;
@@ -517,6 +537,19 @@ impl DaShell {
     }
 }
 
+/// 调试开关只在进程内读一次：`std::env::var` 每次都要分配并加锁，
+/// 而这几处原本是**每帧**调用（见 docs/性能瓶颈分析.md P0-2）。
+static PET_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static PET3D_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn pet_log_enabled() -> bool {
+    *PET_LOG.get_or_init(|| std::env::var("DA_PET_LOG").is_ok())
+}
+
+fn pet3d_log_enabled() -> bool {
+    *PET3D_LOG.get_or_init(|| std::env::var("DA_PET3D_LOG").is_ok())
+}
+
 /// 超采样倍数：默认 1。Retina 的 backing scale 已经提供原生像素密度，
 /// 再超采样会把 fragment 工作量放大 4 倍；需要更细的边缘时可用 `DA_SS=2`。
 fn super_sample() -> u32 {
@@ -532,7 +565,7 @@ fn super_sample() -> u32 {
 /// ABI 版本，Swift 侧可断言；改动函数签名时 +1。
 #[no_mangle]
 pub extern "C" fn da_abi_version() -> u32 {
-    14
+    17
 }
 
 /// 创建壳。失败返回空指针，并往 stderr 打原因。
@@ -923,6 +956,15 @@ pub extern "C" fn da_shell_set_paused(shell: *mut DaShell, paused: bool) {
     }
 }
 
+/// 省电档（ABI v15）：热节流 / 低电量时由壳置 1，shader 降云层 octave、粒子减到六成。
+/// 视觉上是"云少一点毛边、雨雪稀一点"，不改场景语义。
+#[no_mangle]
+pub extern "C" fn da_shell_set_low_power(shell: *mut DaShell, on: bool) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.low_power = on;
+    }
+}
+
 /// ---- Jamendo 音乐控制（C ABI v6）----
 
 #[cfg(feature = "audio")]
@@ -1153,6 +1195,52 @@ pub extern "C" fn da_music_set_client_id(shell: *mut DaShell, client_id: *const 
 #[no_mangle]
 pub extern "C" fn da_music_set_client_id(_shell: *mut DaShell, _client_id: *const c_char) {}
 
+/// 高清音质开关：1 = 192kbps，0 = 96kbps。下一首曲目生效。
+#[cfg(feature = "audio")]
+#[no_mangle]
+pub extern "C" fn da_music_set_hifi(shell: *mut DaShell, on: c_int) {
+    let Some(shell) = (unsafe { shell.as_mut() }) else { return };
+    if let Some(audio) = shell.audio.as_mut() {
+        audio.set_music_hifi(on != 0);
+    }
+}
+
+#[cfg(not(feature = "audio"))]
+#[no_mangle]
+pub extern "C" fn da_music_set_hifi(_shell: *mut DaShell, _on: c_int) {}
+
+/// 音乐缓存占用字节数（设置页展示用）。
+#[cfg(feature = "audio")]
+#[no_mangle]
+pub extern "C" fn da_music_cache_bytes(shell: *mut DaShell) -> u64 {
+    unsafe { shell.as_ref() }
+        .and_then(|s| s.audio.as_ref())
+        .map(|audio| audio.music_cache_bytes())
+        .unwrap_or(0)
+}
+
+#[cfg(not(feature = "audio"))]
+#[no_mangle]
+pub extern "C" fn da_music_cache_bytes(_shell: *mut DaShell) -> u64 {
+    0
+}
+
+/// 清空已下载曲目缓存，返回释放的字节数。
+#[cfg(feature = "audio")]
+#[no_mangle]
+pub extern "C" fn da_music_clear_cache(shell: *mut DaShell) -> u64 {
+    unsafe { shell.as_mut() }
+        .and_then(|s| s.audio.as_mut())
+        .map(|audio| audio.clear_music_cache())
+        .unwrap_or(0)
+}
+
+#[cfg(not(feature = "audio"))]
+#[no_mangle]
+pub extern "C" fn da_music_clear_cache(_shell: *mut DaShell) -> u64 {
+    0
+}
+
 #[cfg(feature = "audio")]
 #[no_mangle]
 pub extern "C" fn da_music_has_client_id(shell: *mut DaShell) -> bool {
@@ -1170,6 +1258,22 @@ pub extern "C" fn da_music_track_duration(shell: *mut DaShell) -> u32 {
         .and_then(|audio| audio.current_track())
         .map(|track| track.duration_secs)
         .unwrap_or(0)
+}
+
+/// 当前曲目播放位置（秒）；无曲目时为 0。
+#[cfg(feature = "audio")]
+#[no_mangle]
+pub extern "C" fn da_music_position(shell: *mut DaShell) -> f32 {
+    unsafe { shell.as_ref() }
+        .and_then(|s| s.audio.as_ref())
+        .map(|audio| audio.music_position())
+        .unwrap_or(0.0)
+}
+
+#[cfg(not(feature = "audio"))]
+#[no_mangle]
+pub extern "C" fn da_music_position(_shell: *mut DaShell) -> f32 {
+    0.0
 }
 
 /// 曲目 UTF-8 字段写入 `out`（含结尾 0）。字段编号见 da_ffi.h，成功返回 0。
@@ -1424,6 +1528,14 @@ pub extern "C" fn da_pet_go_home(shell: *mut DaShell) {
 pub extern "C" fn da_pet_hide(shell: *mut DaShell) {
     if let Some(shell) = unsafe { shell.as_mut() } {
         shell.core.pet_mut().hide();
+    }
+}
+
+/// 取消「藏起来」，让宠物按正常节奏回到场（性能优先模式关掉时用）。
+#[no_mangle]
+pub extern "C" fn da_pet_show(shell: *mut DaShell) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().cancel_hide();
     }
 }
 
@@ -1701,6 +1813,56 @@ pub extern "C" fn da_transfer_refresh_code(shell: *mut DaShell) -> u32 {
     }
 }
 
+/// 用口令验证并添加设备：0 成功 / 1 口令错误 / 2 连接失败 / -1 参数错。
+#[no_mangle]
+pub extern "C" fn da_transfer_verify_peer(
+    shell: *mut DaShell,
+    peer_id_hex: *const c_char,
+    code: *const c_char,
+    group: *const c_char,
+) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let (Some(peer), Some(code)) = (
+        unsafe { ffi_str(peer_id_hex) },
+        unsafe { ffi_str(code) },
+    ) else {
+        return -1;
+    };
+    let group = unsafe { ffi_str(group) }
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "未分组".to_string());
+    match shell.core.transfer_verify_peer(peer, code, &group) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            let msg = e.to_string();
+            log::warn!("da_transfer_verify_peer failed: {msg}");
+            if msg.contains("口令") || msg.contains("拒绝") {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
+
+/// 立即广播一次在线心跳。0 成功 / -1 失败。
+#[no_mangle]
+pub extern "C" fn da_transfer_announce(shell: *mut DaShell) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    if let Err(e) = shell.core.start_transfer() {
+        log::warn!("da_transfer_announce failed to start transfer: {e}");
+        return -1;
+    }
+    shell.core.transfer_announce();
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn da_transfer_cancel(shell: *mut DaShell, job_id_hex: *const c_char) -> i32 {
     let Some(shell) = (unsafe { shell.as_mut() }) else {
@@ -1721,6 +1883,54 @@ pub extern "C" fn da_transfer_clear_finished(shell: *mut DaShell) -> i32 {
     };
     shell.core.transfer_clear_finished();
     0
+}
+
+/// 收藏 / 取消收藏单条消息。`favorite` 非 0 即收藏。
+#[no_mangle]
+pub extern "C" fn da_transfer_set_favorite(
+    shell: *mut DaShell,
+    job_id_hex: *const c_char,
+    favorite: i32,
+) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(job) = (unsafe { ffi_str(job_id_hex) }) else {
+        return -1;
+    };
+    if shell.core.transfer_set_favorite(job, favorite != 0) {
+        0
+    } else {
+        -2
+    }
+}
+
+/// 改消息保留天数（0 = 永久保留）。
+#[no_mangle]
+pub extern "C" fn da_transfer_set_retention(shell: *mut DaShell, days: u32) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    shell.core.transfer_set_retention(days);
+    0
+}
+
+/// 清理 N 天前的消息，返回删掉的消息条数；-1 表示 shell 无效。
+/// 物理删掉的文件数通过 out 指针回传（可为空）。
+#[no_mangle]
+pub extern "C" fn da_transfer_prune(
+    shell: *mut DaShell,
+    days: u32,
+    removed_files: *mut u32,
+) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let (msgs, files) = shell.core.transfer_prune(days);
+    if let Some(out) = unsafe { removed_files.as_mut() } {
+        *out = files as u32;
+    }
+    msgs as i32
 }
 
 /// 自定义接收文件夹：创建/校验可写后热更新，并持久化到应用支持目录。
@@ -1752,8 +1962,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn abi_version_is_seven() {
-        assert_eq!(da_abi_version(), 13);
+    fn abi_version_is_current() {
+        assert_eq!(da_abi_version(), 17);
     }
 
     #[test]
@@ -1785,6 +1995,7 @@ mod tests {
         da_pet_click(null);
         da_pet_go_home(null);
         da_pet_hide(null);
+        da_pet_show(null);
         da_pet_cycle_kind(null);
         da_pet_set_ball(null, 0.0, 0.0, 0.0);
         unsafe { da_pet_set_side(null, 1) };
@@ -1803,9 +2014,14 @@ mod tests {
         assert_eq!(da_transfer_send(null, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()), -1);
         assert_eq!(da_transfer_send_text(null, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()), -1);
         assert_eq!(da_transfer_refresh_code(null), 0);
+        assert_eq!(da_transfer_verify_peer(null, std::ptr::null(), std::ptr::null(), std::ptr::null()), -1);
+        assert_eq!(da_transfer_announce(null), -1);
         assert_eq!(da_transfer_cancel(null, std::ptr::null()), -1);
         assert_eq!(da_transfer_clear_finished(null), -1);
         assert_eq!(da_transfer_set_receive_dir(null, std::ptr::null()), -1);
+        assert_eq!(da_transfer_set_favorite(null, std::ptr::null(), 1), -1);
+        assert_eq!(da_transfer_set_retention(null, 90), -1);
+        assert_eq!(da_transfer_prune(null, 30, std::ptr::null_mut()), -1);
 
         #[cfg(feature = "audio")]
         {
