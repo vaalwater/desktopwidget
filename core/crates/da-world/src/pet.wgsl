@@ -623,6 +623,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let act = i32(round(P.action));
     let ap = clamp(P.act_p, 0.0, 1.0);
     let tau = 6.2831853;
+    let kind = i32(round(P.kind));
     var anim: Anim;
     anim.gait = P.walk_phase;
     anim.amp = 0.0;
@@ -659,7 +660,16 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
             spin = max(abs(c), 0.16);
             flip = sign(c + 1e-4);
         }
-        default: { anim.amp = 0.0; }
+        default: {
+            if kind == 2 {
+                // 海豚没有真正的“站立”姿态：idle 也保持游动，胸鳍和尾鳍不停。
+                anim.amp = 0.55;
+                anim.lean = 0.02;
+                anim.flap = 0.5 + 0.5 * sin(P.walk_phase * 1.3);
+            } else {
+                anim.amp = 0.0;
+            }
+        }
     }
     // 起落的挤压：起跳瞬间压扁，落回拉长
     let press = 1.0 - 0.10 * sin(3.14159 * clamp(ap * 2.0, 0.0, 1.0)) * select(0.0, 1.0, act == 4 || act == 6);
@@ -681,8 +691,6 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         let r = local - piv;
         local = vec2<f32>(r.x * c - r.y * s, r.x * s + r.y * c) + piv;
     }
-
-    let kind = i32(round(P.kind));
 
     // 画在球里时，不允许越出圆盘（球 shader 的 discEdge 在 0.965…1.0）。
     let in_window = P.motion;

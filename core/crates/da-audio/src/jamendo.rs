@@ -129,14 +129,20 @@ pub struct JamendoClient {
 impl JamendoClient {
     pub fn from_env() -> Option<Self> {
         let id = client_id_from_env().or_else(client_id_from_file)?;
+        Some(Self::from_id(&id))
+    }
+
+    /// 设置页里填写 key 后热更新用：不重启 App 也能建出客户端。
+    pub fn from_id(id: &str) -> Self {
+        let id = id.trim().to_string();
         let cursor = cached_cursor().unwrap_or(0);
-        Some(Self {
+        Self {
             client_id: id,
             agent: ureq::Agent::new_with_defaults(),
             cursor: Arc::new(AtomicU32::new(cursor)),
             weather: Arc::new(AtomicU32::new(WEATHER_UNKNOWN)),
             mood: Arc::new(AtomicU32::new(MOOD_AUTO)),
-        })
+        }
     }
 
     /// 壳每次刷新天气时调用；下一次取曲目单时生效。
@@ -169,6 +175,10 @@ impl JamendoClient {
             return Err(MusicError::RateLimited);
         }
         if value["headers"]["status"].as_str() != Some("success") {
+            let msg = value["headers"]["error_message"].as_str().unwrap_or("");
+            if msg.to_lowercase().contains("client") {
+                return Err(MusicError::InvalidClient);
+            }
             return Err(MusicError::Api);
         }
         Ok(value)
@@ -645,6 +655,7 @@ fn shuffle(tracks: &mut [Track], seed: u64) {
 fn map_ureq_error(err: ureq::Error) -> MusicError {
     match err {
         ureq::Error::StatusCode(429) => MusicError::RateLimited,
+        ureq::Error::StatusCode(401 | 403) => MusicError::InvalidClient,
         _ => MusicError::Network,
     }
 }
@@ -962,6 +973,7 @@ impl MusicShared {
             3 => MusicError::Network,
             4 => MusicError::RateLimited,
             5 => MusicError::Decode,
+            6 => MusicError::InvalidClient,
             _ => MusicError::None,
         }
     }
@@ -1067,6 +1079,8 @@ enum Command {
     Stop,
     /// 丢掉内存曲目单、重新按当前氛围/天气取一批（切氛围立即生效用）。
     Reload,
+    /// 设置页填写 Jamendo Client ID 后热更新客户端。
+    SetClientId(String),
 }
 
 /// Jamendo 播放器。控制调用是异步的，下载与解码在独立线程完成。
@@ -1096,8 +1110,9 @@ impl MusicPlayer {
         let worker_shared = Arc::clone(&shared);
         let worker_client = client.clone();
         let worker_dir = Arc::clone(&cache_dir);
+        let worker_mood = Arc::clone(&mood);
         let worker = thread::spawn(move || {
-            worker_loop(rx, worker_shared, worker_client, worker_dir);
+            worker_loop(rx, worker_shared, worker_client, worker_dir, worker_mood);
         });
 
         Self {
@@ -1116,6 +1131,19 @@ impl MusicPlayer {
 
     pub fn has_client_id(&self) -> bool {
         self.client.is_some()
+    }
+
+    /// 设置页保存 key 后调用：替换本地客户端并通知下载线程，无需重启。
+    pub fn set_client_id(&mut self, id: &str) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let mut client = JamendoClient::from_id(id);
+        client.mood = Arc::clone(&self.mood);
+        self.client = Some(client);
+        self.shared.set_error(MusicError::None);
+        let _ = self.tx.as_ref().map(|tx| tx.send(Command::SetClientId(id.to_string())));
     }
 
     /// 天气码随 client 的 `Arc` 共享给下载线程，下一次取曲目单时生效。
@@ -1174,8 +1202,9 @@ impl Drop for MusicPlayer {
 fn worker_loop(
     rx: Receiver<Command>,
     shared: Arc<MusicShared>,
-    client: Option<JamendoClient>,
+    mut client: Option<JamendoClient>,
     cache_dir: Arc<RwLock<PathBuf>>,
+    mood: Arc<AtomicU32>,
 ) {
     while let Ok(command) = rx.recv() {
         match command {
@@ -1229,6 +1258,14 @@ fn worker_loop(
             Command::Prev => {
                 shared.set_intent(true);
                 step(&shared, &client, &cache_dir, -1);
+            }
+            Command::SetClientId(id) => {
+                let mut next = JamendoClient::from_id(&id);
+                next.mood = Arc::clone(&mood);
+                shared.set_error(MusicError::None);
+                client = Some(next);
+                shared.clear_tracks();
+                shared.set_intent(false);
             }
         }
     }

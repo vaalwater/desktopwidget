@@ -1,0 +1,194 @@
+import SwiftUI
+import UIKit
+import QuartzCore
+
+/// 承载 Rust wgpu 渲染的 CAMetalLayer。场景铺满全屏，宠物由 core 叠在场景上。
+final class SceneMetalView: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+
+    var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+    var onLayout: ((CGSize, CGFloat) -> Void)?
+    /// 点到场景时上报逻辑坐标（SwiftUI 坐标系，左上原点），由 core 判定是否命中宠物。
+    var onTapScene: ((CGPoint) -> Void)?
+    /// 按住宠物拖动：阶段 + 逻辑坐标。
+    var onPanScene: ((CGPoint, UIPanGestureRecognizer.State) -> Void)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = true
+        isUserInteractionEnabled = true
+        metalLayer.isOpaque = true
+        metalLayer.framebufferOnly = true
+        metalLayer.contentsScale = UIScreen.main.scale
+        metalLayer.presentsWithTransaction = false
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        addGestureRecognizer(tap)
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.cancelsTouchesInView = false
+        pan.maximumNumberOfTouches = 1
+        addGestureRecognizer(pan)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        onTapScene?(gesture.location(in: self))
+    }
+
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        onPanScene?(gesture.location(in: self), gesture.state)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        metalLayer.contentsScale = contentScaleFactor
+        onLayout?(bounds.size, contentScaleFactor)
+    }
+}
+
+/// 全屏环境场景：wgpu Metal + CADisplayLink。
+struct SceneShellView: UIViewRepresentable {
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> SceneMetalView {
+        let view = SceneMetalView(frame: UIScreen.main.bounds)
+        context.coordinator.bind(view)
+        return view
+    }
+
+    func updateUIView(_ uiView: SceneMetalView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: SceneMetalView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    @MainActor
+    final class Coordinator {
+        private weak var view: SceneMetalView?
+        private var shell: OpaquePointer?
+        private var link: CADisplayLink?
+        private var lastTimestamp: CFTimeInterval = 0
+        private var stageBottom: CGFloat = 0
+        private var draggingPet = false
+
+        func bind(_ view: SceneMetalView) {
+            self.view = view
+            view.onLayout = { [weak self] size, scale in
+                self?.resize(size, scale: scale)
+            }
+            view.onTapScene = { [weak self, weak view] point in
+                guard let self, let shell = self.shell, let view, EnvEngine.shared.sceneActive else { return }
+                let (x, y) = self.petPoint(point, in: view)
+                guard y >= 0, da_pet_hit(shell, x, y) != 0 else { return }
+                da_pet_poke(shell)
+                // 点击后的随机动作需要看清，短暂升到 60fps，落回时再降。
+                self.setFps(60)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                    guard let self, !self.draggingPet else { return }
+                    self.setFps(30)
+                }
+            }
+            view.onPanScene = { [weak self, weak view] point, state in
+                guard let self, let shell = self.shell, let view, EnvEngine.shared.sceneActive else { return }
+                let (x, y) = self.petPoint(point, in: view)
+                switch state {
+                case .began:
+                    self.draggingPet = da_pet_begin_drag(shell, x, y) != 0
+                    if self.draggingPet { self.setFps(60) }
+                case .changed:
+                    if self.draggingPet { da_pet_drag(shell, x, y) }
+                case .ended:
+                    if self.draggingPet { da_pet_end_drag(shell, x, y, 0) }
+                    self.draggingPet = false
+                    self.setFps(30)
+                case .cancelled, .failed:
+                    if self.draggingPet { da_pet_end_drag(shell, x, y, 1) }
+                    self.draggingPet = false
+                    self.setFps(30)
+                default:
+                    break
+                }
+            }
+
+            let scale = view.contentScaleFactor
+            let size = view.bounds.size == .zero ? UIScreen.main.bounds.size : view.bounds.size
+            let width = max(1, UInt32(size.width * scale))
+            let height = max(1, UInt32(size.height * scale))
+            let raw = Unmanaged.passUnretained(view.metalLayer).toOpaque()
+            guard let shell = da_ios_shell_new(raw, width, height) else {
+                NSLog("DAIOS da_ios_shell_new 返回空指针")
+                return
+            }
+            self.shell = shell
+            da_shell_set_stage_size(shell, Float(size.width), Float(size.height))
+            stageBottom = max(view.safeAreaInsets.bottom, 20) + 88
+            da_shell_set_stage_bottom(shell, Float(stageBottom))
+            EnvEngine.shared.attach(shell)
+            NSLog("DAIOS shell ready %ux%u", width, height)
+
+            let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+            // 云层/宠物都是慢动作，环境页默认 30fps；拖动/点击动作短暂升 60。
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 30)
+            link.add(to: .main, forMode: .common)
+            link.isPaused = !EnvEngine.shared.sceneActive
+            self.link = link
+            EnvEngine.shared.onSceneActiveChange = { [weak self] active in
+                guard let self else { return }
+                self.link?.isPaused = !active
+                if active { self.lastTimestamp = 0 }
+            }
+        }
+
+        private func setFps(_ fps: Float) {
+            link?.preferredFrameRateRange = CAFrameRateRange(
+                minimum: 30, maximum: 60, preferred: fps
+            )
+        }
+
+        /// SwiftUI 左上原点 → core 舞台坐标（左下原点，减去底栏高度），并限制在可拖范围内。
+        private func petPoint(_ point: CGPoint, in view: SceneMetalView) -> (Float, Float) {
+            let maxX = max(24, view.bounds.width - 24)
+            let stageH = max(80, view.bounds.height - stageBottom - 12)
+            let x = min(max(24, point.x), maxX)
+            let y = min(max(8, view.bounds.height - point.y - stageBottom), stageH)
+            return (Float(x), Float(y))
+        }
+
+        private func resize(_ size: CGSize, scale: CGFloat) {
+            guard let shell else { return }
+            let width = max(1, UInt32(size.width * scale))
+            let height = max(1, UInt32(size.height * scale))
+            da_shell_resize(shell, width, height)
+            da_shell_set_stage_size(shell, Float(size.width), Float(size.height))
+            stageBottom = max(view?.safeAreaInsets.bottom ?? 0, 20) + 88
+            da_shell_set_stage_bottom(shell, Float(stageBottom))
+        }
+
+        @objc private func step(_ link: CADisplayLink) {
+            guard let shell else { return }
+            // 非环境页把场景冻结在最后一帧（外面盖着毛玻璃），省掉整屏模糊每帧重算。
+            guard EnvEngine.shared.sceneActive else {
+                lastTimestamp = 0
+                return
+            }
+            let dt: Double
+            if lastTimestamp == 0 {
+                dt = 1.0 / 60.0
+            } else {
+                dt = min(0.1, max(0.001, link.timestamp - lastTimestamp))
+            }
+            lastTimestamp = link.timestamp
+            da_shell_tick(shell, UInt32(dt * 1000))
+            _ = da_shell_render(shell)
+        }
+
+        func stop() {
+            link?.invalidate()
+            link = nil
+            EnvEngine.shared.onSceneActiveChange = nil
+        }
+    }
+}

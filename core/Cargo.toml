@@ -25,6 +25,7 @@ log = "0.4"
 miniaudio = { package = "om-fork-miniaudio", version = "0.12", features = ["ma-no-null"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 ureq = { version = "3", features = ["json"] }
 pollster = "0.3"
 wgpu = "0.20"

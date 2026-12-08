@@ -141,6 +141,27 @@ private struct FY4BFrame {
     let detailURL: URL
 }
 
+enum CloudFrameKind: String {
+    case observed
+    case extrapolated
+
+    var label: String {
+        switch self {
+        case .observed: return "实况云图"
+        case .extrapolated: return "云系外推"
+        }
+    }
+}
+
+struct CloudSourceFrame {
+    let time: Date
+    let kind: CloudFrameKind
+    let irImage: NSImage
+    let detailImage: NSImage?
+    /// 未来帧相对地图中心的平移；x 向东、y 向北，单位米。
+    var shiftMeters: CGVector = CGVector(dx: 0, dy: 0)
+}
+
 private enum FY4BError: LocalizedError {
     case badResponse
     case noFrames
@@ -199,6 +220,29 @@ private final class FY4BCloudService {
         }
     }
 
+    /// 取最近若干帧真实观测，红外与 GCLR 按 UTC 时次严格对齐。
+    func loadTimeline(completion: @escaping (Result<[FY4BFrame], Error>) -> Void) {
+        fetchXML(detailListURL) { detailResult in
+            switch detailResult {
+            case .failure(let error):
+                self.finishTimeline(.failure(error), completion: completion)
+            case .success(let detailXML):
+                self.fetchXML(self.irListURL) { irResult in
+                    let result: Result<[FY4BFrame], Error> = {
+                        switch irResult {
+                        case .failure(let error):
+                            return .failure(error)
+                        case .success(let irXML):
+                            let frames = Self.alignedFrames(detailXML: detailXML, irXML: irXML)
+                            return frames.isEmpty ? .failure(FY4BError.noFrames) : .success(frames)
+                        }
+                    }()
+                    self.finishTimeline(result, completion: completion)
+                }
+            }
+        }
+    }
+
     func loadImage(url: URL, completion: @escaping (NSImage?) -> Void) {
         let file = cacheFile(for: url)
         if let data = try? Data(contentsOf: file), let image = NSImage(data: data) {
@@ -224,6 +268,21 @@ private final class FY4BCloudService {
     private func finish(_ result: Result<FY4BFrame, Error>,
                         completion: @escaping (Result<FY4BFrame, Error>) -> Void) {
         DispatchQueue.main.async { completion(result) }
+    }
+
+    private func finishTimeline(_ result: Result<[FY4BFrame], Error>,
+                                completion: @escaping (Result<[FY4BFrame], Error>) -> Void) {
+        DispatchQueue.main.async { completion(result) }
+    }
+
+    private static func alignedFrames(detailXML: String, irXML: String, limit: Int = 6) -> [FY4BFrame] {
+        var irByTime: [Date: URL] = [:]
+        for frame in frames(in: irXML) { irByTime[frame.time] = frame.irURL }
+        let aligned = frames(in: detailXML).compactMap { detail -> FY4BFrame? in
+            guard let irURL = irByTime[detail.time] else { return nil }
+            return FY4BFrame(time: detail.time, irURL: irURL, detailURL: detail.irURL)
+        }
+        return Array(aligned.prefix(limit)).sorted { $0.time < $1.time }
     }
 
     private func fetchXML(_ url: URL, completion: @escaping (Result<String, Error>) -> Void) {
@@ -292,9 +351,15 @@ final class CloudImageView: NSView {
     var visibleMeters: Double = 13_000
     var alpha: CGFloat = 0.82
 
-    private var irImage: NSImage?
-    private var detailImage: NSImage?
-    private var composed: NSImage?
+    private(set) var frames: [CloudSourceFrame] = []
+    private var displayImages: [NSImage?] = []
+    private var selectedIndex: Int?
+    private var didLogDraw = false
+
+    var currentFrame: CloudSourceFrame? {
+        guard let selectedIndex, frames.indices.contains(selectedIndex) else { return nil }
+        return frames[selectedIndex]
+    }
 
     private static let west: Double = 70
     private static let east: Double = 140
@@ -307,65 +372,104 @@ final class CloudImageView: NSView {
     private static let detailYScale: CGFloat = 0.90
     private static let detailYOffset: CGFloat = 0.08
 
-    private var didLogDraw = false
-
-    func configure(irImage: NSImage,
-                   detailImage: NSImage?,
+    func setFrames(_ newFrames: [CloudSourceFrame],
                    center: CLLocationCoordinate2D,
                    visibleMeters: Double) {
-        self.irImage = irImage
-        self.detailImage = detailImage
+        frames = newFrames
         self.center = center
         self.visibleMeters = visibleMeters
-        composed = nil
+        selectedIndex = newFrames.isEmpty ? nil : newFrames.count - 1
+        rebuildAll()
         daMapDebug(String(
-            format: "da-cloud: configure ir=%.0fx%.0f detail=%.0fx%.0f bounds=%.0fx%.0f center=%.4f,%.4f",
-            irImage.size.width, irImage.size.height,
-            detailImage?.size.width ?? 0, detailImage?.size.height ?? 0,
-            bounds.width, bounds.height, center.latitude, center.longitude
+            format: "da-cloud: frames=%d bounds=%.0fx%.0f center=%.4f,%.4f",
+            newFrames.count, bounds.width, bounds.height, center.latitude, center.longitude
         ))
-        refresh()
+        setNeedsDisplay(bounds)
+    }
+
+    func appendFrames(_ newFrames: [CloudSourceFrame]) {
+        guard !newFrames.isEmpty else { return }
+        frames.append(contentsOf: newFrames)
+        rebuildAll()
+        setNeedsDisplay(bounds)
     }
 
     /// 位置或视野变化后按同一批源图重裁，不重新取数。
     func refresh() {
-        composed = nil
-        rebuild()
+        rebuildAll()
         setNeedsDisplay(bounds)
     }
 
     func clear() {
-        irImage = nil
-        detailImage = nil
-        composed = nil
+        frames = []
+        displayImages = []
+        selectedIndex = nil
         center = nil
+        setNeedsDisplay(bounds)
+    }
+
+    /// 与雷达时间轴对齐：按雷达帧时间选择最近的云图帧。
+    func selectFrame(near date: Date) {
+        guard !frames.isEmpty else {
+            selectedIndex = nil
+            return
+        }
+        let nearest = frames.indices.min { lhs, rhs in
+            abs(frames[lhs].time.timeIntervalSince(date))
+                < abs(frames[rhs].time.timeIntervalSince(date))
+        }
+        selectedIndex = nearest
         setNeedsDisplay(bounds)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard bounds.width > 0, bounds.height > 0 else { return }
-        if composed == nil { rebuild() }
-        guard let composed else { return }
+        if displayImages.count != frames.count { rebuildAll() }
+        guard let selectedIndex,
+              frames.indices.contains(selectedIndex),
+              displayImages.indices.contains(selectedIndex),
+              let image = displayImages[selectedIndex] else { return }
         if !didLogDraw {
             didLogDraw = true
-            daMapDebug(String(format: "da-cloud: draw enhanced alpha=%.2f", alpha))
+            daMapDebug(String(
+                format: "da-cloud: draw kind=%@ time=%@ alpha=%.2f",
+                frames[selectedIndex].kind.rawValue,
+                Self.clockFormatter.string(from: frames[selectedIndex].time),
+                alpha
+            ))
         }
+        let frame = frames[selectedIndex]
+        let pointsPerMeter = CGFloat(bounds.width / max(1.0, visibleMeters))
+        var target = bounds
+        target.origin.x += CGFloat(frame.shiftMeters.dx) * pointsPerMeter
+        target.origin.y += CGFloat(frame.shiftMeters.dy) * pointsPerMeter
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current?.imageInterpolation = .high
-        composed.draw(
-            in: bounds,
-            from: NSRect(origin: .zero, size: bounds.size),
+        image.draw(
+            in: target,
+            from: NSRect(origin: .zero, size: image.size),
             operation: .sourceOver,
             fraction: alpha
         )
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    private func rebuild() {
-        guard let irImage, let center,
+    private static let clockFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
+    private func rebuildAll() {
+        displayImages = frames.map { compose($0) }
+    }
+
+    private func compose(_ frame: CloudSourceFrame) -> NSImage? {
+        let irImage = frame.irImage
+        guard let center,
               bounds.width > 1, bounds.height > 1,
-              let irCG = irImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+              let irCG = irImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
 
         let width = Int(bounds.width.rounded())
         let height = Int(bounds.height.rounded())
@@ -377,7 +481,7 @@ final class CloudImageView: NSView {
         let uHalf = lonHalf / (Self.east - Self.west)
         let vHalf = latHalf / (Self.north - Self.south)
         guard uCenter - uHalf >= 0, uCenter + uHalf <= 1,
-              vCenter - vHalf >= 0, vCenter + vHalf <= 1 else { return }
+              vCenter - vHalf >= 0, vCenter + vHalf <= 1 else { return nil }
 
         let irRect = CGRect(
             x: (uCenter - uHalf) * CGFloat(irCG.width),
@@ -386,10 +490,10 @@ final class CloudImageView: NSView {
             height: vHalf * 2 * CGFloat(irCG.height)
         )
         guard let irCrop = irCG.cropping(to: irRect),
-              let irPixels = rgbaPixels(irCrop, width: width, height: height) else { return }
+              let irPixels = rgbaPixels(irCrop, width: width, height: height) else { return nil }
 
         var detailPixels: [UInt8]?
-        if let detailImage,
+        if let detailImage = frame.detailImage,
            let detailCG = detailImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
             let du = Self.detailXScale * uCenter + Self.detailXOffset
             let dv = Self.detailYScale * vCenter + Self.detailYOffset
@@ -442,13 +546,8 @@ final class CloudImageView: NSView {
                 decode: nil,
                 shouldInterpolate: true,
                 intent: .defaultIntent
-              ) else { return }
-        composed = NSImage(cgImage: image, size: bounds.size)
-        daMapDebug(String(
-            format: "da-cloud: enhanced crop=%.1f,%.1f,%.1fx%.1f detail=%d",
-            irRect.origin.x, irRect.origin.y, irRect.width, irRect.height,
-            detailPixels == nil ? 0 : 1
-        ))
+              ) else { return nil }
+        return NSImage(cgImage: image, size: bounds.size)
     }
 
     private func rgbaPixels(_ image: CGImage, width: Int, height: Int) -> [UInt8]? {
@@ -684,6 +783,36 @@ final class WeatherTrendService {
             )
         }
     }
+
+    /// 云系外推：复用同一风场，把最新一帧云图按未来时间平移。
+    /// 只有移动示意，不代表云的生消；UI 里统一标为「云系外推」。
+    static func extrapolatedCloudFrames(
+        from latest: CloudSourceFrame,
+        trend: WeatherTrend,
+        times: [Date]
+    ) -> [CloudSourceFrame] {
+        guard let direction = trend.windDirection,
+              let speed = trend.windSpeedKmh,
+              speed >= 1 else { return [] }
+        let radians = direction * .pi / 180
+        let east = -sin(radians)
+        let north = -cos(radians)
+        let now = Date()
+        let futureTimes = times.isEmpty
+            ? [10, 20, 30, 45, 60].map { now.addingTimeInterval(Double($0) * 60) }
+            : times
+        return futureTimes.map { time in
+            let minutes = max(0, time.timeIntervalSince(now) / 60)
+            let meters = min(speed * 1000 * minutes / 60, 15_000)
+            return CloudSourceFrame(
+                time: time,
+                kind: .extrapolated,
+                irImage: latest.irImage,
+                detailImage: latest.detailImage,
+                shiftMeters: CGVector(dx: east * meters, dy: north * meters)
+            )
+        }
+    }
 }
 
 // MARK: - 雷达绘制层
@@ -843,8 +972,9 @@ final class RadarImageView: NSView {
             frameProgress = 0
         }
         lastTick = nil
+        // 云图是分钟级帧的交叉淡入淡出，30fps 足够；60fps 只会多一倍全视图重绘。
         animationTimer = Timer.scheduledTimer(
-            withTimeInterval: 1.0 / 60.0,
+            withTimeInterval: 1.0 / 30.0,
             repeats: true
         ) { [weak self] _ in self?.tick() }
         if let animationTimer { RunLoop.main.add(animationTimer, forMode: .common) }
@@ -867,7 +997,7 @@ final class RadarImageView: NSView {
     @objc private func tick() {
         guard frames.count > 1 else { pause(); return }
         let now = Date()
-        let delta = min(0.1, lastTick.map { now.timeIntervalSince($0) } ?? 1.0 / 60.0)
+        let delta = min(0.1, lastTick.map { now.timeIntervalSince($0) } ?? 1.0 / 30.0)
         lastTick = now
         frameProgress += delta
 
@@ -964,8 +1094,7 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
     private var radarView: RadarImageView!
     private var cloudView: CloudImageView!
     private var cloudButton: NSButton!
-    private var cloudEnabled = false
-    private var cloudFrameTime: Date?
+    private var cloudEnabled = true
     private var currentFrameText = "帧：— · 来源 RainViewer"
     private var statusLabel: NSTextField!
     private var trendLabel: NSTextField!
@@ -1069,9 +1198,9 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
         rangeButton.toolTip = "点击切换，或在云图上滚轮缩放（13/25/50/100km）"
         playButton = NSButton(title: "播放", target: self, action: #selector(togglePlayback))
         playButton.frame = NSRect(x: 262, y: 6, width: 64, height: 26)
-        cloudButton = NSButton(title: "云层图", target: self, action: #selector(toggleCloud))
+        cloudButton = NSButton(title: "关闭云层", target: self, action: #selector(toggleCloud))
         cloudButton.frame = NSRect(x: 342, y: 6, width: 80, height: 26)
-        cloudButton.toolTip = "个人非商用 POC：开启后从 NSMC FY-4B 拉取云层图，数据不随软件分发"
+        cloudButton.toolTip = "个人非商用 POC：默认从 NSMC FY-4B 拉取云层图，数据不随软件分发"
         for button in [refreshButton!, locateButton!, rangeButton!, playButton!, cloudButton!] {
             button.bezelStyle = .rounded
             button.controlSize = .small
@@ -1115,13 +1244,15 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
 
         cloudView = CloudImageView(frame: mapView.frame)
         cloudView.autoresizingMask = [.width, .height]
-        cloudView.isHidden = true
+        cloudView.isHidden = false
         content.addSubview(cloudView)
 
         radarView = RadarImageView(frame: mapView.frame)
         radarView.autoresizingMask = [.width, .height]
         radarView.onFrameChange = { [weak self] frame, index in
-            self?.updateFrameLabel(frame, index: index)
+            guard let self else { return }
+            self.cloudView.selectFrame(near: frame.time)
+            self.updateFrameLabel(frame, index: index)
         }
         radarView.onTimelineUpdate = { [weak self] in
             self?.updateTimeline()
@@ -1306,7 +1437,6 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
             radarView.pause()
             radarView.setFrames([], autoPlay: false)
             cloudView.clear()
-            cloudFrameTime = nil
             currentFrameText = "帧：—"
             statusLabel.stringValue = "中心：云图已关闭"
             updateTimeline()
@@ -1333,12 +1463,11 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
             reloadCloud()
         } else {
             cloudView.clear()
-            cloudFrameTime = nil
             refreshTimeLabel()
         }
     }
 
-    /// 只在用户主动打开开关后拉取；图片缓存只落用户本机，不随 App 分发。
+    /// 打开天气弹窗即拉取；图片缓存只落用户本机，不随 App 分发。
     private func reloadCloud() {
         guard cloudEnabled else { return }
         guard WeatherService.shared.forecastPlace != nil else {
@@ -1347,37 +1476,50 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
             return
         }
         setFrameText("云图：加载中…")
-        FY4BCloudService.shared.loadLatest { [weak self] result in
+        FY4BCloudService.shared.loadTimeline { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let frame):
-                FY4BCloudService.shared.loadImage(url: frame.irURL) { irImage in
-                    guard self.cloudEnabled else { return }
-                    guard let irImage else {
+            case .success(let frames):
+                let group = DispatchGroup()
+                var loaded = [CloudSourceFrame?](repeating: nil, count: frames.count)
+                for (index, frame) in frames.enumerated() {
+                    group.enter()
+                    FY4BCloudService.shared.loadImage(url: frame.irURL) { irImage in
+                        guard let irImage else {
+                            group.leave()
+                            return
+                        }
+                        FY4BCloudService.shared.loadImage(url: frame.detailURL) { detailImage in
+                            loaded[index] = CloudSourceFrame(
+                                time: frame.time,
+                                kind: .observed,
+                                irImage: irImage,
+                                detailImage: detailImage
+                            )
+                            group.leave()
+                        }
+                    }
+                }
+                group.notify(queue: .main) { [weak self] in
+                    guard let self, self.cloudEnabled else { return }
+                    guard let place = WeatherService.shared.forecastPlace else {
+                        self.cloudView.clear()
+                        self.setFrameText("云图：\(self.locationHint())")
+                        return
+                    }
+                    let observed = loaded.compactMap { $0 }
+                    guard !observed.isEmpty else {
                         self.setFrameText("云图不可用 · 来源 NSMC FY-4B")
                         return
                     }
-                    FY4BCloudService.shared.loadImage(url: frame.detailURL) { detailImage in
-                        guard self.cloudEnabled else { return }
-                        guard let place = WeatherService.shared.forecastPlace else {
-                            self.cloudView.clear()
-                            self.setFrameText("云图：\(self.locationHint())")
-                            return
-                        }
-                        self.cloudFrameTime = frame.time
-                        self.cloudView.configure(
-                            irImage: irImage,
-                            detailImage: detailImage,
-                            center: CLLocationCoordinate2D(latitude: place.lat, longitude: place.lon),
-                            visibleMeters: self.viewWidthMeters
-                        )
-                        daMapDebug(String(
-                            format: "da-cloud: loaded ir=%@ detail=%@",
-                            frame.irURL.lastPathComponent,
-                            frame.detailURL.lastPathComponent
-                        ))
-                        self.refreshTimeLabel()
-                    }
+                    self.cloudView.setFrames(
+                        observed,
+                        center: CLLocationCoordinate2D(latitude: place.lat, longitude: place.lon),
+                        visibleMeters: self.viewWidthMeters
+                    )
+                    daMapDebug("da-cloud: loaded observed frames=\(observed.count)")
+                    self.appendCloudExtrapolationIfNeeded()
+                    self.refreshTimeLabel()
                 }
             case .failure(let error):
                 self.setFrameText("云图不可用：\(error.localizedDescription)")
@@ -1456,6 +1598,7 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
     private func clearWeatherUI(frameMessage: String) {
         radarView.showsOverlay = false
         radarView.setFrames([], autoPlay: false)
+        cloudView.clear()
         lastTrend = nil
         trendLabel.stringValue = "趋势：—"
         windLabel.stringValue = "风向：—"
@@ -1570,15 +1713,34 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
     }
 
     private func appendExtrapolationIfNeeded() {
-        guard let trend = lastTrend,
-              !radarView.frames.contains(where: { $0.kind == .extrapolated }),
-              !radarView.frames.contains(where: { $0.kind == .nowcast }),
-              let latest = radarView.frames.last(where: { $0.kind != .extrapolated }) else { return }
-        let extras = WeatherTrendService.extrapolatedFrames(from: latest, trend: trend)
-        guard !extras.isEmpty else { return }
-        daMapDebug("da-trend: appended extrapolation frames=\(extras.count)")
-        radarView.appendFrames(extras)
+        guard let trend = lastTrend else { return }
+        if !radarView.frames.contains(where: { $0.kind == .extrapolated }),
+           !radarView.frames.contains(where: { $0.kind == .nowcast }),
+           let latest = radarView.frames.last(where: { $0.kind != .extrapolated }) {
+            let extras = WeatherTrendService.extrapolatedFrames(from: latest, trend: trend)
+            if !extras.isEmpty {
+                daMapDebug("da-trend: appended radar extrapolation frames=\(extras.count)")
+                radarView.appendFrames(extras)
+            }
+        }
+        appendCloudExtrapolationIfNeeded()
         updatePlayButton()
+    }
+
+    private func appendCloudExtrapolationIfNeeded() {
+        guard cloudEnabled, mapEnabled, let trend = lastTrend else { return }
+        guard !cloudView.frames.contains(where: { $0.kind == .extrapolated }),
+              let latest = cloudView.frames.last(where: { $0.kind == .observed }) else { return }
+        let futureTimes = radarView.frames.filter { $0.kind != .past }.map { $0.time }
+        let extras = WeatherTrendService.extrapolatedCloudFrames(
+            from: latest,
+            trend: trend,
+            times: futureTimes
+        )
+        guard !extras.isEmpty else { return }
+        daMapDebug("da-cloud: appended extrapolation frames=\(extras.count)")
+        cloudView.appendFrames(extras)
+        refreshTimeLabel()
     }
 
     private func fetchRadarImage(
@@ -1693,9 +1855,9 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
 
     private func refreshTimeLabel() {
         var text = currentFrameText
-        if cloudEnabled, !text.contains("NSMC FY-4B") {
-            let stamp = cloudFrameTime.map { Self.clockFormatter.string(from: $0) } ?? "—"
-            text += " · 云图 \(stamp) NSMC FY-4B"
+        if cloudEnabled, let cloud = cloudView.currentFrame {
+            let stamp = Self.clockFormatter.string(from: cloud.time)
+            text += " · 云图 \(stamp) \(cloud.kind.label) NSMC FY-4B"
         }
         timeLabel.stringValue = text
     }

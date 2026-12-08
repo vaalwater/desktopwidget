@@ -323,7 +323,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var musicOverlay: MusicOverlay!
     /// 上一帧的音乐播放态：只在 false→true 那一下自动关背景音效。
     private var lastMusicPlaying = false
+    /// 菜单/Now Playing 只在内容变化时重写，避免 0.5s 轮询空转。
+    private var lastMusicSignature = ""
     private var weatherMapPanel: WeatherMapPanel?
+    private var transferPanel: TransferPanel?
     private var muted = false
     private var musicItem: NSMenuItem!
     private var repeatOneItem: NSMenuItem!
@@ -339,6 +342,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var remoteCommandsInstalled = false
     private var lastFrame = DispatchTime.now()
     private var hidden = false
+    /// Core / 音频的暂停态只在变化时推给 C 侧，避免每帧写 FFI。
+    private var lastCorePaused = false
     private var firstFrameLogged = false
     /// 上一次的命中结果，避免每 120ms 都往 core 里推一次相同的值
     private var lastOverBall: Bool?
@@ -361,6 +366,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet = PetController(shell: { [weak self] in self?.shell }, ballWindow: window)
         pet?.start()
         startWeather()
+        // 调试钩子：`DA_OPEN_TRANSFER=1` 启动后直接打开文件传输页（UI 回归用）。
+        if ProcessInfo.processInfo.environment["DA_OPEN_TRANSFER"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.openTransfer()
+            }
+        }
         setupScreenshot()
         setupScreenRecorder()
         // 调试钩子：`DA_MENU_DUMP=1` 打印菜单结构并自测雨/风/水开关（回归用）。
@@ -529,6 +540,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return false
         }
         shell = newShell
+        // 互传服务开机即启动：即使没打开传输面板，Mac 也要能在手机端显示在线。
+        _ = da_transfer_start(newShell)
         // 调试钩子：`DA_WEATHER_AUDIO=1`（bit0 雨 bit1 风 bit2 水）开机即开天气床。
         if let raw = ProcessInfo.processInfo.environment["DA_WEATHER_AUDIO"],
            let mask = UInt32(raw) {
@@ -613,7 +626,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let now = DispatchTime.now()
         let elapsedMs = Double(now.uptimeNanoseconds - lastFrame.uptimeNanoseconds) / 1_000_000
         lastFrame = now
-        if hidden || onboardingActive {
+        // 隐藏、引导、截屏/录屏期间的 orderOut 都应停掉模拟与音频床，
+        // 不再让 30fps 定时器空跑完整渲染。
+        let shouldPause = hidden || onboardingActive || !window.isVisible
+        if shouldPause != lastCorePaused {
+            da_shell_set_paused(shell, shouldPause)
+            lastCorePaused = shouldPause
+        }
+        if shouldPause {
             return
         }
         // 箭头透明度：指针在球里淡出一层，指到左右箭头上再提亮一档。
@@ -736,6 +756,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         weatherItem.target = self
         menu.addItem(weatherItem)
+
+        let transferItem = NSMenuItem(
+            title: "文件传输…",
+            action: #selector(openTransfer),
+            keyEquivalent: ""
+        )
+        transferItem.target = self
+        menu.addItem(transferItem)
         menu.addItem(.separator())
 
         let settingsItem = NSMenuItem(
@@ -995,6 +1023,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         weatherMapPanel?.show()
     }
 
+    @objc private func openTransfer() {
+        if transferPanel == nil {
+            transferPanel = TransferPanel(shellProvider: { [weak self] in self?.shell })
+        }
+        transferPanel?.show()
+    }
+
     private func startWeather() {
         WeatherService.shared.onChange = { [weak self] in
             self?.refreshWeatherUI()
@@ -1048,7 +1083,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func loadAudioSettings() {
         let defaults = UserDefaults.standard
-        ambienceVolume = defaults.object(forKey: "daAmbienceVolume") as? Float ?? 1.0
+        // 首次启动默认静音（DESIGN §7.2）；有保存过音量才沿用用户设置。
+        ambienceVolume = defaults.object(forKey: "daAmbienceVolume") as? Float ?? 0.0
         let savedLevels = defaults.array(forKey: "daWeatherLevels") as? [Int] ?? [0, 0, 0]
         let savedIntervals = defaults.array(forKey: "daWeatherIntervals") as? [Int] ?? [0, 0, 0]
         let allowedIntervals = [0, 3, 5, 7, 11, 13, 15, 29, 60]
@@ -1317,6 +1353,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   state, errorCode, playing ? 1 : 0, hasClientId ? 1 : 0, title)
         }
 
+        let signature = [
+            String(state), String(errorCode), playing ? "1" : "0",
+            hasClientId ? "1" : "0", muted ? "1" : "0",
+            credit, title, artist, album, license,
+        ].joined(separator: "\u{1}")
+        guard signature != lastMusicSignature else { return }
+        lastMusicSignature = signature
+
         musicItem.title = playing ? "暂停音乐" : "播放音乐"
         musicItem.state = playing ? .on : .off
         musicPrevItem.isEnabled = hasClientId && state != 0
@@ -1411,6 +1455,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         onboarding = controller
         controller.show()
+        if ProcessInfo.processInfo.environment["DA_MORPH_TEST"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.finishOnboarding()
+            }
+        }
     }
 
     @objc private func openOnboarding() {
@@ -1432,59 +1481,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// 最后一步点「确定」：面板原位淡出，悬浮球在同一位置淡入，再滑到右上角。
     private func finishOnboarding() {
         guard let controller = onboarding else { return }
-        let panel = controller.panel
         onboarding = nil
-        controller.close()
         UserDefaults.standard.set(true, forKey: OnboardingWindowController.doneKey)
         pet?.setSuppressed(false)
 
         let target = topRightBallFrame()
-        guard let panel else {
-            window.setFrame(target, display: true)
-            window.alphaValue = 1
-            if !hidden { window.orderFrontRegardless() }
-            return
-        }
+        let panelFrame = controller.panel?.frame
 
-        // 1) 球先在面板中心出现：与面板做交叉淡入淡出（“渐变成球”）。
-        let stage = NSRect(
-            x: panel.frame.midX - ballSize / 2,
-            y: panel.frame.midY - ballSize / 2,
-            width: ballSize,
-            height: ballSize
-        )
-        window.alphaValue = 0
-        window.setFrame(stage, display: false)
-        window.orderFrontRegardless()
-
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.30
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            panel.animator().alphaValue = 0
-        }, completionHandler: {
-            panel.orderOut(nil)
-        })
-
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = 0.34
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            window.animator().alphaValue = 1
-        })
-
-        // 2) 停一拍再滑到右上角，让「出现 → 归位」两段读得清。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) { [weak self] in
+        // 面板先换成一张整页快照，整块卡片就能连同内容一起被压成球。
+        controller.detachForMorph { [weak self] morphPanel in
             guard let self else { return }
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.62
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                self.window.animator().setFrame(target, display: true)
-            }, completionHandler: {
+            guard let morphPanel, let source = panelFrame else {
                 self.window.alphaValue = 1
                 self.window.setFrame(target, display: true)
+                if !self.hidden { self.window.orderFrontRegardless() }
+                return
+            }
+
+            let stage = NSRect(
+                x: source.midX - ballSize / 2,
+                y: source.midY - ballSize / 2,
+                width: ballSize,
+                height: ballSize
+            )
+
+            // 球先就位但不可见，等卡片收成圆再浮现。
+            self.window.alphaValue = 0
+            self.window.setFrame(stage, display: false)
+            if !self.hidden { self.window.orderFrontRegardless() }
+
+            // 卡片连同整页快照一起等比缩到球大小，圆角收成半圆。
+            if let card = morphPanel.contentView?.subviews.first, let layer = card.layer {
+                let corner = CABasicAnimation(keyPath: "cornerRadius")
+                corner.fromValue = layer.cornerRadius
+                corner.toValue = ballSize / 2
+                corner.duration = 0.34
+                corner.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                corner.fillMode = .forwards
+                corner.isRemovedOnCompletion = false
+                layer.cornerRadius = ballSize / 2
+                layer.add(corner, forKey: "onboardingMorphCorner")
+            }
+
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.34
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                morphPanel.animator().setFrame(stage, display: true)
+            }, completionHandler: {
+                morphPanel.orderOut(nil)
             })
+
+            // 卡片收圆的同时，球在同一位置浮现，交棒后再滑向右上角。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { [weak self] in
+                guard let self else { return }
+                NSAnimationContext.runAnimationGroup({ context in
+                    context.duration = 0.22
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    self.window.animator().alphaValue = 1
+                })
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) { [weak self] in
+                guard let self else { return }
+                NSAnimationContext.runAnimationGroup({ context in
+                    context.duration = 0.62
+                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    self.window.animator().setFrame(target, display: true)
+                }, completionHandler: {
+                    self.window.alphaValue = 1
+                    self.window.setFrame(target, display: true)
+                })
+            }
         }
     }
 

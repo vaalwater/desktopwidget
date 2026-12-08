@@ -21,6 +21,8 @@ da-audio = { path = "../da-audio", optional = true }
 da-env = { path = "../da-env" }
 da-types = { path = "../da-types" }
 anyhow = { workspace = true }
+log = { workspace = true }
+serde_json = { workspace = true }
 da-world = { path = "../da-world", optional = true }
 wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }

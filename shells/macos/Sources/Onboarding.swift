@@ -188,6 +188,60 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate, NSTextFieldD
         currentPageView = nil
     }
 
+    /// 完成动画专用：面板交出去继续参与形变，所以不 orderOut。
+    /// 做法：把当前这一页抓成一张快照，换成一个没有 Auto Layout 的纯视图，
+    /// 之后壳把窗口收成 250×250 时，快照会等比缩下去——读到的是整页被压成球，
+    /// 而不是文字被裁掉两边。
+    func detachForMorph(completion: @escaping (NSPanel?) -> Void) {
+        removeObservers()
+        let morphPanel = panel
+        panel = nil
+        currentPageView = nil
+        guard let morphPanel, let root = morphPanel.contentView else {
+            completion(morphPanel)
+            return
+        }
+
+        let size = root.bounds.size
+        let card = NSView(frame: NSRect(origin: .zero, size: size))
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 26
+        card.layer?.cornerCurve = .continuous
+        card.layer?.masksToBounds = true
+        card.layer?.backgroundColor = TourTheme.surface.cgColor
+
+        if let snapshot = captureSnapshot(of: morphPanel, root: root, size: size) {
+            let imageView = NSImageView(frame: NSRect(origin: .zero, size: size))
+            imageView.image = snapshot
+            imageView.imageScaling = .scaleAxesIndependently
+            imageView.autoresizingMask = [.width, .height]
+            card.addSubview(imageView)
+        }
+
+        card.autoresizingMask = [.width, .height]
+        let host = NSView(frame: NSRect(origin: .zero, size: size))
+        host.addSubview(card)
+        morphPanel.contentView = host
+        completion(morphPanel)
+    }
+
+    /// 抓一张“当前页面”的像素：直接渲染根图层树，收缩时整张图跟着一起缩。
+    private func captureSnapshot(of panel: NSPanel, root: NSView, size: NSSize) -> NSImage? {
+        guard
+            let rep = root.bitmapImageRepForCachingDisplay(in: root.bounds),
+            let context = NSGraphicsContext(bitmapImageRep: rep)
+        else { return nil }
+        root.displayIfNeeded()
+        root.cacheDisplay(in: root.bounds, to: rep)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        root.layer?.render(in: context.cgContext)
+        NSGraphicsContext.restoreGraphicsState()
+        let snapshot = NSImage(size: size)
+        snapshot.addRepresentation(rep)
+        return snapshot
+    }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         // 交给壳统一收尾；异步一拍，避免在窗口回调里释放面板。
         DispatchQueue.main.async { [weak self] in self?.onCancel() }

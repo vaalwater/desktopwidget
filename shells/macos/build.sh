@@ -63,6 +63,7 @@ swiftc -O -swift-version 5 \
   -framework ScreenCaptureKit \
   "$HERE/Sources/main.swift" \
   "$HERE/Sources/Settings.swift" \
+  "$HERE/Sources/TransferPanel.swift" \
   "$HERE/Sources/Onboarding.swift" \
   "$HERE/Sources/TourSwitch.swift" \
   "$HERE/Sources/Weather.swift" \

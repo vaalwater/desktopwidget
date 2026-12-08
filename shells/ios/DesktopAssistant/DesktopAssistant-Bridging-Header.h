@@ -1,0 +1,6 @@
+#ifndef DESKTOP_ASSISTANT_BRIDGING_HEADER_H
+#define DESKTOP_ASSISTANT_BRIDGING_HEADER_H
+
+#include "da_ffi.h"
+
+#endif

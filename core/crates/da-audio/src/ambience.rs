@@ -62,6 +62,74 @@ fn svf_coef(fc: f32, sr: f32, q: f32) -> SvfCoef {
     SvfCoef { a1, a2, a3, k }
 }
 
+/// 系数只依赖采样率与固定截止频率，初始化时算一次，音频线程不再逐样点 tan。
+#[derive(Clone, Copy)]
+struct Coefs {
+    stream_hp: SvfCoef,
+    stream_lp: SvfCoef,
+    stream_hi: SvfCoef,
+    desert_hp: SvfCoef,
+    desert_lp: SvfCoef,
+    desert_rumble: SvfCoef,
+    sand_hp: SvfCoef,
+    waves_lp: SvfCoef,
+    waves_lp2: SvfCoef,
+    waves_low: SvfCoef,
+    splash_hp: SvfCoef,
+    trees_hp: SvfCoef,
+    trees_lp_lo: SvfCoef,
+    trees_lp_hi: SvfCoef,
+    trees_hi: SvfCoef,
+    country_hp: SvfCoef,
+    country_lp_lo: SvfCoef,
+    country_lp_hi: SvfCoef,
+    insect_hp: SvfCoef,
+    street_hp: SvfCoef,
+    street_lp: SvfCoef,
+    street_grain_lp: SvfCoef,
+    street_low: SvfCoef,
+}
+
+impl Coefs {
+    fn new(sr: f32) -> Self {
+        Self {
+            stream_hp: svf_coef(500.0, sr, 0.6),
+            stream_lp: svf_coef(3_000.0, sr, 0.5),
+            stream_hi: svf_coef(140.0, sr, 0.6),
+            desert_hp: svf_coef(1_000.0, sr, 0.9),
+            desert_lp: svf_coef(6_000.0, sr, 0.9),
+            desert_rumble: svf_coef(120.0, sr, 0.7),
+            sand_hp: svf_coef(3_000.0, sr, 0.9),
+            waves_lp: svf_coef(600.0, sr, 0.8),
+            waves_lp2: svf_coef(320.0, sr, 0.9),
+            waves_low: svf_coef(160.0, sr, 0.8),
+            splash_hp: svf_coef(1_600.0, sr, 1.0),
+            trees_hp: svf_coef(1_000.0, sr, 0.9),
+            trees_lp_lo: svf_coef(3_000.0, sr, 0.9),
+            trees_lp_hi: svf_coef(4_800.0, sr, 0.9),
+            trees_hi: svf_coef(2_600.0, sr, 0.7),
+            country_hp: svf_coef(800.0, sr, 0.9),
+            country_lp_lo: svf_coef(3_200.0, sr, 0.9),
+            country_lp_hi: svf_coef(5_000.0, sr, 0.9),
+            insect_hp: svf_coef(4_800.0, sr, 0.9),
+            street_hp: svf_coef(200.0, sr, 0.8),
+            street_lp: svf_coef(3_000.0, sr, 0.8),
+            street_grain_lp: svf_coef(1_500.0, sr, 0.8),
+            street_low: svf_coef(90.0, sr, 0.6),
+        }
+    }
+}
+
+#[inline]
+fn lerp_coef(a: SvfCoef, b: SvfCoef, t: f32) -> SvfCoef {
+    SvfCoef {
+        a1: a.a1 + (b.a1 - a.a1) * t,
+        a2: a.a2 + (b.a2 - a.a2) * t,
+        a3: a.a3 + (b.a3 - a.a3) * t,
+        k: a.k + (b.k - a.k) * t,
+    }
+}
+
 /// 一次性颗粒（脚步 / 关门 / 车过 / 虫鸣 / 沙粒摩擦）：起音快、衰减慢。
 #[derive(Clone, Copy, Default)]
 struct Grain {
@@ -203,6 +271,8 @@ pub struct Ambience {
     sand_grain: Grain,
 
     mix: [f32; SCENE_COUNT],
+    /// 预计算的 SVF 系数，避免每样点重算 tan。
+    coef: Coefs,
     /// 采样优先：有素材就由录音当主体，程序层退成 30% 的补充。
     bank: Option<SampleBank>,
     weather_mask: u8,
@@ -252,6 +322,7 @@ impl Ambience {
             insect_grain: Grain { wait: 0.2, ..Default::default() },
             sand_grain: Grain { wait: 0.1, ..Default::default() },
             mix: [0.0; SCENE_COUNT],
+            coef: Coefs::new(sample_rate.max(8_000.0)),
             bank: SampleBank::load_default(),
             weather_mask: 0,
             dt: 1.0 / sample_rate.max(8_000.0),
@@ -314,6 +385,7 @@ impl Ambience {
 
     pub fn set_sr(&mut self, sr: f32) {
         self.sr = sr.max(8_000.0);
+        self.coef = Coefs::new(self.sr);
         self.dt = 1.0 / self.sr;
     }
 
@@ -426,12 +498,11 @@ impl Ambience {
     /// 0 平静湖水：粉红噪声 500Hz–3kHz 很轻的一层水体，几乎无颗粒，
     /// 振幅只做极缓慢（约 30 秒一轮）的起伏，布朗低频铺底，安静柔和。
     fn lake(&mut self, ch: usize) -> f32 {
-        let sr = self.sr;
         let pink = self.pink(true, ch, ch);
-        let hp = self.stream_hp[ch].run(pink, svf_coef(500.0, sr, 0.6)).2;
-        let lp = self.stream_lp[ch].run(hp, svf_coef(3_000.0, sr, 0.5)).0;
+        let hp = self.stream_hp[ch].run(pink, self.coef.stream_hp).2;
+        let lp = self.stream_lp[ch].run(hp, self.coef.stream_lp).0;
         let brown = self.brown(false, ch, ch + 4);
-        let low = self.stream_hi[ch].run(brown, svf_coef(140.0, sr, 0.6)).0;
+        let low = self.stream_hi[ch].run(brown, self.coef.stream_hi).0;
         // 极缓慢的水面呼吸：0.03Hz ≈ 33 秒一轮，幅度很浅。
         let tide = 0.5 + 0.5 * (TAU * 0.03 * self.t).sin();
         (lp * (0.80 + 0.20 * tide) * 0.62 + low * 0.22) * 0.62
@@ -439,74 +510,67 @@ impl Ambience {
 
     /// 1 沙漠：白噪 1–6kHz 风沙 + 颗粒密度随风起伏的沙粒摩擦 + 布朗低频底。
     fn desert(&mut self, ch: usize) -> f32 {
-        let sr = self.sr;
         let white = self.rng.noise(ch + 2);
-        let hp = self.desert_hp[ch].run(white, svf_coef(1_000.0, sr, 0.9)).2;
-        let lp = self.desert_lp[ch].run(hp, svf_coef(6_000.0, sr, 0.9)).0;
+        let hp = self.desert_hp[ch].run(white, self.coef.desert_hp).2;
+        let lp = self.desert_lp[ch].run(hp, self.coef.desert_lp).0;
         let gust = 0.55 + 0.45 * self.slow;
         let sand = self.rng.noise(ch + 5) * self.sand_grain.env();
-        let grains = self.sand_hp[ch].run(sand, svf_coef(3_000.0, sr, 0.9)).2;
+        let grains = self.sand_hp[ch].run(sand, self.coef.sand_hp).2;
         let brown = self.brown(false, ch, ch + 3);
-        let rumble = self.desert_rumble[ch].run(brown, svf_coef(120.0, sr, 0.7)).0;
+        let rumble = self.desert_rumble[ch].run(brown, self.coef.desert_rumble).0;
         lp * gust * 0.85 + grains * 0.55 * (0.35 + 0.65 * gust) + rumble * 0.18
     }
 
     /// 2 海浪：粉红噪声低通铺一层持续浪底，缓涌只在它上面加厚薄；
     /// 涌的周期约 13 秒且两周期错相，浪花只在最高处轻微带一点，整体舒缓连续。
     fn waves(&mut self, ch: usize) -> f32 {
-        let sr = self.sr;
         let pink = self.pink(false, ch, ch + 1);
-        let lp1 = self.waves_lp[ch].run(pink, svf_coef(600.0, sr, 0.8)).0;
-        let lp2 = self.waves_lp2[ch].run(lp1, svf_coef(320.0, sr, 0.9)).0;
+        let lp1 = self.waves_lp[ch].run(pink, self.coef.waves_lp).0;
+        let lp2 = self.waves_lp2[ch].run(lp1, self.coef.waves_lp2).0;
         let white = self.rng.noise(ch + 6);
-        let splash = self.splash_hp[ch].run(white, svf_coef(1_600.0, sr, 1.0)).2;
+        let splash = self.splash_hp[ch].run(white, self.coef.splash_hp).2;
         let brown = self.brown(false, ch, ch + 3);
-        let low = self.waves_low[ch].run(brown, svf_coef(160.0, sr, 0.8)).0;
+        let low = self.waves_low[ch].run(brown, self.coef.waves_low).0;
         // 持续底占大头，涌只做轻微的厚薄变化，所以听起来一直在缓动而不是一阵阵。
-        let out = lp2 * (0.58 + 0.42 * self.swell) * 1.10
+        lp2 * (0.58 + 0.42 * self.swell) * 1.10
             + splash * (0.04 + 0.16 * self.crest) * 0.40
-            + low * 0.34;
-        out
+            + low * 0.34
     }
 
     /// 3 小岛：林间风——白噪 1–6kHz，截止频率慢速漂移，细碎连续沙沙声。
     fn trees(&mut self, ch: usize) -> f32 {
-        let sr = self.sr;
         let white = self.rng.noise(ch + 2);
-        let hp = self.trees_hp[ch].run(white, svf_coef(1_000.0, sr, 0.9)).2;
-        // 沙沙声压低：截止频率整体走低、上限收窄，高频"碎响"层减半。
-        let fc = 3_000.0 + 1_800.0 * self.slow;
-        let lp = self.trees_lp[ch].run(hp, svf_coef(fc, sr, 0.9)).0;
-        let hi = self.trees_hi[ch].run(white, svf_coef(2_600.0, sr, 0.7)).1;
+        let hp = self.trees_hp[ch].run(white, self.coef.trees_hp).2;
+        // 慢速漂移的截止频率在两端预计算系数之间插值，避免每样点 tan。
+        let lp_coef = lerp_coef(self.coef.trees_lp_lo, self.coef.trees_lp_hi, self.slow);
+        let lp = self.trees_lp[ch].run(hp, lp_coef).0;
+        let hi = self.trees_hi[ch].run(white, self.coef.trees_hi).1;
         (lp * (0.78 + 0.22 * self.slow) + hi * 0.02) * 0.68
     }
 
     /// 4 乡村：白噪 800–5kHz 风 + 慢速滤波调制 + 随机高频虫鸣脉冲。
     fn country(&mut self, ch: usize) -> f32 {
-        let sr = self.sr;
         let white = self.rng.noise(ch + 4);
-        let hp = self.country_hp[ch].run(white, svf_coef(800.0, sr, 0.9)).2;
-        let fc = 3_200.0 + 1_800.0 * self.slow;
-        let lp = self.country_lp[ch].run(hp, svf_coef(fc, sr, 0.9)).0;
+        let hp = self.country_hp[ch].run(white, self.coef.country_hp).2;
+        let lp_coef = lerp_coef(self.coef.country_lp_lo, self.coef.country_lp_hi, self.slow);
+        let lp = self.country_lp[ch].run(hp, lp_coef).0;
         let wind = lp * (0.55 + 0.45 * self.slow) * 0.95;
         let insect_noise = self.rng.noise(ch + 7) * self.insect_grain.env();
-        let insect = self.insect_hp[ch].run(insect_noise, svf_coef(4_800.0, sr, 0.9)).2;
+        let insect = self.insect_hp[ch].run(insect_noise, self.coef.insect_hp).2;
         wind + insect * 1.1
     }
 
     /// 5 城市：粉红噪声 200Hz–3kHz 街道底 + 随机短促颗粒（脚步/关门/车过）。
     fn street(&mut self, ch: usize) -> f32 {
-        let sr = self.sr;
         let pink = self.pink(true, ch, ch + 2);
-        let hp = self.street_hp[ch].run(pink, svf_coef(200.0, sr, 0.8)).2;
-        let lp = self.street_lp[ch].run(hp, svf_coef(3_000.0, sr, 0.8)).0;
+        let hp = self.street_hp[ch].run(pink, self.coef.street_hp).2;
+        let lp = self.street_lp[ch].run(hp, self.coef.street_lp).0;
         let grain_noise = self.rng.noise(ch + 5) * self.street_grain.env();
-        let grain = self
-            .street_grain_lp[ch]
-            .run(grain_noise, svf_coef(1_500.0, sr, 0.8))
+        let grain = self.street_grain_lp[ch]
+            .run(grain_noise, self.coef.street_grain_lp)
             .0;
         let rumble = self.brown(true, ch, ch + 1);
-        let low = self.street_low[ch].run(rumble, svf_coef(90.0, sr, 0.6)).0;
+        let low = self.street_low[ch].run(rumble, self.coef.street_low).0;
         lp * 0.85 + grain * 0.9 + low * 0.22
     }
 }

@@ -86,7 +86,7 @@ impl Gpu {
         };
         surface.configure(&device, &config);
 
-        let renderer = da_world::Renderer::new(&device, format);
+        let renderer = da_world::Renderer::new(&device, &queue, format);
         let blitter = da_world::Blitter::new(&device, format);
         let ss = super_sample();
         let offscreen = da_world::Offscreen::new(

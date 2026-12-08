@@ -6,7 +6,7 @@
 //! 这层是**临时桥**：P0-5 会把同一组能力换成 uniffi 生成绑定，
 //! 届时 Swift 侧只换 import，不换窗口/生命周期设计。
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CStr};
 
 use da_types::pet::PetPose;
 use da_types::PrecipKind;
@@ -54,6 +54,14 @@ pub struct DaShell {
     pet3d: da_world::Pet3dRenderer,
     /// `DA_PET_LOG=1` 时每秒打一行状态。
     log_frames: u32,
+    /// iOS 全屏场景：方形铺满、无球体裁剪、宠物用球外形象站在画面里。
+    stage: bool,
+    /// 舞台的逻辑尺寸（pt），用于把桌面宠物 AI 的坐标投到全屏画布。
+    stage_pt: Option<(f32, f32)>,
+    /// 底部导航占位（pt）：宠物只在这条线以上活动，不会被 tab bar 压住。
+    stage_bottom_pt: f32,
+    /// 宠物回到球里后，隔一会儿再把它放出来。
+    stage_roam_retry: f32,
 }
 
 impl DaView {
@@ -61,6 +69,7 @@ impl DaView {
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         kind: ViewKind,
         layer: *mut c_void,
         width: u32,
@@ -96,7 +105,7 @@ impl DaView {
         let ss = super_sample();
         let offscreen = da_world::Offscreen::new(device, &blitter, format, width, height, ss);
         let (ball_renderer, pet_renderer) = match kind {
-            ViewKind::Ball => (Some(da_world::Renderer::new(device, format)), None),
+            ViewKind::Ball => (Some(da_world::Renderer::new(device, queue, format)), None),
             ViewKind::Pet => (None, Some(da_world::PetRenderer::new(device, format))),
         };
 
@@ -122,9 +131,13 @@ impl DaView {
         // 球内动物用 **shell 那一份** PetRenderer（球画布自己没有）。
         pet: Option<(&da_world::PetRenderer, &PetPose)>,
         pet3d: Option<&mut da_world::Pet3dRenderer>,
+        uniform: Option<&[f32; 32]>,
     ) -> i32 {
         if let Some(renderer) = self.ball_renderer.as_ref() {
-            renderer.update(queue, world);
+            match uniform {
+                Some(data) => renderer.update_uniform(queue, data),
+                None => renderer.update(queue, world),
+            }
         }
 
         let frame = match self.surface.get_current_texture() {
@@ -169,6 +182,22 @@ impl DaView {
                             },
                         );
                     }
+                } else if let Some(r3) = pet3d {
+                    // iOS 全屏：站着的桌面宠物，保留本色，不裁圆盘、不画地面阴影。
+                    painted = r3.draw(
+                        device,
+                        queue,
+                        &self.offscreen.view,
+                        ow,
+                        oh,
+                        pose,
+                        da_world::pet3d::Pet3dOpts {
+                            shadow: 0.0,
+                            mask: None,
+                            silhouette: false,
+                            clear_color: false,
+                        },
+                    );
                 }
                 if !painted {
                     renderer.update(queue, pose);
@@ -272,12 +301,16 @@ fn pick_surface_format(
 
 impl DaShell {
     fn new(layer: *mut c_void, width: u32, height: u32) -> anyhow::Result<Self> {
+        Self::new_with(layer, width, height, false)
+    }
+
+    fn new_with(layer: *mut c_void, width: u32, height: u32, stage: bool) -> anyhow::Result<Self> {
         use anyhow::Context as _;
 
         anyhow::ensure!(!layer.is_null(), "CAMetalLayer 指针为空");
         anyhow::ensure!(width > 0 && height > 0, "尺寸非法: {width}x{height}");
 
-        let core = da_app::Core::new().context("Core 初始化失败")?;
+        let mut core = da_app::Core::new().context("Core 初始化失败")?;
 
         #[cfg(feature = "audio")]
         let audio = match da_audio::AmbientEngine::new() {
@@ -306,11 +339,18 @@ impl DaShell {
         .context("没有可用的 Metal adapter")?;
         drop(probe);
 
+        // 全屏场景的 surface 会到 1170×2532，downlevel 的 2048 上限不够；
+        // 桌面球只有小窗口，保留 downlevel 更稳。
+        let required_limits = if stage {
+            wgpu::Limits::default()
+        } else {
+            wgpu::Limits::downlevel_defaults()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("da-shell device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits,
             },
             None,
         ))
@@ -320,6 +360,7 @@ impl DaShell {
             &instance,
             &adapter,
             &device,
+            &queue,
             ViewKind::Ball,
             layer,
             width,
@@ -330,6 +371,10 @@ impl DaShell {
         let ball_format = ball.config.format;
         let pet_renderer = da_world::PetRenderer::new(&device, ball_format);
         let pet3d = da_world::Pet3dRenderer::new(&device, &queue, ball_format);
+
+        if stage {
+            core.pet_mut().set_enabled(true);
+        }
 
         Ok(Self {
             core,
@@ -343,6 +388,10 @@ impl DaShell {
             pet_renderer,
             pet3d,
             log_frames: 0,
+            stage,
+            stage_pt: None,
+            stage_bottom_pt: 0.0,
+            stage_roam_retry: 0.0,
         })
     }
 
@@ -357,9 +406,63 @@ impl DaShell {
         Some(pet.pose_ball(w * self.ball.ss))
     }
 
+    /// 全屏场景里的宠物：站在画面下方 1/5 处，按屏高放大，走球外的 3D 形象。
+    fn configure_stage(&mut self) {
+        let Some((w, h)) = self.stage_pt else { return };
+        let bottom = self.stage_bottom_pt.clamp(0.0, h * 0.4);
+        // 宠物的“屏幕”只算导航栏以上的部分，脚下再加回导航高度偏移。
+        let eh = (h - bottom).max(1.0);
+        let pet = self.core.pet_mut();
+        pet.set_screen(w, eh);
+        pet.set_scale_pt(64.0);
+        pet.set_ball((w * 0.88, eh * 0.18), 26.0);
+        // 导航栏上方一条看不见的“屋顶”。宠物按桌面版状态机在这条线上走动、
+        // 停留、做随机动作；不做球内停留，所以一直以球外形象出现。
+        let top = eh * 0.12;
+        let rect = da_app::pet::Rect::new(w * 0.02, top - eh * 0.03, w * 0.96, eh * 0.03);
+        pet.set_candidates(&[rect]);
+        pet.force_stage_roam();
+    }
+
+    fn stage_pet_pose(&self) -> Option<PetPose> {
+        let (vw, vh) = self.stage_pt?;
+        let (pw, ph) = self.ball.size_px;
+        let ss = self.ball.ss;
+        let render_h = (ph * ss) as f32;
+        let ratio = render_h / vh.max(1.0);
+        let pet = self.core.pet();
+        if !pet.enabled() || pet.pet_alpha() < 0.05 {
+            return None;
+        }
+        let bbox = pet.bbox();
+        if bbox.w <= 0.5 {
+            return None;
+        }
+        let desk = pet.desk_pos();
+        let mut pose = pet.pose_window((vw, vh), ratio, 1.0);
+        pose.view_px = [(pw * ss) as f32, render_h];
+        // Pet3d 的离屏画布也是 y 向上（脚底原点），和 PetSim 屏幕坐标一致，不再翻转。
+        let bottom = self.stage_bottom_pt.clamp(0.0, vh * 0.4);
+        // 漫游终点是屏幕角，直接画会让半只动物出界；渲染时把身体夹在画面内。
+        let half = (bbox.w * 0.5 + 2.0).min(vw * 0.4);
+        let x = desk.0.clamp(half, (vw - half).max(half));
+        let stage_h = (vh - bottom).max(1.0);
+        let y = desk.1.clamp(2.0, (stage_h - bbox.h * 0.15).max(2.0));
+        pose.origin_px = [x * ratio, y * ratio + bottom * ratio];
+        pose.scale_px = bbox.w * ratio;
+        pose.alpha = pet.pet_alpha();
+        pose.motion = 1.0;
+        pose.ground_shadow = 0.0;
+        Some(pose)
+    }
+
     fn render(&mut self) -> i32 {
         let world = self.core.world();
-        let pose = self.ball_pet_pose();
+        let pose = if self.stage {
+            self.stage_pet_pose()
+        } else {
+            self.ball_pet_pose()
+        };
         if std::env::var("DA_PET_LOG").is_ok() {
             self.log_frames += 1;
             if self.log_frames % 30 == 0 {
@@ -380,6 +483,15 @@ impl DaShell {
                 );
             }
         }
+        let stage = self.stage;
+        let mut uniform = world.to_uniform();
+        if stage {
+            // 关闭圆盘裁剪 / 描边 / 球内箭头，场景铺满整个视口。
+            uniform[28] = 1.0;
+            // 竖屏画布：q.x 按宽高比压缩，太阳/月亮才不会拉成椭圆。
+            let (w, h) = self.ball.size_px;
+            uniform[23] = (w as f32 / h.max(1) as f32).clamp(0.2, 1.0);
+        }
         let DaShell {
             device,
             queue,
@@ -389,7 +501,14 @@ impl DaShell {
             ..
         } = self;
         let pet = pose.as_ref().map(|p| (&*pet_renderer, p));
-        ball.render_ball(device, queue, &world, pet, Some(pet3d))
+        ball.render_ball(
+            device,
+            queue,
+            &world,
+            pet,
+            Some(pet3d),
+            if stage { Some(&uniform) } else { None },
+        )
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -398,19 +517,22 @@ impl DaShell {
     }
 }
 
-/// 超采样倍数：默认 2；弱机或 2× 屏上可设 `DA_SS=1` 省带宽。
+/// 超采样倍数：默认 1。Retina 的 backing scale 已经提供原生像素密度，
+/// 再超采样会把 fragment 工作量放大 4 倍；需要更细的边缘时可用 `DA_SS=2`。
 fn super_sample() -> u32 {
+    let default_ss = 1;
+
     std::env::var("DA_SS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|v| (1..=3).contains(v))
-        .unwrap_or(2)
+        .unwrap_or(default_ss)
 }
 
 /// ABI 版本，Swift 侧可断言；改动函数签名时 +1。
 #[no_mangle]
 pub extern "C" fn da_abi_version() -> u32 {
-    7
+    14
 }
 
 /// 创建壳。失败返回空指针，并往 stderr 打原因。
@@ -420,6 +542,54 @@ pub extern "C" fn da_shell_new(layer: *mut c_void, width: u32, height: u32) -> *
         Ok(shell) => Box::into_raw(Box::new(shell)),
         Err(err) => {
             eprintln!("da_shell_new 失败: {err:#}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 告诉全屏壳当前的逻辑尺寸（pt），用于宠物 AI 的屏幕坐标。
+#[no_mangle]
+pub extern "C" fn da_shell_set_stage_size(shell: *mut DaShell, width: f32, height: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        if !shell.stage || width < 1.0 || height < 1.0 {
+            return;
+        }
+        if let Some((ow, oh)) = shell.stage_pt {
+            if (ow - width).abs() < 1.0 && (oh - height).abs() < 1.0 {
+                return;
+            }
+        }
+        shell.stage_pt = Some((width, height));
+        shell.configure_stage();
+    }
+}
+
+/// 设置底部导航高度（pt）。宠物活动区域会限制在这条线以上。
+#[no_mangle]
+pub extern "C" fn da_shell_set_stage_bottom(shell: *mut DaShell, bottom: f32) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        if !shell.stage || bottom < 0.0 {
+            return;
+        }
+        if (shell.stage_bottom_pt - bottom).abs() < 0.5 {
+            return;
+        }
+        shell.stage_bottom_pt = bottom;
+        shell.configure_stage();
+    }
+}
+
+/// 创建 iOS 全屏场景壳：方形铺满、宠物用球外形象。
+#[no_mangle]
+pub extern "C" fn da_ios_shell_new(
+    layer: *mut c_void,
+    width: u32,
+    height: u32,
+) -> *mut DaShell {
+    match DaShell::new_with(layer, width, height, true) {
+        Ok(shell) => Box::into_raw(Box::new(shell)),
+        Err(err) => {
+            eprintln!("da_ios_shell_new 失败: {err:#}");
             std::ptr::null_mut()
         }
     }
@@ -441,6 +611,19 @@ pub extern "C" fn da_shell_free(shell: *mut DaShell) {
 #[no_mangle]
 pub extern "C" fn da_shell_tick(shell: *mut DaShell, dt_ms: u32) {
     if let Some(shell) = unsafe { shell.as_mut() } {
+        if shell.stage {
+            shell.stage_roam_retry -= dt_ms as f32 / 1000.0;
+            if shell.stage_roam_retry <= 0.0 {
+                let pet = shell.core.pet();
+                // 跑完一段回到球里/透明后继续放回舞台，形成持续的随机漫游；
+                // bbox 为空是旧的兜底条件，保留。
+                let need = pet.stage_needs_roam() || pet.bbox().w <= 0.5;
+                if need {
+                    shell.core.pet_mut().force_stage_roam();
+                    shell.stage_roam_retry = 2.5;
+                }
+            }
+        }
         shell.core.tick(dt_ms);
 
         #[cfg(feature = "audio")]
@@ -578,9 +761,12 @@ pub extern "C" fn da_shell_weather(shell: *mut DaShell) -> u32 {
 #[no_mangle]
 pub extern "C" fn da_shell_set_scene(shell: *mut DaShell, scene: u32) {
     if let Some(shell) = unsafe { shell.as_mut() } {
-        shell
-            .core
-            .set_scene((scene % da_app::SCENE_COUNT as u32) as u8);
+        let scene = (scene % da_app::SCENE_COUNT as u32) as u8;
+        shell.core.set_scene(scene);
+        #[cfg(feature = "audio")]
+        if let Some(audio) = shell.audio.as_mut() {
+            audio.set_visual_scene(scene);
+        }
     }
 }
 
@@ -773,7 +959,6 @@ impl DaMusicField {
     }
 }
 
-#[cfg(feature = "audio")]
 fn write_c_string(text: &str, out: *mut c_char, cap: usize) -> i32 {
     if out.is_null() || cap < 2 {
         return -1;
@@ -950,6 +1135,26 @@ pub extern "C" fn da_music_playing(shell: *mut DaShell) -> bool {
 
 #[cfg(feature = "audio")]
 #[no_mangle]
+pub extern "C" fn da_music_set_client_id(shell: *mut DaShell, client_id: *const c_char) {
+    let Some(shell) = (unsafe { shell.as_mut() }) else { return };
+    if client_id.is_null() {
+        return;
+    }
+    let Ok(raw) = unsafe { CStr::from_ptr(client_id) }.to_str() else { return };
+    if raw.trim().is_empty() {
+        return;
+    }
+    if let Some(audio) = shell.audio.as_mut() {
+        audio.set_music_client_id(raw.trim());
+    }
+}
+
+#[cfg(not(feature = "audio"))]
+#[no_mangle]
+pub extern "C" fn da_music_set_client_id(_shell: *mut DaShell, _client_id: *const c_char) {}
+
+#[cfg(feature = "audio")]
+#[no_mangle]
 pub extern "C" fn da_music_has_client_id(shell: *mut DaShell) -> bool {
     unsafe { shell.as_ref() }
         .and_then(|s| s.audio.as_ref())
@@ -1035,6 +1240,7 @@ pub extern "C" fn da_pet_view_new(
         &shell._instance,
         &shell.adapter,
         &shell.device,
+        &shell.queue,
         ViewKind::Pet,
         layer,
         width,
@@ -1170,10 +1376,18 @@ pub extern "C" fn da_pet_end_drag(shell: *mut DaShell, x: f32, y: f32, canceled:
         return;
     };
     if canceled != 0 {
-        shell.core.pet_mut().follow_desk(x, y);
+        if shell.stage {
+            shell.core.pet_mut().end_stage_drag();
+        } else {
+            shell.core.pet_mut().follow_desk(x, y);
+        }
         return;
     }
-    shell.core.pet_mut().end_desk_drag(x, y);
+    if shell.stage {
+        shell.core.pet_mut().end_stage_drag();
+    } else {
+        shell.core.pet_mut().end_desk_drag(x, y);
+    }
 }
 
 #[no_mangle]
@@ -1184,6 +1398,14 @@ pub extern "C" fn da_pet_click(shell: *mut DaShell) {
 }
 
 /// 指针进入 / 离开宠物（壳每帧按 `da_pet_hit` 的结果上报，只在变化时调用）。
+/// 点一下舞台/桌面上的宠物：触发一个随机动作。
+#[no_mangle]
+pub extern "C" fn da_pet_poke(shell: *mut DaShell) {
+    if let Some(shell) = unsafe { shell.as_mut() } {
+        shell.core.pet_mut().poke();
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn da_pet_hover(shell: *mut DaShell, on: i32) {
     if let Some(shell) = unsafe { shell.as_mut() } {
@@ -1354,13 +1576,184 @@ pub extern "C" fn da_pet_need_frame(shell: *mut DaShell) -> i32 {
         .unwrap_or(0)
 }
 
+// ---- 文件传输（C ABI v8）----
+//
+// UI 只读 JSON 快照，避免为每个字段加 C 结构体；命令仍是窄接口。
+// 所有字符串均为 UTF-8、以 NUL 结尾；快照容量建议 64 KiB。
+
+unsafe fn ffi_str<'a>(p: *const c_char) -> Option<&'a str> {
+    if p.is_null() {
+        None
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_str().ok()
+    }
+}
+
+/// 幂等启动 UDP 发现 + TCP 接收。0 成功，-1 失败。
+#[no_mangle]
+pub extern "C" fn da_transfer_start(shell: *mut DaShell) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    match shell.core.start_transfer() {
+        Ok(()) => 0,
+        Err(e) => {
+            log::warn!("da_transfer_start failed: {e}");
+            -1
+        }
+    }
+}
+
+/// 当前设备 / 任务 / 通知的 JSON 快照。0 成功，-1 参数错误。
+#[no_mangle]
+pub extern "C" fn da_transfer_snapshot(
+    shell: *mut DaShell,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let snap = shell.core.transfer_snapshot();
+    let json = serde_json::to_string(&snap).unwrap_or_else(|e| {
+        format!(
+            "{{\"error\":\"snapshot encode failed: {}\"}}",
+            e.to_string().replace('"', "'")
+        )
+    });
+    write_c_string(&json, out, cap)
+}
+
+/// 入队发送。`peer_id_hex` 来自快照；`code` 是对方屏幕上的 4 位口令。
+#[no_mangle]
+pub extern "C" fn da_transfer_send(
+    shell: *mut DaShell,
+    peer_id_hex: *const c_char,
+    path: *const c_char,
+    code: *const c_char,
+    note: *const c_char,
+) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let (Some(peer), Some(path), Some(code)) = (
+        unsafe { ffi_str(peer_id_hex) },
+        unsafe { ffi_str(path) },
+        unsafe { ffi_str(code) },
+    ) else {
+        return -1;
+    };
+    let note = unsafe { ffi_str(note) }
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match shell
+        .core
+        .transfer_send(peer, std::path::Path::new(path), code, note)
+    {
+        Ok(_) => 0,
+        Err(e) => {
+            log::warn!("da_transfer_send failed: {e}");
+            -1
+        }
+    }
+}
+
+/// 入队一条纯文本消息。`peer_id_hex` 来自快照；`code` 是对方 4 位口令。
+#[no_mangle]
+pub extern "C" fn da_transfer_send_text(
+    shell: *mut DaShell,
+    peer_id_hex: *const c_char,
+    text: *const c_char,
+    code: *const c_char,
+    note: *const c_char,
+) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let (Some(peer), Some(text), Some(code)) = (
+        unsafe { ffi_str(peer_id_hex) },
+        unsafe { ffi_str(text) },
+        unsafe { ffi_str(code) },
+    ) else {
+        return -1;
+    };
+    let note = unsafe { ffi_str(note) }
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match shell.core.transfer_send_text(peer, text, code, note) {
+        Ok(_) => 0,
+        Err(e) => {
+            log::warn!("da_transfer_send_text failed: {e}");
+            -1
+        }
+    }
+}
+
+/// 换一个 4 位口令，返回数字（1..10000）；0 表示失败。
+#[no_mangle]
+pub extern "C" fn da_transfer_refresh_code(shell: *mut DaShell) -> u32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return 0;
+    };
+    match shell.core.transfer_refresh_code() {
+        Ok(code) => code.parse::<u32>().map(|n| n.max(1)).unwrap_or(1),
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn da_transfer_cancel(shell: *mut DaShell, job_id_hex: *const c_char) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(job) = (unsafe { ffi_str(job_id_hex) }) else {
+        return -1;
+    };
+    shell.core.transfer_cancel(job);
+    0
+}
+
+/// 清掉已完成/失败/取消的任务，进行中的保留。
+#[no_mangle]
+pub extern "C" fn da_transfer_clear_finished(shell: *mut DaShell) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    shell.core.transfer_clear_finished();
+    0
+}
+
+/// 自定义接收文件夹：创建/校验可写后热更新，并持久化到应用支持目录。
+#[no_mangle]
+pub extern "C" fn da_transfer_set_receive_dir(
+    shell: *mut DaShell,
+    path: *const c_char,
+) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(path) = (unsafe { ffi_str(path) }) else {
+        return -1;
+    };
+    match shell
+        .core
+        .set_transfer_receive_dir(std::path::PathBuf::from(path))
+    {
+        Ok(()) => 0,
+        Err(e) => {
+            log::warn!("da_transfer_set_receive_dir failed: {e}");
+            -2
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn abi_version_is_seven() {
-        assert_eq!(da_abi_version(), 7);
+        assert_eq!(da_abi_version(), 13);
     }
 
     #[test]
@@ -1403,6 +1796,16 @@ mod tests {
         assert_eq!(da_pet_state(null), 0);
         assert_eq!(da_pet_kind(null), 0);
         assert_eq!(da_pet_need_frame(null), 0);
+
+        assert_eq!(da_transfer_start(null), -1);
+        let mut buf = [0 as c_char; 8];
+        assert_eq!(da_transfer_snapshot(null, buf.as_mut_ptr(), buf.len()), -1);
+        assert_eq!(da_transfer_send(null, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()), -1);
+        assert_eq!(da_transfer_send_text(null, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()), -1);
+        assert_eq!(da_transfer_refresh_code(null), 0);
+        assert_eq!(da_transfer_cancel(null, std::ptr::null()), -1);
+        assert_eq!(da_transfer_clear_finished(null), -1);
+        assert_eq!(da_transfer_set_receive_dir(null, std::ptr::null()), -1);
 
         #[cfg(feature = "audio")]
         {

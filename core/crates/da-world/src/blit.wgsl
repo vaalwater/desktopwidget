@@ -11,7 +11,18 @@ struct VOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {
-    let uv = vec2<f32>(f32(vi & 1u) * 2.0, f32((vi >> 1u) & 1u) * 2.0);
+    // 两个三角形拼满视口。单三角形铺屏在 iOS Metal 上只覆盖了一半，
+    // 角落会露出后面一层；用 6 顶点最稳。
+    let k = vi % 6u;
+    var uv: vec2<f32>;
+    switch k {
+        case 0u: { uv = vec2<f32>(0.0, 0.0); }
+        case 1u: { uv = vec2<f32>(1.0, 0.0); }
+        case 2u: { uv = vec2<f32>(0.0, 1.0); }
+        case 3u: { uv = vec2<f32>(1.0, 0.0); }
+        case 4u: { uv = vec2<f32>(1.0, 1.0); }
+        default: { uv = vec2<f32>(0.0, 1.0); }
+    }
     var out: VOut;
     out.pos = vec4<f32>(uv * 2.0 - vec2<f32>(1.0, 1.0), 0.0, 1.0);
     out.uv = uv;

@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -11,11 +12,20 @@ extern "C" {
 /// 不透明句柄：Core + wgpu surface。Swift 侧只持有指针。
 typedef struct DaShell DaShell;
 
+/// 移动端传输会话（无渲染，iOS 使用）。与 DaShell 的 da_transfer_* 等价。
+typedef struct DaTransferSession DaTransferSession;
+
 /// ABI 版本；函数签名变化时 +1。
 uint32_t da_abi_version(void);
 
 /// 用 Swift 传进来的 CAMetalLayer 指针创建壳。失败返回 NULL。
 DaShell *da_shell_new(void *metal_layer, uint32_t width, uint32_t height);
+/* iOS 全屏场景：方形铺满 + 球外形象的常驻宠物。 */
+DaShell *da_ios_shell_new(void *metal_layer, uint32_t width, uint32_t height);
+/* iOS 舞台逻辑尺寸（pt），宠物 AI 用。 */
+void da_shell_set_stage_size(DaShell *shell, float width, float height);
+/// 底部导航高度（pt）：宠物只在这条线以上活动。
+void da_shell_set_stage_bottom(DaShell *shell, float bottom);
 void da_shell_free(DaShell *shell);
 
 /// 每帧：推进 Core 时间，然后渲染一帧。
@@ -103,6 +113,7 @@ uint32_t da_music_state(DaShell *shell);
 /// MusicError: 0 无 1 未配置 client_id 2 API 3 网络 4 限流 5 解码。
 uint32_t da_music_error(DaShell *shell);
 bool da_music_playing(DaShell *shell);
+void da_music_set_client_id(DaShell *shell, const char *client_id);
 bool da_music_has_client_id(DaShell *shell);
 uint32_t da_music_track_duration(DaShell *shell);
 /// 曲目字段写入 out（含结尾 0），成功返回 0。
@@ -148,6 +159,8 @@ void da_pet_drag(DaShell *shell, float x, float y);
 void da_pet_end_drag(DaShell *shell, float x, float y, int32_t canceled);
 /// 球内点一下：反应动作。
 void da_pet_click(DaShell *shell);
+/// 点一下舞台/桌面上的宠物：随机动作。
+void da_pet_poke(DaShell *shell);
 /// 指针进入 / 离开宠物（只在变化时调用）：悬停期间循环播逗猫动作。
 void da_pet_hover(DaShell *shell, int32_t on);
 void da_pet_go_home(DaShell *shell);
@@ -181,6 +194,53 @@ uint32_t da_pet_state(DaShell *shell);
 uint32_t da_pet_kind(DaShell *shell);
 /// 这一帧是否需要画宠窗（静止停帧）。
 int32_t da_pet_need_frame(DaShell *shell);
+
+
+// ---- 文件传输（ABI v8）----
+// 快照为 UTF-8 JSON；建议 cap >= 64 KiB。命令返回 0 成功 / -1 失败。
+
+/// 幂等启动 UDP 发现 + TCP 接收。
+int32_t da_transfer_start(DaShell *shell);
+/// {"self_id","self_name","code","running","receive_dir","peers","jobs","notifications","event_seq","error"}
+int32_t da_transfer_snapshot(DaShell *shell, char *out, size_t cap);
+/// 入队发送：peer_id_hex 来自快照，code 是对方屏幕上的 4 位口令，note 可为 NULL。
+int32_t da_transfer_send(DaShell *shell, const char *peer_id_hex, const char *path,
+                         const char *code, const char *note);
+/// 入队一条纯文本消息：peer_id_hex 来自快照，code 是对方 4 位口令。
+int32_t da_transfer_send_text(DaShell *shell, const char *peer_id_hex, const char *text,
+                              const char *code, const char *note);
+/// 刷新连接口令，返回数字（1..10000），0 = 失败。
+uint32_t da_transfer_refresh_code(DaShell *shell);
+/// 取消未完成任务。
+int32_t da_transfer_cancel(DaShell *shell, const char *job_id_hex);
+/// 清掉已完成 / 失败 / 取消的任务。
+int32_t da_transfer_clear_finished(DaShell *shell);
+/// 自定义接收文件夹：0 成功，-1 参数错，-2 不可写/创建失败。
+int32_t da_transfer_set_receive_dir(DaShell *shell, const char *path);
+
+/* ---- 移动端会话（ABI v11 起；iOS 壳使用） ---- */
+DaTransferSession *da_transfer_session_new(void);
+void da_transfer_session_free(DaTransferSession *session);
+/// 广播设备名（通常传 UIDevice.name）。0 成功 / -1 参数错。
+int32_t da_transfer_session_set_name(DaTransferSession *session, const char *name);
+int32_t da_transfer_session_start(DaTransferSession *session);
+/// 与 da_transfer_snapshot 同一份 JSON schema。
+int32_t da_transfer_session_snapshot(DaTransferSession *session, char *out, size_t cap);
+int32_t da_transfer_session_send(DaTransferSession *session, const char *peer_id_hex,
+                                 const char *path, const char *code, const char *note);
+int32_t da_transfer_session_send_text(DaTransferSession *session, const char *peer_id_hex,
+                                      const char *text, const char *code, const char *note);
+/// 口令验证并添加设备：0 成功 / 1 口令错误 / 2 连接失败 / -1 参数错。
+int32_t da_transfer_session_verify_peer(DaTransferSession *session, const char *peer_id_hex,
+                                        const char *code, const char *group);
+/// 从「我的设备」移除；附近仍会发现，重新添加需再输口令。
+int32_t da_transfer_session_forget_peer(DaTransferSession *session, const char *peer_id_hex);
+/// 立即广播一次在线心跳（回到前台时调用）。
+int32_t da_transfer_session_announce(DaTransferSession *session);
+uint32_t da_transfer_session_refresh_code(DaTransferSession *session);
+int32_t da_transfer_session_cancel(DaTransferSession *session, const char *job_id_hex);
+int32_t da_transfer_session_clear_finished(DaTransferSession *session);
+int32_t da_transfer_session_set_receive_dir(DaTransferSession *session, const char *path);
 
 #ifdef __cplusplus
 }

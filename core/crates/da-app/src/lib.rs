@@ -69,6 +69,8 @@ pub trait PlatformHost: Send + Sync {
 /// 应用核心。P0 阶段只负责"环境 → 世界描述"这条最关键的链路。
 pub struct Core {
     env: da_env::EnvService,
+    /// 每帧 tick 采样一次，state()/world()/音频复用，避免同一帧重复天文计算。
+    cached_env: EnvironmentState,
     started: Instant,
     elapsed: f32,
     paused: bool,
@@ -79,6 +81,11 @@ pub struct Core {
     hover: f32,
     /// 今天太阳最高高度角（度）：geo 变化时重算，shader 用它把正午日盘顶到球面高处。
     noon_alt: f32,
+    /// 局域网传输；首次打开「文件传输」页面时才启动，避免启动即弹本地网络权限。
+    transfer: Option<da_net::Service>,
+    transfer_error: Option<String>,
+    /// 壳传入的设备名（iOS 用 `UIDevice.name`；未设置时按平台推断）。
+    transfer_name: Option<String>,
 }
 
 /// 景色数量（0 山地湖、1 沙漠、2 海洋、3 小岛、4 乡村、5 城市）。
@@ -144,12 +151,63 @@ pub fn hit_test_hover(qx: f32, qy: f32) -> f32 {
     }
 }
 
+fn app_support_dir() -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // iOS 容器根不可写，状态文件必须放 Library/Application Support。
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
+        if let Some(h) = home.as_ref() {
+            return h.join("Library/Application Support/DesktopAssistant");
+        }
+    }
+    if cfg!(target_os = "windows") {
+        if let Some(p) = std::env::var_os("APPDATA") {
+            return std::path::PathBuf::from(p).join("DesktopAssistant");
+        }
+    }
+    if let Some(h) = home {
+        return h.join(".local/share/desktop-assistant");
+    }
+    std::env::temp_dir().join("desktop-assistant")
+}
+
+fn receive_dir_file(base: &std::path::Path) -> std::path::PathBuf {
+    base.join("receive_dir.txt")
+}
+
+fn load_receive_dir(base: &std::path::Path) -> Option<std::path::PathBuf> {
+    let raw = std::fs::read_to_string(receive_dir_file(base)).ok()?;
+    let p = raw.trim();
+    if p.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(p))
+    }
+}
+
+fn save_receive_dir(base: &std::path::Path, dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(base)?;
+    std::fs::write(receive_dir_file(base), dir.to_string_lossy().as_bytes())
+}
+
+/// 首次启动的接收目录。iOS 放 `Documents/Received`，让「文件」App 能直接看到。
+fn default_receive_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            return home.join("Documents/Received");
+        }
+    }
+    app_support_dir().join("Received")
+}
+
 impl Core {
     pub fn new() -> anyhow::Result<Self> {
         let env = da_env::EnvService::new();
+        let cached_env = env.sample();
         let noon_alt = env.noon_altitude_today();
         Ok(Self {
             env,
+            cached_env,
             started: Instant::now(),
             elapsed: 0.0,
             paused: false,
@@ -157,7 +215,14 @@ impl Core {
             pet: PetSim::new(pet_seed()),
             hover: 0.0,
             noon_alt,
+            transfer: None,
+            transfer_error: None,
+            transfer_name: None,
         })
+    }
+
+    fn refresh_env(&mut self) {
+        self.cached_env = self.env.sample();
     }
 
     /// 由壳的帧回调驱动。`dt_ms` 用于累计时间相位与省电判定。
@@ -167,10 +232,157 @@ impl Core {
         }
         self.elapsed += dt_ms as f32 / 1000.0;
         // 宠物与球共用同一个时间源（开发文档 §2.2）。
-        let env = self.env.sample();
-        self.pet.set_light(&env);
+        self.refresh_env();
+        self.pet.set_light(&self.cached_env);
         self.pet.tick(dt_ms);
         // P1 会在这里做环境插值；现在每次采样是即时值，视觉上已经连续（daylight 是连续量）。
+    }
+
+    /// 启动局域网传输（幂等）。目录固定在应用支持目录，避免每次问用户。
+    pub fn start_transfer(&mut self) -> anyhow::Result<()> {
+        if self.transfer.is_some() {
+            return Ok(());
+        }
+        let base = app_support_dir();
+        let receive = load_receive_dir(&base).unwrap_or_else(default_receive_dir);
+        let mut cfg = da_net::Config::new(receive, base);
+        if let Some(name) = self.transfer_name.as_ref().filter(|n| !n.trim().is_empty()) {
+            cfg.name = name.trim().to_string();
+        }
+        match da_net::Service::start(cfg) {
+            Ok(svc) => {
+                self.transfer = Some(svc);
+                self.transfer_error = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.transfer_error = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    /// 设置对外广播的设备名（幂等；服务未启动时生效于下次启动）。
+    pub fn set_transfer_name(&mut self, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() {
+            self.transfer_name = Some(name.to_string());
+        }
+    }
+
+    pub fn transfer(&self) -> Option<&da_net::Service> {
+        self.transfer.as_ref()
+    }
+
+    /// UI 轮询用：未启动时返回带 error 的空快照，不 panic。
+    pub fn transfer_snapshot(&mut self) -> da_types::TransferSnapshot {
+        if self.transfer.is_none() {
+            if let Err(e) = self.start_transfer() {
+                return da_types::TransferSnapshot {
+                    error: Some(format!("传输服务启动失败：{e}")),
+                    ..Default::default()
+                };
+            }
+        }
+        match self.transfer.as_ref() {
+            Some(svc) => svc.snapshot(),
+            None => da_types::TransferSnapshot {
+                error: self.transfer_error.clone(),
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn transfer_send(
+        &mut self,
+        peer_id: &str,
+        path: &std::path::Path,
+        code: &str,
+        note: Option<String>,
+    ) -> anyhow::Result<String> {
+        self.start_transfer()?;
+        let svc = self.transfer.as_ref().expect("just started");
+        svc.send_file(peer_id, path, code, note)
+    }
+
+    pub fn transfer_send_text(
+        &mut self,
+        peer_id: &str,
+        text: &str,
+        code: &str,
+        note: Option<String>,
+    ) -> anyhow::Result<String> {
+        self.start_transfer()?;
+        let svc = self.transfer.as_ref().expect("just started");
+        svc.send_text(peer_id, text, code, note)
+    }
+
+    pub fn transfer_refresh_code(&mut self) -> anyhow::Result<String> {
+        self.start_transfer()?;
+        Ok(self.transfer.as_ref().expect("just started").refresh_code())
+    }
+
+    pub fn transfer_verify_peer(
+        &mut self,
+        peer_id: &str,
+        code: &str,
+        group: &str,
+    ) -> anyhow::Result<bool> {
+        self.start_transfer()?;
+        self.transfer
+            .as_ref()
+            .expect("just started")
+            .verify_peer(peer_id, code, group)
+    }
+
+    pub fn transfer_forget_peer(&mut self, peer_id: &str) {
+        if let Some(svc) = self.transfer.as_ref() {
+            svc.forget_peer(peer_id);
+        }
+    }
+
+    pub fn transfer_announce(&mut self) {
+        if let Some(svc) = self.transfer.as_ref() {
+            svc.announce();
+        }
+    }
+
+    pub fn transfer_cancel(&self, job_id: &str) {
+        if let Some(svc) = self.transfer.as_ref() {
+            svc.cancel(job_id);
+        }
+    }
+
+    pub fn transfer_clear_finished(&self) {
+        if let Some(svc) = self.transfer.as_ref() {
+            svc.clear_finished();
+        }
+    }
+
+    pub fn transfer_receive_dir(&self) -> Option<std::path::PathBuf> {
+        self.transfer.as_ref().map(|s| s.snapshot().receive_dir.into())
+    }
+
+    /// 改接收目录：先落盘设置，再热更新正在跑的服务；目录必须可写。
+    pub fn set_transfer_receive_dir(&mut self, dir: std::path::PathBuf) -> anyhow::Result<()> {
+        let dir = if dir.is_absolute() {
+            dir
+        } else {
+            std::env::current_dir()?.join(dir)
+        };
+        std::fs::create_dir_all(&dir)?;
+        anyhow::ensure!(dir.is_dir(), "不是文件夹");
+        let probe = dir.join(".da-write-test");
+        std::fs::write(&probe, b"")?;
+        let _ = std::fs::remove_file(&probe);
+
+        save_receive_dir(&app_support_dir(), &dir)?;
+        if let Some(svc) = self.transfer.as_ref() {
+            anyhow::ensure!(svc.set_receive_dir(dir), "传输服务切换目录失败");
+        } else {
+            self.start_transfer()?;
+        }
+        Ok(())
     }
 
     /// 宠物状态（只读）。渲染与命中都从这里取。
@@ -183,14 +395,14 @@ impl Core {
         &mut self.pet
     }
 
-    /// 当前环境状态（iOS 无渲染但也要用，例如收件时间戳）。
+    /// 当前环境状态（一帧内与渲染/音频共用同一份采样）。
     pub fn state(&self) -> EnvironmentState {
-        self.env.sample()
+        self.cached_env
     }
 
     /// 渲染层的唯一输入。
     pub fn world(&self) -> WorldDescriptor {
-        let mut d = WorldDescriptor::from_env(&self.env.sample(), self.elapsed);
+        let mut d = WorldDescriptor::from_env(&self.cached_env, self.elapsed);
         d.scene = self.scene;
         d.hover = self.hover;
         d.noon_alt = self.noon_alt;
@@ -200,6 +412,7 @@ impl Core {
     /// 钉住本地时钟（0–24 小时），`None` 回到真实时间。预览/截图用。
     pub fn set_fixed_hour(&mut self, hour: Option<f32>) {
         self.env.set_fixed_hour(hour);
+        self.refresh_env();
     }
 
     /// 观测点（默认按时区推断，设置页可覆盖）。
@@ -244,17 +457,20 @@ impl Core {
     pub fn reset_geo(&mut self) {
         self.env.reset_geo();
         self.noon_alt = self.env.noon_altitude_today();
+        self.refresh_env();
     }
 
     /// 设置页选城市后调用。
     pub fn set_geo(&mut self, lat: f32, lon: f32) {
         self.env.set_geo(da_env::Geo { lat, lon });
         self.noon_alt = self.env.noon_altitude_today();
+        self.refresh_env();
     }
 
     /// 手动锁定天气（设置页 / demo 用）。
     pub fn lock_weather(&mut self, precip: Option<(PrecipKind, f32)>) {
         self.env.set_manual_weather(precip);
+        self.refresh_env();
     }
 
     /// 真实天气（壳从 Open-Meteo 拿到的天气码）：球内雨/雪/雷/雾跟着变。
@@ -265,22 +481,28 @@ impl Core {
             live.wind_ms = wind_kmh / 3.6;
         }
         self.env.set_live_weather(Some(live));
+        self.refresh_env();
     }
 
     /// 清掉真实天气（拿不到数据时回到"无降水"的默认状态）。
     pub fn clear_weather(&mut self) {
         self.env.set_live_weather(None);
+        self.refresh_env();
     }
 
     /// 手动锁定风速（m/s，调试 / demo 用）。
     pub fn lock_wind(&mut self, wind: Option<f32>) {
         self.env.set_manual_wind(wind);
+        self.refresh_env();
     }
 
     /// 锁屏 / 遮挡 / 全屏时暂停时间与渲染（DESIGN §10.1 `Suspended`）。
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         self.pet.set_paused(paused);
+        if !paused {
+            self.refresh_env();
+        }
     }
 
     pub fn elapsed_seconds(&self) -> f32 {

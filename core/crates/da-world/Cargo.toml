@@ -7,7 +7,7 @@ description = "wgpu 渲染：全屏 raymarch 球体，透明背景。iOS 构建�
 
 [features]
 default = ["scene", "blit", "pet2d", "pet3d"]
-scene = []
+scene = ["dep:png"]
 blit = []
 pet2d = []
 pet3d = ["dep:png", "dep:serde_json"]

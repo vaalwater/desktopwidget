@@ -7,6 +7,9 @@
 #[cfg(feature = "render")]
 mod shell;
 
+/// iOS / 无渲染壳：只持有 Core 的传输会话。
+mod transfer_session;
+
 // miniaudio 关闭运行时链接后，CoreAudio 后端直接引用这些系统 framework。
 // swiftc 侧也必须在 build.sh 里链接同一组 framework。
 #[cfg(all(feature = "audio", target_os = "macos"))]
@@ -14,6 +17,15 @@ mod shell;
 #[link(name = "CoreAudio", kind = "framework")]
 #[link(name = "AudioToolbox", kind = "framework")]
 #[link(name = "AudioUnit", kind = "framework")]
+extern "C" {}
+
+// iOS 的环境床走 AVAudioSession + AudioUnit；miniaudio 的 CoreAudio 后端需要这些框架。
+#[cfg(all(feature = "audio", target_os = "ios"))]
+#[link(name = "AVFoundation", kind = "framework")]
+#[link(name = "Foundation", kind = "framework")]
+#[link(name = "CoreFoundation", kind = "framework")]
+#[link(name = "CoreAudio", kind = "framework")]
+#[link(name = "AudioToolbox", kind = "framework")]
 extern "C" {}
 
 pub use da_app::{Core, CoreEvent, PlatformHost, RenderTarget, SCENE_COUNT};

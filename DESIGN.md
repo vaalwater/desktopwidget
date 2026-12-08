@@ -636,6 +636,144 @@ pub fn recommend(
 - 未知平台一律按跨生态推荐热点，避免误判为 Apple 设备而弹出 MPC。
 - `Cached` / `Manual` 设备的身份未经本次会话验证，传输前仍需 SAS；指纹变化即 `E2001`。
 
+### 8.9 产品能力落地：状态、队列、通知、口令（2026-12-07）
+
+本节记录第一版可运行实现（`da-net` + `da-app` + `da-ffi` + macOS 壳）的实际口径；与 §8.2 的 Noise IK 相比，v1 先用「4 位连接口令 + TCP 明文」打通端到端，Noise 作为 v2 在 `Transport` 层替换，不改上层状态机与 UI。
+
+#### 8.9.1 设备与在线状态
+
+发现包 `DiscoveryPacket`（UDP 47200，JSON，明文）：
+
+```json
+{"v":2,"id":"<16B hex>","name":"Rong 的 Mac","plat":"macos","port":51234,
+ "fp":"<16B hex>","caps":["file","image","voice","text","note"],
+ "code":false,"busy":false}
+```
+
+- `id` 为设备身份（首次启动生成，持久化到 `~/Library/Application Support/DesktopAssistant/device.json`）。
+- `port` 是 TCP 接收端口（临时端口），`fp` 是设备公钥指纹短码（v1 仅展示，不做信任根）。
+- `code` 表示「当前是否需要口令」；`busy` 表示正在收发，供发送方提示排队。
+- 在线判定：`now - last_seen <= 10s`。列表状态为 `online / offline`；`busy` 单独标记，不改变在线判定。
+- 设备列表项包含 `id / name / platform / status / trusted / last_seen / address`。`source` 本期只产生 `Udp`，`Ble / Cached / Manual` 保留字段。
+
+#### 8.9.2 发送状态机
+
+```text
+Queued ──connect──> WaitingConnection ──HELLO accepted──> Sending ──BYE ok──> Received
+   │                       │                                  │
+   └────────cancel─────────┴────────error/口令错──────────────┴──> Failed / Canceled
+接收方向：Receiving ──sha256 匹配──> Received
+```
+
+- 对外只暴露用户可理解的四个态：`未连接`（Queued/WaitingConnection）、`发送中`（Sending/Receiving）、`已接收`（Received）、`失败`（Failed/Canceled 附原因）。
+- 进度为 `transferred / size`；接收端按实际落盘字节更新。
+- `Received` 必须同时满足「字节完整 + SHA-256 与 `Envelope.sha256` 一致」；不满足标 `Failed`，保留 `.part` 供重试。
+
+#### 8.9.3 帧与断点
+
+v1 帧格式：`u32(BE) body_len | u8 type | body`，单帧 body 上限 1 MiB，`CHUNK` 载荷 256 KiB（与 §8.3 一致）。类型：
+
+| 值 | 名称 | body |
+|---|---|---|
+| 0x10 | `HELLO` | JSON：`envelope / want_offset / code / from_id / from_name` |
+| 0x11 | `ACCEPT` | JSON：`accept / offset / reason` |
+| 0x12 | `CHUNK` | `u32 seq + bytes` |
+| 0x13 | `ACK` | JSON：`bytes`（累计已收） |
+| 0x14 | `BYE` | JSON：`ok / sha256_ok` |
+| 0x15 | `ERROR` | JSON：`code / message` |
+
+- 发送端按 16 帧窗口推送，每 4 帧读一次 `ACK`；接收端逐帧落盘并回 `ACK`。
+- `HELLO.want_offset` 字段预留给 v2；v1 发送端固定 0，接收端清空旧 `.part` 后从头写，不做续传。
+- 文件名在接收端做净化：去路径分隔符、控制字符、`..`，重名自动加 ` (1)`。
+
+#### 8.9.4 待发队列
+
+- 队列是 `Vec<TransferJob>`（发送 + 接收共用一个列表），按 `created_at` 排序；同一时刻每个对端只跑一个发送任务，其余保持 `Queued`。
+- `TransferJob` 字段：`id / peer_id / peer_name / direction / state / file_name / size / transferred / sha256_ok / error / note / save_path / kind / text / created_at / updated_at`；`kind=text` 时 `text` 为正文、`size=0`、不落盘。
+- 队列只存内存，进程退出即清空；「历史记录」持久化留到 v2（避免半成品状态污染）。
+- `clear_finished` 只删除 `Received / Failed / Canceled`，不动进行中任务。
+
+#### 8.9.5 收发通知
+
+- 状态变化时写 `NotifyItem { seq, kind, title, body, at }`，环形保留最近 32 条。
+- 壳轮询快照，按 `seq` 增量弹 macOS 通知：收到文件、发送完成、发送失败、设备上线（同一设备 5 分钟内只提示一次）。
+- 通知不阻塞传输；壳未运行时事件自然丢弃，不影响任务状态。
+
+#### 8.9.6 设备连接口令
+
+- 每台设备有一个 4 位数字口令，首次启动随机生成并保存到状态目录 `code.txt`，重启不变；可在页面「刷新口令」，刷新后立即落盘。
+- 发送方在发送前输入对方屏幕上显示的口令；`HELLO.code` 不匹配直接 `ACCEPT{accept:false, reason:"bad_code"}`，任务 `Failed`，对端提示「口令错误」。
+- 口令是 v1 的唯一身份闸门；同一局域网内可见发现包，因此**口令必须口头/当面对齐**，不要发在群里。v2 用 Noise IK + SAS 替代，口令只作为弱化场景的降级。
+- 连续 5 次错误后该来源 IP 冷却 60s（内存计数），防在线爆破。
+
+#### 8.9.7 FFI 与 UI 契约
+
+FFI 统一用 JSON 快照，避免为每个字段加 C 结构体：
+
+```c
+int32_t da_transfer_start(DaShell*);                 // 幂等启动发现 + 监听
+int32_t da_transfer_snapshot(DaShell*, char* out, size_t cap); // UTF-8 JSON
+int32_t da_transfer_send(DaShell*, const char* peer_id_hex, const char* path,
+                         const char* code, const char* note);
+int32_t da_transfer_send_text(DaShell*, const char* peer_id_hex, const char* text,
+                              const char* code, const char* note);
+int32_t da_transfer_refresh_code(DaShell*);
+int32_t da_transfer_cancel(DaShell*, const char* job_id_hex);
+int32_t da_transfer_clear_finished(DaShell*);
+int32_t da_transfer_set_receive_dir(DaShell*, const char* path);
+```
+
+iOS 不做渲染，不能创建 `DaShell`，因此另有一组只持有 `da_app::Core` 的会话句柄（ABI v11）：
+
+```c
+typedef struct DaTransferSession DaTransferSession;
+DaTransferSession* da_transfer_session_new(void);
+void da_transfer_session_free(DaTransferSession*);
+int32_t da_transfer_session_set_name(DaTransferSession*, const char* name);
+int32_t da_transfer_session_start(DaTransferSession*);
+int32_t da_transfer_session_snapshot(DaTransferSession*, char* out, size_t cap);
+int32_t da_transfer_session_send(DaTransferSession*, const char* peer_id_hex,
+                                 const char* path, const char* code, const char* note);
+int32_t da_transfer_session_send_text(DaTransferSession*, const char* peer_id_hex,
+                                      const char* text, const char* code, const char* note);
+int32_t da_transfer_session_verify_peer(DaTransferSession*, const char* peer_id_hex,
+                                        const char* code, const char* group);
+int32_t da_transfer_session_forget_peer(DaTransferSession*, const char* peer_id_hex);
+int32_t da_transfer_session_announce(DaTransferSession*);
+uint32_t da_transfer_session_refresh_code(DaTransferSession*);
+int32_t da_transfer_session_cancel(DaTransferSession*, const char* job_id_hex);
+int32_t da_transfer_session_clear_finished(DaTransferSession*);
+int32_t da_transfer_session_set_receive_dir(DaTransferSession*, const char* path);
+```
+
+两组接口共用同一份快照 schema 与 `da-net` 服务，iOS 与 macOS 的互传行为一致。
+
+快照结构：
+
+```json
+{"self_id":"…","self_name":"…","code":"1234","running":true,
+ "receive_dir":"…","peers":[PeerView…],"jobs":[TransferJob…],
+ "notifications":[NotifyItem…],"event_seq":12}
+```
+
+#### 8.9.8 本轮实现边界
+
+- 已落地：UDP 广播/组播发现、在线状态、TCP 分块传输、SHA-256 校验、4 位口令、待发队列、收发通知、纯文本消息、macOS 独立页面。
+- 已落地（iOS，2026-12-07）：`DaTransferSession` 无渲染 FFI、SwiftUI「设备 / 收件箱」、口令验证后添加设备（可分组、可删除）、Keychain 记住口令、会话页文件/文本/照片气泡与状态方块、照片编辑与全屏浏览、今日收发汇总、首次启动引导设置、之后可在设置修改的设备名（UserDefaults）、`Documents/Received` 接收目录、`UIFileSharingEnabled` 文件 App 可见。
+- 暂未落地：Noise IK（v1 明文 + 口令）、断点续传、队列持久化、BLE/热点/Multicast 辅助发现、Windows/Android 壳、iOS 分享扩展与后台补发。
+- 发现端口固定 47200；同一台机器同时跑两个实例会争端口，开发时只跑一个。接收端口是临时端口，由发现包携带。
+- 通知依赖 `da_transfer_snapshot` 轮询；面板首次打开后轮询持续运行，关闭面板不影响接收。
+
+macOS 壳新增右键菜单「文件传输…」，打开 IM 形态的 `NSPanel`：
+
+- 左侧会话列表：设备名、在线/传输中/离线状态、最近一条传输预览；选中设备后右侧进入该会话。
+- 右侧消息流：文件与纯文本共用一条会话流，发送方靠右、接收方靠左；文件气泡显示文件名、大小、进度、状态与时间，文本气泡按内容撑高、短消息贴合内容宽度。
+- 每条消息左侧有一个 8pt 状态小方块：灰=未连接/已取消，橙=发送中/接收中，绿=已送达，红=失败。
+- 底部输入区：「选择文件」+ 消息输入框 +「发送」；选中的文件先挂在输入框里，点「发送」时才真正发出，输入框内容作为 `Envelope.note` 随文件走；未选文件时「发送」直接发纯文本消息（`Envelope.kind=text`，文本随信封传，不落盘）。
+- 左下角「通用设置」菜单：本机 4 位口令与刷新、接收文件夹、更改接收文件夹、在访达中打开；macOS 启动即开启互传服务，不依赖打开传输面板。
+- 接收文件夹可自定义；`da-app` 会创建目录、写探针校验可写，再持久化到 `~/Library/Application Support/DesktopAssistant/receive_dir.txt`，下次启动沿用。
+- 设备离线时「选择文件」与「发送」禁用；首次向某设备发送时弹窗输入对方口令，之后由 iOS 端 Keychain 记住，不再重复输入；对方改口令导致失败时自动重新询问。
+
 ---
 
 ## 9. 壳体设计
@@ -677,12 +815,12 @@ w.ignoresMouseEvents = true   // 由 120ms 轮询 NSEvent.mouseLocation 决定�
 
 | 项 | 实现 |
 |---|---|
-| 结构 | `TabView`：附近 / 收件箱 / 发件箱；底部"发送"按钮 |
-| 发送 | `UIDocumentPickerViewController`(.openInPlace)、`PHPickerViewController`（多选图片）、`AVAudioRecorder`（语音）、`UIPasteboard`（文本） |
+| 结构 | **已实现**：`TabView` 附近 / 收件箱；点设备以全屏会话页打开；发件箱由会话内消息流承担 |
+| 发送 | **已实现**：`fileImporter` 选文件（复制进沙盒临时目录后发送）、文本框发纯文本；相册多选 / 录音 / 剪贴板待补 |
 | 分享扩展 | `ShareViewController` 读 `NSExtensionItem` → 写 App Group 暂存；≤5MB 时在扩展内用 `beginBackgroundTask` 直接发完；大文件留在队列，等主 App 下次启动发送（扩展无法可靠拉起主 App） |
-| 接收 | 前台 TCP 接收；后台不可用 → App 启动时向已连设备发 `RESUME`，由桌面端补发队列 |
-| 存储 | `Documents/Received/`，`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace` |
-| 权限 | 本地网络、麦克风；拒绝后展示"去设置"卡片，不静默失败 |
+| 接收 | **已实现**：前台 TCP 接收，文件落 `Documents/Received`；后台挂起时暂停，`RESUME` 离线补发待补 |
+| 存储 | **已实现**：`Documents/Received/`，`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace`；收件箱可 QuickLook 预览 |
+| 权限 | **已实现**：`NSLocalNetworkUsageDescription` + 空列表提示恢复路径；麦克风权限待语音功能接入 |
 
 ---
 

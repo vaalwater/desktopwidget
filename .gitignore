@@ -1,6 +1,9 @@
 # 构建产物
 core/target/
 shells/macos/build/
+shells/ios/build/
+shells/ios/build-*/
+shells/ios/Frameworks/DaFFI.xcframework/
 outputs/
 
 # macOS 系统文件
@@ -15,3 +18,6 @@ assets/ambience/.pcm/
 
 # 宠物素材截图（工作过程产物）
 pet/shots/
+
+# Xcode 用户状态
+**/xcuserdata/

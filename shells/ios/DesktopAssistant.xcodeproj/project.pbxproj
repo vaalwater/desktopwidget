@@ -1,0 +1,354 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		100000000000000000000001 /* DesktopAssistantApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000001 /* DesktopAssistantApp.swift */; };
+		100000000000000000000002 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000002 /* Models.swift */; };
+		100000000000000000000003 /* TransferStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003 /* TransferStore.swift */; };
+		100000000000000000000004 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000004 /* RootView.swift */; };
+		100000000000000000000005 /* ChatView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000005 /* ChatView.swift */; };
+		100000000000000000000006 /* Components.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000006 /* Components.swift */; };
+		100000000000000000000007 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000007 /* SettingsView.swift */; };
+		100000000000000000000008 /* DaFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 200000000000000000000009 /* DaFFI.xcframework */; };
+		10000000000000000000000C /* PeerCodeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000C /* PeerCodeStore.swift */; };
+		10000000000000000000000D /* PhotoEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000D /* PhotoEditor.swift */; };
+		10000000000000000000000E /* AddPeerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000E /* AddPeerView.swift */; };
+		100000000000000000000010 /* EnvEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000010 /* EnvEngine.swift */; };
+		100000000000000000000011 /* SceneShellView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000011 /* SceneShellView.swift */; };
+		100000000000000000000012 /* Weather.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000012 /* Weather.swift */; };
+		100000000000000000000013 /* CloudMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000013 /* CloudMapView.swift */; };
+		100000000000000000000014 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000014 /* Assets.xcassets */; };
+		100000000000000000000015 /* ambience in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000015 /* ambience */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		200000000000000000000001 /* DesktopAssistantApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAssistantApp.swift; sourceTree = "<group>"; };
+		200000000000000000000002 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		200000000000000000000003 /* TransferStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferStore.swift; sourceTree = "<group>"; };
+		200000000000000000000004 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
+		200000000000000000000005 /* ChatView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatView.swift; sourceTree = "<group>"; };
+		200000000000000000000006 /* Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Components.swift; sourceTree = "<group>"; };
+		200000000000000000000007 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		200000000000000000000008 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		200000000000000000000009 /* DaFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = DaFFI.xcframework; sourceTree = "<group>"; };
+		20000000000000000000000A /* DesktopAssistant-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "DesktopAssistant-Bridging-Header.h"; sourceTree = "<group>"; };
+		20000000000000000000000B /* DesktopAssistant.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DesktopAssistant.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		20000000000000000000000C /* PeerCodeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerCodeStore.swift; sourceTree = "<group>"; };
+		20000000000000000000000D /* PhotoEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoEditor.swift; sourceTree = "<group>"; };
+		20000000000000000000000E /* AddPeerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddPeerView.swift; sourceTree = "<group>"; };
+		200000000000000000000010 /* EnvEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvEngine.swift; sourceTree = "<group>"; };
+		200000000000000000000011 /* SceneShellView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneShellView.swift; sourceTree = "<group>"; };
+		200000000000000000000012 /* Weather.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Weather.swift; sourceTree = "<group>"; };
+		200000000000000000000013 /* CloudMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudMapView.swift; sourceTree = "<group>"; };
+		200000000000000000000014 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		200000000000000000000015 /* ambience */ = {isa = PBXFileReference; lastKnownFileType = folder; path = ambience; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		800000000000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				100000000000000000000008 /* DaFFI.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		300000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				300000000000000000000002 /* DesktopAssistant */,
+				300000000000000000000003 /* Frameworks */,
+				300000000000000000000004 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		300000000000000000000002 /* DesktopAssistant */ = {
+			isa = PBXGroup;
+			children = (
+				200000000000000000000001 /* DesktopAssistantApp.swift */,
+				200000000000000000000002 /* Models.swift */,
+				200000000000000000000003 /* TransferStore.swift */,
+				200000000000000000000004 /* RootView.swift */,
+				200000000000000000000005 /* ChatView.swift */,
+				200000000000000000000006 /* Components.swift */,
+				200000000000000000000007 /* SettingsView.swift */,
+				200000000000000000000008 /* Info.plist */,
+				200000000000000000000014 /* Assets.xcassets */,
+				200000000000000000000015 /* ambience */,
+				20000000000000000000000A /* DesktopAssistant-Bridging-Header.h */,
+				20000000000000000000000E /* AddPeerView.swift */,
+				20000000000000000000000D /* PhotoEditor.swift */,
+				20000000000000000000000C /* PeerCodeStore.swift */,
+				200000000000000000000012 /* Weather.swift */,
+				200000000000000000000013 /* CloudMapView.swift */,
+				200000000000000000000011 /* SceneShellView.swift */,
+				200000000000000000000010 /* EnvEngine.swift */,
+			);
+			path = DesktopAssistant;
+			sourceTree = "<group>";
+		};
+		300000000000000000000003 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				200000000000000000000009 /* DaFFI.xcframework */,
+			);
+			path = Frameworks;
+			sourceTree = "<group>";
+		};
+		300000000000000000000004 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				20000000000000000000000B /* DesktopAssistant.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		400000000000000000000001 /* DesktopAssistant */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 600000000000000000000002 /* Build configuration list for PBXNativeTarget "DesktopAssistant" */;
+			buildPhases = (
+				800000000000000000000001 /* Sources */,
+				800000000000000000000002 /* Frameworks */,
+				800000000000000000000003 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DesktopAssistant;
+			productName = DesktopAssistant;
+			productReference = 20000000000000000000000B /* DesktopAssistant.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		500000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					400000000000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = 600000000000000000000001 /* Build configuration list for PBXProject "DesktopAssistant" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh_CN;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				zh_CN,
+				Base,
+			);
+			mainGroup = 300000000000000000000001;
+			productRefGroup = 300000000000000000000004 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				400000000000000000000001 /* DesktopAssistant */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		800000000000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				100000000000000000000014 /* Assets.xcassets in Resources */,
+				100000000000000000000015 /* ambience in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		800000000000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				100000000000000000000001 /* DesktopAssistantApp.swift in Sources */,
+				100000000000000000000002 /* Models.swift in Sources */,
+				100000000000000000000003 /* TransferStore.swift in Sources */,
+				100000000000000000000004 /* RootView.swift in Sources */,
+				100000000000000000000005 /* ChatView.swift in Sources */,
+				100000000000000000000006 /* Components.swift in Sources */,
+				100000000000000000000007 /* SettingsView.swift in Sources */,
+				10000000000000000000000E /* AddPeerView.swift in Sources */,
+				10000000000000000000000D /* PhotoEditor.swift in Sources */,
+				10000000000000000000000C /* PeerCodeStore.swift in Sources */,
+				100000000000000000000012 /* Weather.swift in Sources */,
+				100000000000000000000013 /* CloudMapView.swift in Sources */,
+				100000000000000000000011 /* SceneShellView.swift in Sources */,
+				100000000000000000000010 /* EnvEngine.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		700000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		700000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		700000000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = YES;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/../../core/crates/da-ffi/include",
+				);
+				INFOPLIST_FILE = DesktopAssistant/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lc++",
+					"-framework", "AVFoundation",
+					"-framework", "AudioToolbox",
+					"-framework", "CoreAudio",
+					"-framework", "CoreLocation",
+					"-framework", "MapKit",
+					"-framework", "Metal",
+					"-framework", "QuartzCore",
+					"-framework", "CoreGraphics",
+					"-framework", "CoreFoundation",
+					"-framework", "Foundation",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.vaalwater.desktopassistant;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "DesktopAssistant/DesktopAssistant-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		700000000000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = YES;
+				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
+				GENERATE_INFOPLIST_FILE = NO;
+				HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(SRCROOT)/../../core/crates/da-ffi/include",
+				);
+				INFOPLIST_FILE = DesktopAssistant/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lc++",
+					"-framework", "AVFoundation",
+					"-framework", "AudioToolbox",
+					"-framework", "CoreAudio",
+					"-framework", "CoreLocation",
+					"-framework", "MapKit",
+					"-framework", "Metal",
+					"-framework", "QuartzCore",
+					"-framework", "CoreGraphics",
+					"-framework", "CoreFoundation",
+					"-framework", "Foundation",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.vaalwater.desktopassistant;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = "DesktopAssistant/DesktopAssistant-Bridging-Header.h";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		600000000000000000000001 /* Build configuration list for PBXProject "DesktopAssistant" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				700000000000000000000001 /* Debug */,
+				700000000000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		600000000000000000000002 /* Build configuration list for PBXNativeTarget "DesktopAssistant" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				700000000000000000000003 /* Debug */,
+				700000000000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 500000000000000000000001 /* Project object */;
+}

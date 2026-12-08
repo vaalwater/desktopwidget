@@ -1,0 +1,1690 @@
+//! 发现、接收监听、发送队列与快照（DESIGN §8.9）。
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use da_types::{
+    Caps, Envelope, NotifyItem, PayloadKind, PeerStatus, PeerView, Platform, TransferDirection,
+    TransferJob, TransferSnapshot, TransferState,
+};
+use sha2::{Digest, Sha256};
+
+use crate::protocol::*;
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn platform_now() -> Platform {
+    if cfg!(target_os = "macos") {
+        Platform::Macos
+    } else if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else if cfg!(target_os = "ios") {
+        Platform::Ios
+    } else if cfg!(target_os = "android") {
+        Platform::Android
+    } else {
+        Platform::Unknown
+    }
+}
+
+fn default_device_name() -> String {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().trim_end_matches(".local").to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "My Mac".to_string())
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub name: String,
+    pub receive_dir: PathBuf,
+    pub state_dir: PathBuf,
+    /// 0 = 关闭 UDP 发现（测试用），仍可收 TCP。
+    pub discovery_port: u16,
+}
+
+impl Config {
+    pub fn new(receive_dir: PathBuf, state_dir: PathBuf) -> Self {
+        Self {
+            name: default_device_name(),
+            receive_dir,
+            state_dir,
+            discovery_port: DISCOVERY_PORT,
+        }
+    }
+}
+
+use serde::{Deserialize, Serialize};
+
+const VERIFY_MAGIC: &str = "__DA_VERIFY__";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TrustedPeer {
+    id: String,
+    name: String,
+    platform: String,
+    #[serde(default)]
+    group: String,
+}
+
+struct PeerRec {
+    id: String,
+    name: String,
+    platform: Platform,
+    addr: IpAddr,
+    port: u16,
+    caps: Vec<String>,
+    last_seen: i64,
+    trusted: bool,
+    busy: bool,
+}
+
+struct Inner {
+    id: [u8; 16],
+    name: String,
+    platform: Platform,
+    tcp_port: u16,
+    code: String,
+    receive_dir: PathBuf,
+    state_dir: PathBuf,
+    peers: HashMap<String, PeerRec>,
+    trusted: HashMap<String, TrustedPeer>,
+    peer_locks: HashMap<String, Arc<Mutex<()>>>,
+    jobs: Vec<TransferJob>,
+    notifications: VecDeque<NotifyItem>,
+    seq: u64,
+    bad_code: HashMap<IpAddr, (u32, Instant)>,
+    running: bool,
+    error: Option<String>,
+    discovery_socket: Option<UdpSocket>,
+}
+
+impl Inner {
+    fn notify(&mut self, kind: &str, title: &str, body: &str) {
+        self.seq += 1;
+        self.notifications.push_back(NotifyItem {
+            seq: self.seq,
+            kind: kind.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            at: now_unix(),
+        });
+        while self.notifications.len() > 32 {
+            self.notifications.pop_front();
+        }
+    }
+
+    fn job_mut(&mut self, id: &str) -> Option<&mut TransferJob> {
+        self.jobs.iter_mut().find(|j| j.id == id)
+    }
+
+    fn set_job(&mut self, id: &str, state: TransferState, error: Option<String>) {
+        if let Some(j) = self.job_mut(id) {
+            j.state = state;
+            j.error = error;
+            j.updated_at = now_unix();
+        }
+    }
+
+    fn is_canceled(&self, id: &str) -> bool {
+        self.jobs
+            .iter()
+            .find(|j| j.id == id)
+            .map(|j| j.state == TransferState::Canceled)
+            .unwrap_or(true)
+    }
+
+    fn save_trusted(&self) {
+        let path = self.state_dir.join("trusted_peers.json");
+        let list: Vec<&TrustedPeer> = self.trusted.values().collect();
+        if let Ok(raw) = serde_json::to_string_pretty(&list) {
+            let _ = fs::write(path, raw);
+        }
+    }
+
+    /// TCP 握手也代表对方活着，顺手刷新在线时间，避免只靠 UDP 广播判在线。
+    fn touch_peer(&mut self, peer_id: &str, from_ip: Option<IpAddr>) {
+        let now = now_unix();
+        if let Some(p) = self.peers.get_mut(peer_id) {
+            p.last_seen = now;
+            if let Some(ip) = from_ip {
+                p.addr = ip;
+            }
+            return;
+        }
+        if let Some(ip) = from_ip {
+            if let Some(p) = self.peers.values_mut().find(|p| p.addr == ip) {
+                p.last_seen = now;
+            }
+        }
+    }
+}
+
+pub struct Service {
+    inner: Arc<Mutex<Inner>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Service {
+    pub fn start(cfg: Config) -> anyhow::Result<Service> {
+        fs::create_dir_all(&cfg.receive_dir)?;
+        fs::create_dir_all(&cfg.state_dir)?;
+        let id = load_or_create_id(&cfg.state_dir);
+        let code = load_or_create_code(&cfg.state_dir);
+        let trusted = load_trusted(&cfg.state_dir);
+
+        let listener = TcpListener::bind(("0.0.0.0", 0))?;
+        listener.set_nonblocking(true)?;
+        let tcp_port = listener.local_addr()?.port();
+
+        let inner = Arc::new(Mutex::new(Inner {
+            id,
+            name: cfg.name,
+            platform: platform_now(),
+            tcp_port,
+            code,
+            receive_dir: cfg.receive_dir,
+            state_dir: cfg.state_dir,
+            peers: HashMap::new(),
+            trusted,
+            peer_locks: HashMap::new(),
+            jobs: Vec::new(),
+            notifications: VecDeque::new(),
+            seq: 0,
+            bad_code: HashMap::new(),
+            running: true,
+            error: None,
+            discovery_socket: None,
+        }));
+        let stopped = Arc::new(AtomicBool::new(false));
+
+        let accept_inner = inner.clone();
+        let accept_stopped = stopped.clone();
+        thread::spawn(move || accept_loop(listener, accept_inner, accept_stopped));
+
+        if cfg.discovery_port > 0 {
+            start_discovery(inner.clone(), stopped.clone(), cfg.discovery_port);
+        }
+
+        log::info!("da-net started: id={} tcp={} udp={}", hex(&inner.lock().unwrap().id), tcp_port, cfg.discovery_port);
+        Ok(Service { inner, stopped })
+    }
+
+    pub fn id(&self) -> String {
+        hex(&self.inner.lock().unwrap().id)
+    }
+
+    pub fn code(&self) -> String {
+        self.inner.lock().unwrap().code.clone()
+    }
+
+    pub fn refresh_code(&self) -> String {
+        let mut g = self.inner.lock().unwrap();
+        g.code = random_code();
+        let _ = fs::write(g.state_dir.join("code.txt"), &g.code);
+        g.code.clone()
+    }
+
+    /// 用对方口令做一次轻量握手，成功才把设备加入「我的设备」。
+    pub fn verify_peer(&self, peer_id: &str, code: &str, group: &str) -> anyhow::Result<bool> {
+        let code = code.trim();
+        anyhow::ensure!(code.chars().count() == 4, "请输入 4 位口令");
+        let (addr, from_id, from_name) = {
+            let g = self.inner.lock().unwrap();
+            let p = g
+                .peers
+                .get(peer_id)
+                .ok_or_else(|| anyhow::anyhow!("设备不在附近"))?;
+            (
+                SocketAddr::new(p.addr, p.port),
+                hex(&g.id),
+                g.name.clone(),
+            )
+        };
+
+        let env = Envelope {
+            v: da_types::PROTO_VERSION,
+            id: random_id(),
+            kind: PayloadKind::Text,
+            note: None,
+            name: None,
+            size: 0,
+            sha256: None,
+            mime: None,
+            text: Some(VERIFY_MAGIC.into()),
+            duration_ms: None,
+            thumb: None,
+        };
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        write_frame(
+            &mut stream,
+            &Frame::Hello(Hello {
+                envelope: env,
+                want_offset: 0,
+                code: code.to_string(),
+                from_id,
+                from_name,
+            }),
+        )?;
+        match read_frame(&mut stream)? {
+            Frame::Accept(a) if a.accept => {}
+            Frame::Accept(a) => {
+                let reason = a.reason.unwrap_or_default();
+                anyhow::bail!(match reason.as_str() {
+                    "bad_code" => "口令不正确".to_string(),
+                    "rate_limited" => "尝试次数过多，请 1 分钟后再试".to_string(),
+                    other => format!("对方拒绝：{other}"),
+                });
+            }
+            _ => anyhow::bail!("对方响应异常"),
+        }
+        let _ = write_frame(
+            &mut stream,
+            &Frame::Bye(Bye {
+                ok: true,
+                sha256_ok: true,
+            }),
+        );
+
+        let mut g = self.inner.lock().unwrap();
+        let rec = if let Some(p) = g.peers.get_mut(peer_id) {
+            p.trusted = true;
+            p.last_seen = now_unix();
+            Some(TrustedPeer {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                platform: p.platform.as_str().to_string(),
+                group: group.trim().to_string(),
+            })
+        } else {
+            None
+        };
+        if let Some(rec) = rec {
+            g.trusted.insert(rec.id.clone(), rec);
+            g.save_trusted();
+        }
+        Ok(true)
+    }
+
+    /// 从「我的设备」移除；附近仍能发现它，重新添加需要再次输入口令。
+    pub fn forget_peer(&self, peer_id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.trusted.remove(peer_id);
+        if let Some(p) = g.peers.get_mut(peer_id) {
+            p.trusted = false;
+        }
+        g.save_trusted();
+    }
+
+    /// 立即广播一次，用于 App 回到前台时刷新在线状态。
+    pub fn announce(&self) {
+        let (sock, pkt, targets) = {
+            let g = self.inner.lock().unwrap();
+            let Some(sock) = g.discovery_socket.as_ref().and_then(|s| s.try_clone().ok()) else {
+                return;
+            };
+            let pkt = discovery_packet(&g);
+            let mut targets: Vec<SocketAddr> = g
+                .peers
+                .values()
+                .map(|p| SocketAddr::new(p.addr, p.port))
+                .collect();
+            targets.push(([255, 255, 255, 255], DISCOVERY_PORT).into());
+            targets.push((MULTICAST_GROUP, DISCOVERY_PORT).into());
+            (sock, pkt, targets)
+        };
+        let bytes = serde_json::to_vec(&pkt).unwrap_or_default();
+        for target in targets {
+            let _ = sock.send_to(&bytes, target);
+        }
+    }
+
+    pub fn set_receive_dir(&self, dir: PathBuf) -> bool {
+        if fs::create_dir_all(&dir).is_ok() {
+            self.inner.lock().unwrap().receive_dir = dir;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn snapshot(&self) -> TransferSnapshot {
+        let g = self.inner.lock().unwrap();
+        let now = now_unix();
+        let mut peers: Vec<PeerView> = g
+            .peers
+            .values()
+            .map(|p| {
+                let online = now - p.last_seen <= OFFLINE_AFTER_SECS;
+                PeerView {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    platform: p.platform.as_str().to_string(),
+                    status: if !online {
+                        PeerStatus::Offline
+                    } else if p.busy {
+                        PeerStatus::Busy
+                    } else {
+                        PeerStatus::Online
+                    },
+                    trusted: g.trusted.contains_key(&p.id),
+                    last_seen: p.last_seen,
+                    address: Some(format!("{}:{}", p.addr, p.port)),
+                    caps: p.caps.clone(),
+                    group: g
+                        .trusted
+                        .get(&p.id)
+                        .map(|t| t.group.clone())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect();
+        for t in g.trusted.values() {
+            if peers.iter().any(|p| p.id == t.id) {
+                continue;
+            }
+            peers.push(PeerView {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                platform: t.platform.clone(),
+                status: PeerStatus::Offline,
+                trusted: true,
+                last_seen: 0,
+                address: None,
+                caps: Caps::all().to_wire(),
+                group: t.group.clone(),
+            });
+        }
+        peers.sort_by(|a, b| {
+            let ao = a.status == PeerStatus::Offline;
+            let bo = b.status == PeerStatus::Offline;
+            ao.cmp(&bo).then_with(|| a.name.cmp(&b.name))
+        });
+        let mut jobs = g.jobs.clone();
+        jobs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        TransferSnapshot {
+            self_id: hex(&g.id),
+            self_name: g.name.clone(),
+            code: g.code.clone(),
+            running: g.running,
+            receive_dir: g.receive_dir.to_string_lossy().to_string(),
+            peers,
+            jobs,
+            notifications: g.notifications.iter().cloned().collect(),
+            event_seq: g.seq,
+            error: g.error.clone(),
+        }
+    }
+
+    /// 入队一个发送任务，立即返回 job id；实际传输在后台线程。
+    pub fn send_file(
+        &self,
+        peer_id: &str,
+        path: &Path,
+        code: &str,
+        note: Option<String>,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(!code.trim().is_empty(), "缺少对方连接口令");
+        let meta = fs::metadata(path)?;
+        anyhow::ensure!(meta.is_file(), "不是文件");
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+
+        let (job_id, lock) = {
+            let mut g = self.inner.lock().unwrap();
+            let (peer_key, peer_name, last_seen) = {
+                let peer = g
+                    .peers
+                    .get(peer_id)
+                    .ok_or_else(|| anyhow::anyhow!("设备不在列表中"))?;
+                (peer.id.clone(), peer.name.clone(), peer.last_seen)
+            };
+            if now_unix() - last_seen > OFFLINE_AFTER_SECS {
+                anyhow::bail!("设备已离线");
+            }
+            let job_id = hex(&random_id());
+            g.jobs.push(TransferJob {
+                id: job_id.clone(),
+                peer_id: peer_key.clone(),
+                peer_name,
+                direction: TransferDirection::Send,
+                state: TransferState::Queued,
+                file_name: file_name.clone(),
+                size: meta.len(),
+                transferred: 0,
+                sha256_ok: None,
+                error: None,
+                note: note.clone(),
+                save_path: None,
+                kind: PayloadKind::File,
+                text: None,
+                created_at: now_unix(),
+                updated_at: now_unix(),
+            });
+            let lock = g
+                .peer_locks
+                .entry(peer_key)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone();
+            (job_id, lock)
+        };
+
+        let inner = self.inner.clone();
+        let peer_id = peer_id.to_string();
+        let path = path.to_path_buf();
+        let code = code.trim().to_string();
+        let worker_job = job_id.clone();
+        thread::spawn(move || {
+            let _serial = lock.lock().unwrap();
+            if let Err(e) = send_worker(&inner, &worker_job, &peer_id, &path, &code, note) {
+                let mut g = inner.lock().unwrap();
+                if !g.is_canceled(&worker_job) {
+                    let msg = friendly_error(&e);
+                    g.set_job(&worker_job, TransferState::Failed, Some(msg.clone()));
+                    let name = g
+                        .job_mut(&worker_job)
+                        .map(|j| j.file_name.clone())
+                        .unwrap_or_default();
+                    g.notify("send_failed", "发送失败", &format!("{name}：{msg}"));
+                }
+            }
+        });
+        Ok(job_id)
+    }
+
+    /// 入队一条纯文本消息；文本不落盘，只出现在会话里。
+    pub fn send_text(
+        &self,
+        peer_id: &str,
+        text: &str,
+        code: &str,
+        note: Option<String>,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(!code.trim().is_empty(), "缺少对方连接口令");
+        let text = text.trim().to_string();
+        anyhow::ensure!(!text.is_empty(), "消息不能为空");
+        anyhow::ensure!(
+            text.chars().count() <= da_types::MAX_TEXT_CHARS,
+            "消息太长（最多 {} 字）",
+            da_types::MAX_TEXT_CHARS
+        );
+
+        let (job_id, lock) = {
+            let mut g = self.inner.lock().unwrap();
+            let (peer_key, peer_name, last_seen) = {
+                let peer = g
+                    .peers
+                    .get(peer_id)
+                    .ok_or_else(|| anyhow::anyhow!("设备不在列表中"))?;
+                (peer.id.clone(), peer.name.clone(), peer.last_seen)
+            };
+            if now_unix() - last_seen > OFFLINE_AFTER_SECS {
+                anyhow::bail!("设备已离线");
+            }
+            let job_id = hex(&random_id());
+            g.jobs.push(TransferJob {
+                id: job_id.clone(),
+                peer_id: peer_key.clone(),
+                peer_name,
+                direction: TransferDirection::Send,
+                state: TransferState::Queued,
+                file_name: "文本消息".into(),
+                size: 0,
+                transferred: 0,
+                sha256_ok: None,
+                error: None,
+                note,
+                save_path: None,
+                kind: PayloadKind::Text,
+                text: Some(text.clone()),
+                created_at: now_unix(),
+                updated_at: now_unix(),
+            });
+            let lock = g
+                .peer_locks
+                .entry(peer_key)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone();
+            (job_id, lock)
+        };
+
+        let inner = self.inner.clone();
+        let peer_id = peer_id.to_string();
+        let code = code.trim().to_string();
+        let worker_job = job_id.clone();
+        thread::spawn(move || {
+            let _serial = lock.lock().unwrap();
+            if let Err(e) = send_text_worker(&inner, &worker_job, &peer_id, &text, &code) {
+                let mut g = inner.lock().unwrap();
+                if !g.is_canceled(&worker_job) {
+                    let msg = friendly_error(&e);
+                    g.set_job(&worker_job, TransferState::Failed, Some(msg.clone()));
+                    g.notify("send_failed", "发送失败", &msg);
+                }
+            }
+        });
+        Ok(job_id)
+    }
+
+    pub fn cancel(&self, job_id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(j) = g.job_mut(job_id) {
+            if !j.state.is_finished() {
+                j.state = TransferState::Canceled;
+                j.updated_at = now_unix();
+            }
+        }
+    }
+
+    pub fn clear_finished(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.jobs.retain(|j| !j.state.is_finished());
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.inner.lock().unwrap().running = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_peer_for_test(&self, id: &str, name: &str, addr: SocketAddr) {
+        let mut g = self.inner.lock().unwrap();
+        g.peers.insert(
+            id.to_string(),
+            PeerRec {
+                id: id.to_string(),
+                name: name.to_string(),
+                platform: Platform::Macos,
+                addr: addr.ip(),
+                port: addr.port(),
+                caps: Caps::all().to_wire(),
+                last_seen: now_unix(),
+                trusted: false,
+                busy: false,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tcp_addr(&self) -> SocketAddr {
+        let g = self.inner.lock().unwrap();
+        SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), g.tcp_port)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn receive_dir(&self) -> PathBuf {
+        self.inner.lock().unwrap().receive_dir.clone()
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        // 线程各自持有 Arc<Inner>，不能靠 strong_count 判断生命周期；
+        // Service 只有一个所有者，析构即停。
+        self.stopped.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = self.inner.lock() {
+            g.running = false;
+        }
+    }
+}
+
+fn load_or_create_id(dir: &Path) -> [u8; 16] {
+    let path = dir.join("device.json");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(id) = v.get("id").and_then(|s| s.as_str()).and_then(unhex16) {
+                return id;
+            }
+        }
+    }
+    let id = random_id();
+    let _ = fs::write(
+        &path,
+        serde_json::json!({ "id": hex(&id) }).to_string(),
+    );
+    id
+}
+
+fn load_or_create_code(dir: &Path) -> String {
+    let path = dir.join("code.txt");
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let code = raw.trim();
+        if code.chars().count() == 4 && code.chars().all(|c| c.is_ascii_digit()) {
+            return code.to_string();
+        }
+    }
+    let code = random_code();
+    let _ = fs::write(&path, &code);
+    code
+}
+
+fn load_trusted(dir: &Path) -> HashMap<String, TrustedPeer> {
+    let path = dir.join("trusted_peers.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(list) = serde_json::from_str::<Vec<TrustedPeer>>(&raw) else {
+        return HashMap::new();
+    };
+    list.into_iter().map(|p| (p.id.clone(), p)).collect()
+}
+
+fn accept_loop(listener: TcpListener, inner: Arc<Mutex<Inner>>, stopped: Arc<AtomicBool>) {
+    while !stopped.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, addr)) => {
+                let _ = stream.set_nonblocking(false);
+                log::debug!("da-net accept from {addr}");
+                let inner = inner.clone();
+                thread::spawn(move || handle_conn(stream, inner));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => {
+                log::warn!("da-net accept error: {e}");
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+fn start_discovery(inner: Arc<Mutex<Inner>>, stopped: Arc<AtomicBool>, port: u16) {
+    let socket = match UdpSocket::bind(("0.0.0.0", port)) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("UDP 发现端口 {port} 不可用：{e}");
+            log::warn!("{msg}");
+            inner.lock().unwrap().error = Some(msg);
+            return;
+        }
+    };
+    let _ = socket.set_broadcast(true);
+    let _ = socket.join_multicast_v4(&MULTICAST_GROUP.into(), &[0, 0, 0, 0].into());
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(600)));
+    if let Ok(clone) = socket.try_clone() {
+        inner.lock().unwrap().discovery_socket = Some(clone);
+    }
+
+    let rx_socket = socket.try_clone();
+    let rx_inner = inner.clone();
+    let rx_stopped = stopped.clone();
+    thread::spawn(move || {
+        let Ok(socket) = rx_socket else { return };
+        let mut buf = [0u8; 4096];
+        while !rx_stopped.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    if let Ok(pkt) = serde_json::from_slice::<DiscoveryPacket>(&buf[..n]) {
+                        let is_reply = pkt.reply;
+                        process_discovery(&rx_inner, pkt, src);
+                        // 单向广播被路由器/系统拦掉时，用单播把「我也在」回给对方。
+                        if !is_reply {
+                            let mut reply = {
+                                let g = rx_inner.lock().unwrap();
+                                discovery_packet(&g)
+                            };
+                            reply.reply = true;
+                            let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+                            let _ = socket.send_to(&bytes, src);
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    });
+
+    let tx_inner = inner.clone();
+    let tx_stopped = stopped.clone();
+    thread::spawn(move || {
+        let target_broadcast: SocketAddr = ([255, 255, 255, 255], port).into();
+        let target_multi: SocketAddr = (MULTICAST_GROUP, port).into();
+        while !tx_stopped.load(Ordering::Relaxed) {
+            let (pkt, peers) = {
+                let g = tx_inner.lock().unwrap();
+                (
+                    discovery_packet(&g),
+                    g.peers
+                        .values()
+                        .map(|p| SocketAddr::new(p.addr, p.port))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let bytes = serde_json::to_vec(&pkt).unwrap_or_default();
+            let _ = socket.send_to(&bytes, target_broadcast);
+            let _ = socket.send_to(&bytes, target_multi);
+            for peer in peers {
+                let _ = socket.send_to(&bytes, peer);
+            }
+            for _ in 0..(HEARTBEAT_SECS * 10) {
+                if tx_stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+}
+
+fn discovery_packet(g: &Inner) -> DiscoveryPacket {
+    let busy = g
+        .jobs
+        .iter()
+        .any(|j| matches!(j.state, TransferState::Sending | TransferState::Receiving));
+    DiscoveryPacket {
+        v: 2,
+        id: hex(&g.id),
+        name: g.name.clone(),
+        plat: g.platform.as_str().to_string(),
+        port: g.tcp_port,
+        fp: hex(&g.id[..8]),
+        caps: Caps::all().to_wire(),
+        code: true,
+        busy,
+        reply: false,
+    }
+}
+
+fn process_discovery(inner: &Arc<Mutex<Inner>>, pkt: DiscoveryPacket, src: SocketAddr) {
+    let Some(id) = unhex16(&pkt.id) else { return };
+    let id = hex(&id);
+    let mut g = match inner.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if pkt.v != 2 || id == hex(&g.id) || pkt.port == 0 {
+        return;
+    }
+    let now = now_unix();
+    let is_new = !g.peers.contains_key(&id);
+    let is_trusted = g.trusted.contains_key(&id);
+    g.peers.insert(
+        id.clone(),
+        PeerRec {
+            id: id.clone(),
+            name: pkt.name,
+            platform: Platform::from_wire(&pkt.plat),
+            addr: src.ip(),
+            port: pkt.port,
+            caps: pkt.caps,
+            last_seen: now,
+            trusted: is_trusted,
+            busy: pkt.busy,
+        },
+    );
+    if is_new {
+        let name = g.peers.get(&id).map(|p| p.name.clone()).unwrap_or_default();
+        g.notify("peer_online", "发现设备", &name);
+    }
+}
+
+fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let from_ip = stream.peer_addr().map(|a| a.ip()).ok();
+
+    let hello = match read_frame(&mut stream) {
+        Ok(Frame::Hello(h)) => h,
+        Ok(_) => return,
+        Err(e) => {
+            log::debug!("da-net hello read failed: {e}");
+            return;
+        }
+    };
+
+    // 收到任何 TCP 握手都说明对方在线，立刻续命，避免 UI 只看 UDP 广播。
+    inner
+        .lock()
+        .unwrap()
+        .touch_peer(&hello.from_id, from_ip);
+
+    // 口令冷却
+    if let Some(ip) = from_ip {
+        let g = inner.lock().unwrap();
+        if let Some((fails, until)) = g.bad_code.get(&ip) {
+            if *fails >= 5 && until.elapsed() < Duration::from_secs(60) {
+                drop(g);
+                let _ = write_frame(
+                    &mut stream,
+                    &Frame::Accept(Accept {
+                        accept: false,
+                        offset: 0,
+                        reason: Some("rate_limited".into()),
+                    }),
+                );
+                return;
+            }
+        }
+    }
+
+    let expected_code = inner.lock().unwrap().code.clone();
+    if hello.code.trim() != expected_code {
+        if let Some(ip) = from_ip {
+            let mut g = inner.lock().unwrap();
+            let e = g.bad_code.entry(ip).or_insert((0, Instant::now()));
+            if e.1.elapsed() > Duration::from_secs(60) {
+                *e = (0, Instant::now());
+            }
+            e.0 += 1;
+            g.notify("bad_code", "口令错误", &format!("来自 {} 的连接", ip));
+        }
+        let _ = write_frame(
+            &mut stream,
+            &Frame::Accept(Accept {
+                accept: false,
+                offset: 0,
+                reason: Some("bad_code".into()),
+            }),
+        );
+        return;
+    }
+
+    let env = hello.envelope;
+    if env.validate().is_err() {
+        let _ = write_frame(
+            &mut stream,
+            &Frame::Accept(Accept {
+                accept: false,
+                offset: 0,
+                reason: Some("bad_envelope".into()),
+            }),
+        );
+        return;
+    }
+
+    // 添加设备的口令探针：握手成功即可，不产生任何消息或文件记录。
+    if env.kind == PayloadKind::Text && env.text.as_deref() == Some(VERIFY_MAGIC) {
+        let _ = write_frame(
+            &mut stream,
+            &Frame::Accept(Accept {
+                accept: true,
+                offset: 0,
+                reason: None,
+            }),
+        );
+        let _ = read_frame(&mut stream);
+        let _ = write_frame(
+            &mut stream,
+            &Frame::Bye(Bye {
+                ok: true,
+                sha256_ok: true,
+            }),
+        );
+        return;
+    }
+
+    // 纯文本消息：不走文件落盘与分块，握手后等 Bye 即可。
+    if env.kind == PayloadKind::Text {
+        let job_id = hex(&env.id);
+        let peer_id = hello.from_id.clone();
+        let peer_name = hello.from_name.clone();
+        let text = env.text.clone().unwrap_or_default();
+        {
+            let mut g = inner.lock().unwrap();
+            g.jobs.retain(|j| j.id != job_id);
+            g.jobs.push(TransferJob {
+                id: job_id.clone(),
+                peer_id,
+                peer_name: peer_name.clone(),
+                direction: TransferDirection::Receive,
+                state: TransferState::Receiving,
+                file_name: "文本消息".into(),
+                size: 0,
+                transferred: 0,
+                sha256_ok: None,
+                error: None,
+                note: env.note.clone(),
+                save_path: None,
+                kind: PayloadKind::Text,
+                text: Some(text.clone()),
+                created_at: now_unix(),
+                updated_at: now_unix(),
+            });
+        }
+        if write_frame(
+            &mut stream,
+            &Frame::Accept(Accept {
+                accept: true,
+                offset: 0,
+                reason: None,
+            }),
+        )
+        .is_err()
+        {
+            return;
+        }
+        let mut saw_bye = false;
+        loop {
+            match read_frame(&mut stream) {
+                Ok(Frame::Bye(_)) => {
+                    saw_bye = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let mut g = inner.lock().unwrap();
+        if let Some(j) = g.job_mut(&job_id) {
+            j.state = if saw_bye {
+                TransferState::Received
+            } else {
+                TransferState::Failed
+            };
+            j.error = if saw_bye {
+                None
+            } else {
+                Some("传输中断".into())
+            };
+            j.updated_at = now_unix();
+        }
+        let preview: String = text.chars().take(40).collect();
+        g.notify(
+            if saw_bye { "received" } else { "receive_failed" },
+            if saw_bye { "收到消息" } else { "消息接收失败" },
+            &format!("{preview} · 来自 {peer_name}"),
+        );
+        drop(g);
+        let _ = write_frame(
+            &mut stream,
+            &Frame::Bye(Bye {
+                ok: saw_bye,
+                sha256_ok: true,
+            }),
+        );
+        return;
+    }
+
+    let job_id = hex(&env.id);
+    let name = sanitize_file_name(env.name.as_deref());
+    let (receive_dir, part_path) = {
+        let g = inner.lock().unwrap();
+        let part = g
+            .receive_dir
+            .join(format!(".{}.{}.part", &job_id[..8], name));
+        (g.receive_dir.clone(), part)
+    };
+    let offset = if hello.want_offset > 0 {
+        fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0).min(env.size)
+    } else {
+        0
+    };
+
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(offset == 0)
+        .open(&part_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = write_frame(
+                &mut stream,
+                &Frame::Accept(Accept {
+                    accept: false,
+                    offset: 0,
+                    reason: Some(format!("disk: {e}")),
+                }),
+            );
+            return;
+        }
+    };
+    if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
+        return;
+    }
+    if write_frame(
+        &mut stream,
+        &Frame::Accept(Accept {
+            accept: true,
+            offset,
+            reason: None,
+        }),
+    )
+    .is_err()
+    {
+        return;
+    }
+
+    let peer_id = hello.from_id.clone();
+    let peer_name = hello.from_name.clone();
+    {
+        let mut g = inner.lock().unwrap();
+        g.jobs.retain(|j| j.id != job_id);
+        g.jobs.push(TransferJob {
+            id: job_id.clone(),
+            peer_id,
+            peer_name: peer_name.clone(),
+            direction: TransferDirection::Receive,
+            state: TransferState::Receiving,
+            file_name: name.clone(),
+            size: env.size,
+            transferred: offset,
+            sha256_ok: None,
+            error: None,
+            note: env.note.clone(),
+            save_path: None,
+            kind: env.kind,
+            text: None,
+            created_at: now_unix(),
+            updated_at: now_unix(),
+        });
+    }
+
+    let mut hasher = Sha256::new();
+    if offset > 0 {
+        if let Ok(mut old) = File::open(&part_path) {
+            let mut buf = vec![0u8; CHUNK_BYTES];
+            let mut left = offset;
+            while left > 0 {
+                let want = (left as usize).min(buf.len());
+                match old.read(&mut buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        left -= n as u64;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    let mut received = offset;
+    let mut saw_bye = false;
+    let mut canceled = false;
+    loop {
+        match read_frame(&mut stream) {
+            Ok(Frame::Chunk { data, .. }) => {
+                if file.write_all(&data).is_err() {
+                    break;
+                }
+                hasher.update(&data);
+                received += data.len() as u64;
+                {
+                    let mut g = inner.lock().unwrap();
+                    if let Some(j) = g.job_mut(&job_id) {
+                        j.transferred = received;
+                        j.updated_at = now_unix();
+                    }
+                }
+                if write_frame(&mut stream, &Frame::Ack(Ack { bytes: received })).is_err() {
+                    break;
+                }
+                if inner.lock().unwrap().is_canceled(&job_id) {
+                    canceled = true;
+                    break;
+                }
+            }
+            Ok(Frame::Bye(_)) => {
+                saw_bye = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::debug!("receive frame ended: {e}");
+                break;
+            }
+        }
+    }
+    let _ = file.flush();
+    drop(file);
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    let sha_ok = env.sha256.map(|want| want == digest).unwrap_or(false);
+    let complete = saw_bye && received == env.size && sha_ok;
+
+    let final_path = if complete {
+        let target = unique_path(&receive_dir, &name);
+        if fs::rename(&part_path, &target).is_ok() {
+            Some(target)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let complete = complete && final_path.is_some();
+
+    if canceled {
+        let _ = write_frame(
+            &mut stream,
+            &Frame::Error(ErrorFrame {
+                code: "canceled".into(),
+                message: "接收方已取消".into(),
+            }),
+        );
+        let mut g = inner.lock().unwrap();
+        if let Some(j) = g.job_mut(&job_id) {
+            j.state = TransferState::Canceled;
+            j.error = Some("已取消".into());
+            j.transferred = received;
+            j.updated_at = now_unix();
+        }
+        g.notify("canceled", "已取消", &format!("{name} · 来自 {peer_name}"));
+        drop(g);
+        let _ = fs::remove_file(&part_path);
+        return;
+    }
+
+    let mut g = inner.lock().unwrap();
+    if let Some(j) = g.job_mut(&job_id) {
+        j.transferred = received;
+        j.sha256_ok = Some(sha_ok);
+        j.save_path = final_path.as_ref().map(|p| p.to_string_lossy().to_string());
+        j.state = if complete {
+            TransferState::Received
+        } else {
+            TransferState::Failed
+        };
+        j.error = if complete {
+            None
+        } else if !sha_ok {
+            Some("校验失败（SHA-256 不一致）".into())
+        } else {
+            Some("传输中断".into())
+        };
+        j.updated_at = now_unix();
+    }
+    let title = if complete { "收到文件" } else { "接收失败" };
+    g.notify(
+        if complete { "received" } else { "receive_failed" },
+        title,
+        &format!("{name} · 来自 {peer_name}"),
+    );
+    drop(g);
+    let _ = write_frame(
+        &mut stream,
+        &Frame::Bye(Bye {
+            ok: complete,
+            sha256_ok: sha_ok,
+        }),
+    );
+}
+
+fn send_text_worker(
+    inner: &Arc<Mutex<Inner>>,
+    job_id: &str,
+    peer_id: &str,
+    text: &str,
+    code: &str,
+) -> anyhow::Result<()> {
+    let (addr, peer_name) = {
+        let mut g = inner.lock().unwrap();
+        g.set_job(job_id, TransferState::WaitingConnection, None);
+        let peer = g
+            .peers
+            .get(peer_id)
+            .ok_or_else(|| anyhow::anyhow!("设备不在列表中"))?;
+        (SocketAddr::new(peer.addr, peer.port), peer.name.clone())
+    };
+
+    let env = Envelope {
+        v: da_types::PROTO_VERSION,
+        id: random_id(),
+        kind: PayloadKind::Text,
+        note: None,
+        name: None,
+        size: 0,
+        sha256: None,
+        mime: None,
+        text: Some(text.to_string()),
+        duration_ms: None,
+        thumb: None,
+    };
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(6))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+
+    write_frame(
+        &mut stream,
+        &Frame::Hello(Hello {
+            envelope: env,
+            want_offset: 0,
+            code: code.to_string(),
+            from_id: {
+                let g = inner.lock().unwrap();
+                hex(&g.id)
+            },
+            from_name: {
+                let g = inner.lock().unwrap();
+                g.name.clone()
+            },
+        }),
+    )?;
+
+    match read_frame(&mut stream)? {
+        Frame::Accept(a) if a.accept => {}
+        Frame::Accept(a) => {
+            let reason = a.reason.unwrap_or_default();
+            anyhow::bail!(match reason.as_str() {
+                "bad_code" => "对方口令不正确".to_string(),
+                "rate_limited" => "尝试次数过多，请 1 分钟后再试".to_string(),
+                "bad_envelope" => "消息内容不合法".to_string(),
+                other => format!("对方拒绝接收：{other}"),
+            });
+        }
+        _ => anyhow::bail!("对方响应异常"),
+    }
+
+    {
+        let mut g = inner.lock().unwrap();
+        g.set_job(job_id, TransferState::Sending, None);
+    }
+
+    write_frame(
+        &mut stream,
+        &Frame::Bye(Bye {
+            ok: true,
+            sha256_ok: true,
+        }),
+    )?;
+    let ok = match read_frame(&mut stream)? {
+        Frame::Bye(b) => b.ok,
+        _ => false,
+    };
+
+    let mut g = inner.lock().unwrap();
+    if let Some(j) = g.job_mut(job_id) {
+        j.state = if ok {
+            TransferState::Received
+        } else {
+            TransferState::Failed
+        };
+        j.error = if ok {
+            None
+        } else {
+            Some("对方未确认".into())
+        };
+        j.updated_at = now_unix();
+    }
+    let preview: String = text.chars().take(40).collect();
+    g.notify(
+        if ok { "sent" } else { "send_failed" },
+        if ok { "消息已发送" } else { "发送失败" },
+        &format!("{preview} → {peer_name}"),
+    );
+    Ok(())
+}
+
+fn send_worker(
+    inner: &Arc<Mutex<Inner>>,
+    job_id: &str,
+    peer_id: &str,
+    path: &Path,
+    code: &str,
+    note: Option<String>,
+) -> anyhow::Result<()> {
+    let (addr, peer_name) = {
+        let mut g = inner.lock().unwrap();
+        g.set_job(job_id, TransferState::WaitingConnection, None);
+        let peer = g
+            .peers
+            .get(peer_id)
+            .ok_or_else(|| anyhow::anyhow!("设备不在列表中"))?;
+        (
+            SocketAddr::new(peer.addr, peer.port),
+            peer.name.clone(),
+        )
+    };
+
+    let mut f = File::open(path)?;
+    let size = f.metadata()?.len();
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK_BYTES];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    f.seek(SeekFrom::Start(0))?;
+
+    let env = Envelope {
+        v: da_types::PROTO_VERSION,
+        id: random_id(),
+        kind: PayloadKind::File,
+        note,
+        name: Some(name.clone()),
+        size,
+        sha256: Some(digest),
+        mime: None,
+        text: None,
+        duration_ms: None,
+        thumb: None,
+    };
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(6))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+
+    write_frame(
+        &mut stream,
+        &Frame::Hello(Hello {
+            envelope: env.clone(),
+            want_offset: 0,
+            code: code.to_string(),
+            from_id: {
+                let g = inner.lock().unwrap();
+                hex(&g.id)
+            },
+            from_name: {
+                let g = inner.lock().unwrap();
+                g.name.clone()
+            },
+        }),
+    )?;
+
+    match read_frame(&mut stream)? {
+        Frame::Accept(a) if a.accept => {
+            anyhow::ensure!(a.offset == 0, "断点续传暂未实现");
+        }
+        Frame::Accept(a) => {
+            let reason = a.reason.unwrap_or_default();
+            anyhow::bail!(match reason.as_str() {
+                "bad_code" => "对方口令不正确".to_string(),
+                "rate_limited" => "尝试次数过多，请 1 分钟后再试".to_string(),
+                "bad_envelope" => "文件信息不合法".to_string(),
+                other => format!("对方拒绝接收：{other}"),
+            });
+        }
+        _ => anyhow::bail!("对方响应异常"),
+    }
+
+    {
+        let mut g = inner.lock().unwrap();
+        g.set_job(job_id, TransferState::Sending, None);
+        if let Some(j) = g.job_mut(job_id) {
+            j.size = size;
+            j.transferred = 0;
+        }
+    }
+
+    let mut sent = 0u64;
+    let mut seq = 0u32;
+    let mut unacked = 0usize;
+    loop {
+        if inner.lock().unwrap().is_canceled(job_id) {
+            anyhow::bail!("已取消");
+        }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        write_frame(
+            &mut stream,
+            &Frame::Chunk {
+                seq,
+                data: buf[..n].to_vec(),
+            },
+        )?;
+        seq = seq.wrapping_add(1);
+        sent += n as u64;
+        unacked += 1;
+        {
+            let mut g = inner.lock().unwrap();
+            if let Some(j) = g.job_mut(job_id) {
+                j.transferred = sent;
+                j.updated_at = now_unix();
+            }
+        }
+        if unacked >= 8 {
+            for _ in 0..unacked {
+                match read_frame(&mut stream)? {
+                    Frame::Ack(a) => {
+                        anyhow::ensure!(a.bytes <= sent, "ACK 越界");
+                    }
+                    _ => anyhow::bail!("等待 ACK 时收到异常帧"),
+                }
+            }
+            unacked = 0;
+        }
+    }
+    while unacked > 0 {
+        match read_frame(&mut stream)? {
+            Frame::Ack(_) => unacked -= 1,
+            other => anyhow::bail!("收尾时收到异常帧: {other:?}"),
+        }
+    }
+
+    write_frame(
+        &mut stream,
+        &Frame::Bye(Bye {
+            ok: true,
+            sha256_ok: false,
+        }),
+    )?;
+    let ok = match read_frame(&mut stream)? {
+        Frame::Bye(b) => b.ok && b.sha256_ok,
+        _ => false,
+    };
+
+    let mut g = inner.lock().unwrap();
+    if let Some(j) = g.job_mut(job_id) {
+        j.transferred = sent;
+        j.sha256_ok = Some(ok);
+        j.state = if ok {
+            TransferState::Received
+        } else {
+            TransferState::Failed
+        };
+        j.error = if ok {
+            None
+        } else {
+            Some("对方校验失败".into())
+        };
+        j.updated_at = now_unix();
+    }
+    let title = if ok { "发送完成" } else { "发送失败" };
+    g.notify(
+        if ok { "sent" } else { "send_failed" },
+        title,
+        &format!("{name} → {peer_name}"),
+    );
+    Ok(())
+}
+
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+    let ext = path.extension().map(|s| s.to_string_lossy().to_string());
+    for i in 1..10_000 {
+        let n = match &ext {
+            Some(e) => format!("{stem} ({i}).{e}"),
+            None => format!("{stem} ({i})"),
+        };
+        let p = dir.join(n);
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{stem}-{}", now_unix()))
+}
+
+fn friendly_error(e: &anyhow::Error) -> String {
+    let s = e.to_string();
+    if s.contains("Broken pipe") || s.contains("os error 32") {
+        "对方已取消或断开连接".into()
+    } else if s.contains("Connection refused") || s.contains("os error 61") {
+        "无法连接对方（可能已离线或防火墙拦截）".into()
+    } else if s.contains("timed out") || s.contains("os error 60") {
+        "连接超时".into()
+    } else if s.is_empty() {
+        "未知错误".into()
+    } else {
+        s
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_updates_peer_list() {
+        let dir = std::env::temp_dir().join(format!("da-net-disc-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let svc = Service::start(Config {
+            name: "self".into(),
+            receive_dir: dir.join("recv"),
+            state_dir: dir.join("state"),
+            discovery_port: 0,
+        })
+        .unwrap();
+        let remote = DiscoveryPacket {
+            v: 2,
+            id: hex(&[9u8; 16]),
+            name: "Rong 的 MacBook".into(),
+            plat: "macos".into(),
+            port: 50000,
+            fp: "0011223344556677".into(),
+            caps: Caps::all().to_wire(),
+            code: true,
+            busy: false,
+            reply: false,
+        };
+        process_discovery(
+            &svc.inner,
+            remote,
+            SocketAddr::from(([192, 168, 1, 20], 47200)),
+        );
+        let snap = svc.snapshot();
+        assert_eq!(snap.peers.len(), 1);
+        assert_eq!(snap.peers[0].name, "Rong 的 MacBook");
+        assert_eq!(snap.peers[0].status, PeerStatus::Online);
+        assert_eq!(snap.peers[0].platform, "macos");
+        assert_eq!(snap.notifications.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn udp_socket_receives_discovery() {
+        let dir = std::env::temp_dir().join(format!("da-net-udp-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let port = 41000 + (std::process::id() % 20000) as u16;
+        let svc = Service::start(Config {
+            name: "self".into(),
+            receive_dir: dir.join("recv"),
+            state_dir: dir.join("state"),
+            discovery_port: port,
+        })
+        .unwrap();
+        let sock = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let pkt = DiscoveryPacket {
+            v: 2,
+            id: hex(&[7u8; 16]),
+            name: "邻居".into(),
+            plat: "windows".into(),
+            port: 50123,
+            fp: "aabb".into(),
+            caps: vec!["file".into()],
+            code: true,
+            busy: true,
+            reply: false,
+        };
+        let bytes = serde_json::to_vec(&pkt).unwrap();
+        sock.send_to(&bytes, ("127.0.0.1", port)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = svc.snapshot();
+            if let Some(p) = snap.peers.first() {
+                assert_eq!(p.name, "邻居");
+                assert_eq!(p.status, PeerStatus::Busy);
+                assert_eq!(p.platform, "windows");
+                break;
+            }
+            assert!(Instant::now() < deadline, "no discovery packet received");
+            thread::sleep(Duration::from_millis(30));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_peer_trusts_and_persists_group() {
+        let base = std::env::temp_dir().join(format!("da-net-verify-{}", std::process::id()));
+        let _ = fs::create_dir_all(&base);
+        let a = Service::start(Config {
+            name: "A".into(),
+            receive_dir: base.join("a/recv"),
+            state_dir: base.join("a/state"),
+            discovery_port: 0,
+        })
+        .unwrap();
+        let b = Service::start(Config {
+            name: "B".into(),
+            receive_dir: base.join("b/recv"),
+            state_dir: base.join("b/state"),
+            discovery_port: 0,
+        })
+        .unwrap();
+
+        let peer_id = a.id();
+        b.add_peer_for_test(&peer_id, "A", a.tcp_addr());
+        assert!(b.verify_peer(&peer_id, &a.code(), "同事").unwrap());
+
+        let snap = b.snapshot();
+        let peer = snap.peers.iter().find(|p| p.id == peer_id).unwrap();
+        assert!(peer.trusted);
+        assert_eq!(peer.group, "同事");
+        let saved = fs::read_to_string(base.join("b/state/trusted_peers.json")).unwrap();
+        assert!(saved.contains(&peer_id));
+
+        let c = Service::start(Config {
+            name: "C".into(),
+            receive_dir: base.join("c/recv"),
+            state_dir: base.join("c/state"),
+            discovery_port: 0,
+        })
+        .unwrap();
+        c.add_peer_for_test(&peer_id, "A", a.tcp_addr());
+        let wrong = if a.code() == "0000" { "0001" } else { "0000" };
+        let err = c.verify_peer(&peer_id, wrong, "未分组").unwrap_err();
+        assert!(err.to_string().contains("口令"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_code_persists_across_restarts() {
+        let base = std::env::temp_dir().join(format!("da-net-code-{}", std::process::id()));
+        let _ = fs::create_dir_all(&base);
+        let first = load_or_create_code(&base);
+        let second = load_or_create_code(&base);
+        assert_eq!(first, second);
+        assert_eq!(first.chars().count(), 4);
+        let _ = fs::remove_dir_all(&base);
+    }
+}

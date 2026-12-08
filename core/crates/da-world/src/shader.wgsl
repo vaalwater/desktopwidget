@@ -30,6 +30,8 @@ struct Uniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var city_tex: texture_2d<f32>;
+@group(0) @binding(2) var city_samp: sampler;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -38,7 +40,18 @@ struct VOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VOut {
-    let uv = vec2<f32>(f32(vi & 1u) * 2.0, f32((vi >> 1u) & 1u) * 2.0);
+    // 两个三角形拼满视口。单三角形铺屏在 iOS Metal 上只覆盖了一半，
+    // 角落会露出后面一层；用 6 顶点最稳。
+    let k = vi % 6u;
+    var uv: vec2<f32>;
+    switch k {
+        case 0u: { uv = vec2<f32>(0.0, 0.0); }
+        case 1u: { uv = vec2<f32>(1.0, 0.0); }
+        case 2u: { uv = vec2<f32>(0.0, 1.0); }
+        case 3u: { uv = vec2<f32>(1.0, 0.0); }
+        case 4u: { uv = vec2<f32>(1.0, 1.0); }
+        default: { uv = vec2<f32>(0.0, 1.0); }
+    }
     var out: VOut;
     out.pos = vec4<f32>(uv * 2.0 - vec2<f32>(1.0, 1.0), 0.0, 1.0);
     out.uv = uv;
@@ -419,9 +432,13 @@ fn waterLayer(
 
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
-    let q = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
-    let r2 = dot(q, q);
+    let qRaw = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
     let square = u.flags.x > 0.5; // iOS 方形画布：铺满整个视口
+    // 竖屏时按宽高比压缩 x：坐标以屏幕高度为单位，太阳/月亮和各种半径才是正圆，
+    // 否则 390×844 的画布会把所有圆形横向/纵向拉扁。
+    let aspect = select(1.0, clamp(u.glow.w, 0.2, 1.0), square);
+    let q = vec2<f32>(qRaw.x * aspect, qRaw.y);
+    let r2 = dot(q, q);
 
     // 圆形模式：圆外全透明、边缘 1% 抗锯齿。
     // 方形模式：不裁剪、不描边，直接用 q 作为场景坐标铺满画布。
@@ -434,7 +451,7 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let circleZ = sqrt(max(1.0 - r2, 0.0001));
     let circleN = normalize(vec3<f32>(q, circleZ));
     let z = select(circleZ, 1.0, square);
-    let n = select(circleN, vec3<f32>(q, 1.0), square);
+    let n = select(circleN, normalize(vec3<f32>(q, 1.0)), square);
 
     let day = clamp(u.daylight, 0.0, 1.0);
     // 小岛景（scene 3）走热带配色：青色天空 + 多边形云
@@ -556,58 +573,63 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     // 仍用球的天空投影，但形状/细节改由 3D 噪声采样：p.y 是"云层高度"，
     // 大尺度云形 3 octaves，细节侵蚀 5 octaves，细节风速是形状的 2 倍。
     let proj = vec2<f32>(n.x, n.z) / (0.55 + max(n.y, 0.05));
-    let cloudSpeed = 0.19 + u.wind * 0.035;
+    // 云层整体漂移放慢到原来的约 1/3：风只做轻微加速，避免云片快速横移。
+    let cloudSpeed = 0.055 + u.wind * 0.009;
     let windDir = normalize(vec2<f32>(1.0, 0.3));
     let drift = windDir * (cloudSpeed * t);
     let cpShape = vec3<f32>(proj.x + drift.x, n.y, proj.y + drift.y);
-    let cpDetail = vec3<f32>(proj.x + drift.x * 2.0, n.y, proj.y + drift.y * 2.0);
+    let cpDetail = vec3<f32>(proj.x + drift.x * 1.45, n.y, proj.y + drift.y * 1.45);
     // altFade = smoothstep(cloudBase, cloudBase+200, p.y) * smoothstep(cloudTop, cloudTop-200, p.y)
     // 的球内归一化版本：只在中高天空长云，地平线附近留空。
-    let altFade = smoothstep(0.02, 0.10, n.y) * smoothstep(0.82, 0.66, n.y);
-    let shape = cloudFBM(cpShape * vec3<f32>(1.6, 0.5, 1.6), 3);
     let coverage = clamp(u.cloud, 0.0, 1.0);
-    let threshold = mix(0.52, 0.10, coverage);
-    let shaped = clamp((shape - threshold) / max(1.0 - threshold, 1e-4), 0.0, 1.0);
-    let detail = cloudFBM(cpDetail * vec3<f32>(9.6, 3.0, 9.6), 5);
-    let detailStrength = 0.35;
-    let density = max((shaped - detail * detailStrength) * altFade, 0.0);
-    let cloudCover = smoothstep(0.015, 0.14, density);
-    let cloudMask = smoothstep(-0.03, 0.22, n.y) * cloudCover * (1.0 - tropical);
+    // 无云时直接跳过 8 octave 的 3D FBM；这是全屏 shader 最大的一笔计算。
+    if (coverage > 0.002) {
+        let altFade = smoothstep(0.02, 0.10, n.y) * smoothstep(0.82, 0.66, n.y);
+        let shape = cloudFBM(cpShape * vec3<f32>(1.6, 0.5, 1.6), 3);
+        let threshold = mix(0.52, 0.10, coverage);
+        let shaped = clamp((shape - threshold) / max(1.0 - threshold, 1e-4), 0.0, 1.0);
+        // 细节 5 → 4 octave：最后一级对可见云形贡献很小，先省 1/8 噪声。
+        let detail = cloudFBM(cpDetail * vec3<f32>(9.6, 3.0, 9.6), 4);
+        let detailStrength = 0.35;
+        let density = max((shaped - detail * detailStrength) * altFade, 0.0);
+        let cloudCover = smoothstep(0.015, 0.14, density);
+        let cloudMask = smoothstep(-0.03, 0.22, n.y) * cloudCover * (1.0 - tropical);
 
-    // Beer–powder 近似 + HG 双叶相位 + 银边（背光薄边更亮）。
-    let cosTheta = dot(n, sunDir);
-    let phase = clamp((henyeyGreenstein(cosTheta, 0.6) * 0.7
-        + henyeyGreenstein(cosTheta, -0.3) * 0.3) * 2.2, 0.0, 1.2);
-    let absorption = 8.0;
-    let beer = exp(-density * absorption);
-    let powder = 1.0 - exp(-density * absorption * 2.0);
-    let lightEnergy = mix(beer, beer * powder, 0.5) * 1.8;
-    let silver = max(-cosTheta, 0.0) * pow(1.0 - cloudCover, 3.0)
-        * exp(-density * 0.5) * 0.3;
+        // Beer–powder 近似 + HG 双叶相位 + 银边（背光薄边更亮）。
+        let cosTheta = dot(n, sunDir);
+        let phase = clamp((henyeyGreenstein(cosTheta, 0.6) * 0.7
+            + henyeyGreenstein(cosTheta, -0.3) * 0.3) * 2.2, 0.0, 1.2);
+        let absorption = 8.0;
+        let beer = exp(-density * absorption);
+        let powder = 1.0 - exp(-density * absorption * 2.0);
+        let lightEnergy = mix(beer, beer * powder, 0.5) * 1.8;
+        let silver = max(-cosTheta, 0.0) * pow(1.0 - cloudCover, 3.0)
+            * exp(-density * 0.5) * 0.3;
 
-    // 时段配色照 SKILL.md §4.3 四档（按真实太阳高度取档）。
-    var cloudSun = vec3<f32>(1.0, 0.973, 0.906);    // 0xfff8e7 midday
-    var cloudAmb = vec3<f32>(0.690, 0.769, 0.871); // 0xb0c4de midday
-    var cloudTint = vec3<f32>(1.0, 1.0, 1.0);
-    let sunElev = sin(sunAltReal);
-    if (sunElev < 0.0) {
-        cloudSun = vec3<f32>(0.067, 0.133, 0.267); // 0x112244
-        cloudAmb = vec3<f32>(0.039, 0.039, 0.102); // 0x0a0a1a
-        cloudTint = vec3<f32>(0.102, 0.102, 0.180);
-    } else if (sunElev < 0.1) {
-        cloudSun = vec3<f32>(1.0, 0.400, 0.133);   // 0xff6622
-        cloudAmb = vec3<f32>(0.333, 0.200, 0.133); // 0x553322
-        cloudTint = vec3<f32>(1.0, 0.533, 0.267);
-    } else if (sunElev < 0.3) {
-        cloudSun = vec3<f32>(1.0, 0.800, 0.533);   // 0xffcc88
-        cloudAmb = vec3<f32>(0.400, 0.467, 0.600); // 0x667799
-        cloudTint = vec3<f32>(1.0, 0.933, 0.867);
+        // 时段配色照 SKILL.md §4.3 四档（按真实太阳高度取档）。
+        var cloudSun = vec3<f32>(1.0, 0.973, 0.906);    // 0xfff8e7 midday
+        var cloudAmb = vec3<f32>(0.690, 0.769, 0.871); // 0xb0c4de midday
+        var cloudTint = vec3<f32>(1.0, 1.0, 1.0);
+        let sunElev = sin(sunAltReal);
+        if (sunElev < 0.0) {
+            cloudSun = vec3<f32>(0.067, 0.133, 0.267); // 0x112244
+            cloudAmb = vec3<f32>(0.039, 0.039, 0.102); // 0x0a0a1a
+            cloudTint = vec3<f32>(0.102, 0.102, 0.180);
+        } else if (sunElev < 0.1) {
+            cloudSun = vec3<f32>(1.0, 0.400, 0.133);   // 0xff6622
+            cloudAmb = vec3<f32>(0.333, 0.200, 0.133); // 0x553322
+            cloudTint = vec3<f32>(1.0, 0.533, 0.267);
+        } else if (sunElev < 0.3) {
+            cloudSun = vec3<f32>(1.0, 0.800, 0.533);   // 0xffcc88
+            cloudAmb = vec3<f32>(0.400, 0.467, 0.600); // 0x667799
+            cloudTint = vec3<f32>(1.0, 0.933, 0.867);
+        }
+        var cloudCol = cloudSun * lightEnergy * (phase + silver) + cloudAmb * 0.15;
+        cloudCol = cloudCol * mix(vec3<f32>(1.0), cloudTint, 0.35);
+        cloudCol = mix(cloudCol, vec3<f32>(1.0, 0.55, 0.30), dusk * 0.35 * sunAmt);
+        cloudCol = cloudCol + vec3<f32>(0.10, 0.12, 0.16) * moonAmt * 0.20;
+        col = mix(col, cloudCol, cloudMask * 0.55);
     }
-    var cloudCol = cloudSun * lightEnergy * (phase + silver) + cloudAmb * 0.15;
-    cloudCol = cloudCol * mix(vec3<f32>(1.0), cloudTint, 0.35);
-    cloudCol = mix(cloudCol, vec3<f32>(1.0, 0.55, 0.30), dusk * 0.35 * sunAmt);
-    cloudCol = cloudCol + vec3<f32>(0.10, 0.12, 0.16) * moonAmt * 0.20;
-    col = mix(col, cloudCol, cloudMask * 0.55);
 
     // ---- 地平线暖光（宽带，不是硬线） ----
     let horizonBand = exp(-abs(n.y - horizonY) * 7.5);
@@ -1108,118 +1130,181 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         col = mix(col, leafCol, leaf);
     } else {
         // ---- 5 城市 ----
-        // 三层纵深：远景剪影（贴地、往天空色淡出）→ 中景色块楼 → 近景两栋（窗格 / 雨棚 / 霓虹）。
-        let ux1 = (n.x + 1.0) * 4.0;
-        let cx1 = floor(ux1);
-        let fx1 = fract(ux1);
-        let h1 = pow(hash21(vec2<f32>(cx1, 3.7)), 1.5);
-        let roof1 = -0.168 + 0.140 * h1 + curve * 0.45;
-        let m1 = ridgeMask(n.y, roof1) * (1.0 - smoothstep(0.40, 0.45, abs(fx1 - 0.5)));
-        let farCol = mix(vec3<f32>(0.44, 0.50, 0.60), u.sky_bottom.rgb, 0.34) * terrLight;
-        col = mix(col, farCol, m1 * 0.85);
+        // 手机上不用球面坐标：球面会把地面压成明显的弧，整体像在仰视。
+        // 方形画布直接用屏幕坐标，地平线拉平；桌面圆盘仍保留原球面。
+        let phoneCity = square;
+        let cN = select(n.xy, qRaw, phoneCity);
+        let cityCurve = select(curve, 0.0, phoneCity);
+        let cityBottom = select(-0.375 + cityCurve * 0.85, -0.170, phoneCity);
+        let cityTop = select(-0.132 + cityCurve * 0.30, 0.200, phoneCity);
+        // 贴图底部还有一排白色屋顶，直接对齐街面会变成一条亮白带；
+        // 把纹理底压到街面以下，让这排屋顶被前景挡住。
+        let texBottom = cityBottom - 0.090;
+        let texTop = cityTop + 0.004;
+        let texV = 1.0 - clamp((cN.y - texBottom) / max(texTop - texBottom, 0.001), 0.0, 1.0);
+        let cityUV = vec2<f32>((cN.x + 1.0) * 0.5, texV);
+        let citySample = textureSample(city_tex, city_samp, cityUV);
+        let cityBand = smoothstep(cityBottom - 0.008, cityBottom + 0.015, cN.y)
+            * (1.0 - smoothstep(cityTop - 0.02, cityTop, cN.y));
+        let cityTint = mix(vec3<f32>(0.14, 0.17, 0.24), vec3<f32>(1.0, 0.98, 0.94), day);
 
-        // 中景：每栋楼一个低饱和楼体色，左右各有一点明暗
-        let ux2 = (n.x + 1.0) * 6.0;
-        let cx2 = floor(ux2);
-        let fx2 = fract(ux2);
-        let h2 = pow(hash21(vec2<f32>(cx2, 8.1)), 1.25);
-        let roof2 = -0.300 + 0.150 * h2 + curve * 0.70;
-        let m2 = ridgeMask(n.y, roof2) * (1.0 - smoothstep(0.42, 0.47, abs(fx2 - 0.5)));
-        let pick = hash21(vec2<f32>(cx2, 5.5));
-        var facade = vec3<f32>(0.26, 0.31, 0.39);
-        if (pick > 0.60) { facade = vec3<f32>(0.31, 0.28, 0.35); }
-        if (pick > 0.86) { facade = vec3<f32>(0.34, 0.31, 0.26); }
-        col = mix(col, facade * terrLight * (0.78 + 0.22 * sin(fx2 * 6.2832)), m2);
+        var cityCol = citySample.rgb * cityTint;
+        // 夜窗：按贴图 UV 撒规则小窗格，只落在楼体 alpha 上。
+        // 原始贴图没有夜间自发光，这样天黑后远景楼群不会变成一块黑板。
+        // 桌面圆盘只有一百多像素，手机那套细窗格会细到看不见；
+        // 桌面单独用更粗的窗格并提亮，手机保持原密度。
+        let winGrid = select(vec2<f32>(64.0, 20.0), vec2<f32>(260.0, 72.0), phoneCity);
+        let winUV = vec2<f32>(cityUV.x * winGrid.x, texV * winGrid.y);
+        let winCell = floor(winUV);
+        let winF = fract(winUV);
+        let winShape = step(0.16, winF.x) * step(winF.x, 0.84)
+            * step(0.18, winF.y) * step(winF.y, 0.82);
+        let litRnd = hash21(winCell);
+        let litCut = select(0.68, 0.905, phoneCity);
+        let lit = step(litCut, litRnd) * winShape * smoothstep(0.04, 0.40, citySample.a);
+        let warm = step(0.72, hash21(winCell + vec2<f32>(11.3, 4.7)));
+        let winCol = mix(vec3<f32>(1.0, 0.80, 0.48), vec3<f32>(0.72, 0.88, 1.0), warm);
+        let winBoost = select(1.55, 1.0, phoneCity);
+        cityCol += winCol * lit * night * (0.70 + 0.30 * hash21(winCell + vec2<f32>(3.1, 9.2))) * 1.35 * winBoost;
 
-        // 中景窗格：楼内 4 列，夜里亮一部分
-        let wfx = fract(fx2 * 4.0);
-        let winM = step(0.30, wfx) * (1.0 - smoothstep(0.68, 0.74, wfx));
-        let wrowM = floor((n.y - roof2) / 0.022);
-        let litM = step(0.58, hash21(vec2<f32>(cx2 * 4.0 + floor(fx2 * 4.0), wrowM * 1.9)));
-        col = col * (1.0 - winM * m2 * (0.06 + 0.16 * day));   // 白天：深色玻璃格
-        col = mix(col, vec3<f32>(1.0, 0.82, 0.54), winM * litM * m2 * night * 0.72);
+        col = mix(col, cityCol, citySample.a * cityBand * 0.98);
 
-        // 楼顶水箱（只给部分楼）
-        let bxc = (cx2 + 0.5) / 6.0 * 2.0 - 1.0;
-        let tankM = rectMask(n.xy, vec2<f32>(bxc, roof2 + 0.014), vec2<f32>(0.014, 0.011))
-            * step(0.55, pick);
-        col = mix(col, vec3<f32>(0.18, 0.20, 0.24) * terrLight, tankM);
+        // ---- 近景左楼（贴左缘）----
+        let nearBase = cityBottom - 0.005;
+        let nL = vec2<f32>(-0.90, nearBase + 0.185);
+        let nearL = rectMask(cN, nL, vec2<f32>(0.158, 0.185));
+        var lfac = mix(vec3<f32>(0.025, 0.028, 0.036), vec3<f32>(0.145, 0.135, 0.122), day);
+        // 楼层横线 + 顶部檐口，别让近景楼像一块纯色板。
+        lfac = lfac * (0.88 + 0.12 * smoothstep(0.45, 0.95, fract((cN.y - nearBase) * 28.0)));
+        col = mix(col, lfac, nearL);
+        let lx = (cN.x - nL.x + 0.158) / 0.316;
+        let ly = (cN.y - nL.y + 0.185) / 0.370;
+        let lGrid = vec2<f32>(floor(lx * 7.0), floor(ly * 17.0));
+        let lU = fract(lx * 7.0);
+        let lV = fract(ly * 17.0);
+        let lwin = step(0.20, lU) * (1.0 - smoothstep(0.76, 0.84, lU))
+            * step(0.18, lV) * (1.0 - smoothstep(0.70, 0.78, lV));
+        let lTone = hash21(lGrid + vec2<f32>(2.7, 8.1));
+        let lGlass = mix(vec3<f32>(0.018, 0.024, 0.034), vec3<f32>(0.20, 0.235, 0.265), day * (0.50 + 0.50 * lTone));
+        col = mix(col, lGlass, lwin * nearL * 0.82);
+        let lLit = lwin * nearL * step(0.84, hash21(lGrid + vec2<f32>(6.3, 1.9))) * night;
+        col = mix(col, mix(vec3<f32>(1.0, 0.80, 0.50), vec3<f32>(0.92, 0.94, 0.84), step(0.85, lTone)), lLit * 0.92);
+        // 窗台/空调板的小横线
+        col = col + vec3<f32>(0.05, 0.05, 0.055) * day
+            * (1.0 - smoothstep(0.0, 0.07, abs(lV - 0.80))) * nearL;
 
-        // ---- 近景左楼（贴球左缘）----
-        let nL = vec2<f32>(-0.90, -0.235);
-        let nearL = rectMask(n.xy, nL, vec2<f32>(0.20, 0.165));
-        col = mix(col, vec3<f32>(0.22, 0.25, 0.31) * terrLight, nearL);
-        let lx = (n.x - nL.x + 0.20) / 0.40;
-        let ly = (n.y - nL.y + 0.165) / 0.33;
-        let lwin = step(0.16, fract(lx * 3.0)) * (1.0 - smoothstep(0.60, 0.66, fract(lx * 3.0)))
-            * step(0.12, fract(ly * 8.0)) * (1.0 - smoothstep(0.52, 0.60, fract(ly * 8.0)));
-        col = col + vec3<f32>(1.0, 0.84, 0.56) * lwin * nearL * night * 0.55;
-        col = col * (1.0 - lwin * nearL * (0.10 + 0.16 * day));
-        // 雨棚：楼脚一条红白条纹横带
-        let awn = rectMask(n.xy, vec2<f32>(-0.90, -0.300), vec2<f32>(0.19, 0.018));
-        let awnStripe = step(0.5, fract((n.x + 1.0) * 9.0));
-        col = mix(col, mix(vec3<f32>(0.14, 0.09, 0.09), vec3<f32>(0.86, 0.36, 0.34), day),
+        // 雨棚
+        let awn = rectMask(cN, vec2<f32>(-0.90, nearBase + 0.072), vec2<f32>(0.150, 0.016));
+        let awnStripe = step(0.5, fract((cN.x + 1.0) * 9.0));
+        col = mix(col, mix(vec3<f32>(0.12, 0.08, 0.08), vec3<f32>(0.78, 0.34, 0.32), day),
             awn * (0.55 + 0.45 * awnStripe));
+
         // 霓虹竖牌（品红）
-        let neonL = rectMask(n.xy, vec2<f32>(-0.712, -0.200), vec2<f32>(0.009, 0.062));
-        let neonGlowL = exp(-pow((n.x + 0.712) * 9.0, 2.0) - pow((n.y + 0.200) * 3.0, 2.0));
-        col = col + vec3<f32>(1.0, 0.32, 0.55) * (neonL * 1.1 + neonGlowL * 0.22) * (0.30 + 0.70 * night);
-        // 雨棚下的暖光橱窗（夜里才有）
-        let shopGlow = exp(-pow((n.x + 0.90) * 4.0, 2.0) - pow((n.y + 0.330) * 9.0, 2.0));
+        let neonL = rectMask(cN, vec2<f32>(-0.735, nearBase + 0.210), vec2<f32>(0.008, 0.052));
+        let neonGlowL = exp(-pow((cN.x + 0.735) * 9.0, 2.0) - pow((cN.y - (nearBase + 0.210)) * 4.0, 2.0));
+        col = col + vec3<f32>(1.0, 0.32, 0.55) * (neonL * 1.1 + neonGlowL * 0.18) * (0.30 + 0.70 * night);
+
+        // 雨棚下的暖光橱窗
+        let shopGlow = exp(-pow((cN.x + 0.865) * 4.5, 2.0) - pow((cN.y - (nearBase + 0.048)) * 11.0, 2.0));
         col = col + vec3<f32>(1.0, 0.76, 0.42) * shopGlow * night * 0.20;
 
-        // ---- 近景右楼（贴球右缘）----
-        let nR = vec2<f32>(0.90, -0.225);
-        let nearR = rectMask(n.xy, nR, vec2<f32>(0.19, 0.175));
-        col = mix(col, vec3<f32>(0.20, 0.24, 0.30) * terrLight, nearR);
-        let rx = (n.x - nR.x + 0.19) / 0.38;
-        let ry = (n.y - nR.y + 0.175) / 0.35;
-        let rwin = step(0.16, fract(rx * 4.0)) * (1.0 - smoothstep(0.58, 0.64, fract(rx * 4.0)))
-            * step(0.10, fract(ry * 10.0)) * (1.0 - smoothstep(0.50, 0.58, fract(ry * 10.0)));
-        col = col + vec3<f32>(0.86, 0.93, 1.0) * rwin * nearR * night * 0.50;
-        col = col * (1.0 - rwin * nearR * (0.10 + 0.16 * day));
+        // ---- 近景右楼（贴右缘）----
+        let nR = vec2<f32>(0.90, nearBase + 0.180);
+        let nearR = rectMask(cN, nR, vec2<f32>(0.150, 0.180));
+        var rfac = mix(vec3<f32>(0.018, 0.024, 0.034), vec3<f32>(0.075, 0.095, 0.125), day);
+        rfac = rfac * (0.86 + 0.14 * smoothstep(0.40, 0.95, fract((cN.y - nearBase) * 32.0)));
+        col = mix(col, rfac, nearR);
+        let rx = (cN.x - nR.x + 0.150) / 0.300;
+        let ry = (cN.y - nR.y + 0.180) / 0.360;
+        let rGrid = vec2<f32>(floor(rx * 6.0), floor(ry * 20.0));
+        let rU = fract(rx * 6.0);
+        let rV = fract(ry * 20.0);
+        let rwin = step(0.16, rU) * (1.0 - smoothstep(0.80, 0.88, rU))
+            * step(0.14, rV) * (1.0 - smoothstep(0.72, 0.80, rV));
+        let rTone = hash21(rGrid + vec2<f32>(4.2, 7.7));
+        let rGlass = mix(vec3<f32>(0.015, 0.022, 0.034), vec3<f32>(0.13, 0.20, 0.28), day * (0.45 + 0.55 * rTone));
+        col = mix(col, rGlass, rwin * nearR * 0.85);
+        let rLit = rwin * nearR * step(0.86, hash21(rGrid + vec2<f32>(9.1, 3.3))) * night;
+        col = mix(col, mix(vec3<f32>(0.85, 0.93, 1.0), vec3<f32>(1.0, 0.84, 0.56), step(0.80, rTone)), rLit * 0.85);
+
         // 屋顶天线
         col = mix(col, vec3<f32>(0.10, 0.12, 0.14) * terrLight,
-            lineMask(n.xy, vec2<f32>(0.880, -0.050), vec2<f32>(0.880, 0.030), 0.006));
-        // 青霓虹横牌
-        let neonR = rectMask(n.xy, vec2<f32>(0.712, -0.190), vec2<f32>(0.008, 0.050));
-        let neonGlowR = exp(-pow((n.x - 0.712) * 9.0, 2.0) - pow((n.y + 0.190) * 3.4, 2.0));
-        col = col + vec3<f32>(0.30, 0.86, 1.0) * (neonR * 1.1 + neonGlowR * 0.22) * (0.26 + 0.74 * night);
+            lineMask(cN, vec2<f32>(0.885, cityTop - 0.02), vec2<f32>(0.885, cityTop + 0.078), 0.005));
 
-        // ---- 街面：湿沥青 + 斑马线 + 霓虹倒影 ----
-        let streetY = -0.362 + curve * 0.9;
-        if (n.y < streetY) {
-            let g = clamp((streetY - n.y) / (1.0 + streetY), 0.0, 1.0);
-            var street = mix(vec3<f32>(0.20, 0.22, 0.26), vec3<f32>(0.13, 0.14, 0.17), smoothstep(0.0, 0.6, g));
-            street = street * (0.26 + 0.74 * day);
-            // 沥青颗粒（低频噪声，别让它成一块平滑灰板）
-            let grain = fbm(vec2<f32>(n.x * 7.0, n.y * 5.0));
-            street = street * (0.90 + 0.18 * grain);
-            // 人行道边线（贴楼脚的一条浅色窄带）
-            street = street + vec3<f32>(0.60, 0.64, 0.70) * smoothstep(0.020, 0.0, streetY - n.y) * 0.16 * (0.25 + 0.75 * day);
-            // 左楼橱窗在地面上的暖色光池
-            street = street + vec3<f32>(1.0, 0.78, 0.46) * exp(-pow((n.x + 0.86) * 3.0, 2.0) - pow((n.y + 0.40) * 5.0, 2.0))
-                * (0.10 + 0.30 * night);
-            // 楼群在湿地面的竖向反光（很轻，只为把下半球从"灰板"里救回来）
-            let bldgRefl = mix(vec3<f32>(0.28, 0.33, 0.42), vec3<f32>(0.10, 0.12, 0.16), night);
-            street = street + bldgRefl * 0.14 * exp(-pow((n.y + 0.44) * 4.0, 2.0)) * (0.35 + 0.65 * day);
-            // 两条车道虚线（横向短划，靠近中线）
-            let dash = step(0.55, fract((n.x + 1.0) * 4.0)) * smoothstep(0.02, 0.0, abs(n.y - (streetY - 0.085))
-                - 0.004);
-            street = street + vec3<f32>(0.52, 0.55, 0.58) * dash * (0.25 + 0.35 * day);
-            // 霓虹在湿地面的倒影（两条竖向色带）
-            street = street + vec3<f32>(1.0, 0.34, 0.55) * exp(-pow((n.x + 0.712) * 5.0, 2.0))
-                * (0.02 + 0.16 * night) * smoothstep(0.02, 0.22, g);
-            street = street + vec3<f32>(0.32, 0.86, 1.0) * exp(-pow((n.x - 0.712) * 5.0, 2.0))
-                * (0.02 + 0.14 * night) * smoothstep(0.02, 0.22, g);
-            // 近景人行道：街面再往下一段，铺砖的浅暖灰，带很淡的砖缝
-            let pave = smoothstep(0.0, 0.020, (streetY - 0.062) - n.y);
-            let tileX = step(0.5, fract((n.x + 1.0) * 13.0));
-            let tileY = step(0.5, fract((n.y + 1.0) * 13.0));
-            var paving = mix(vec3<f32>(0.34, 0.34, 0.36), vec3<f32>(0.16, 0.16, 0.19), night);
-            paving = paving * (0.28 + 0.72 * day) * (0.97 + 0.055 * (tileX + tileY) * 0.5);
-            street = mix(street, paving, pave * 0.85);
-            col = mix(col, street, smoothstep(0.0, 0.012, streetY - n.y));
+        // 青霓虹横牌
+        let neonR = rectMask(cN, vec2<f32>(0.735, nearBase + 0.195), vec2<f32>(0.007, 0.044));
+        let neonGlowR = exp(-pow((cN.x - 0.735) * 9.0, 2.0) - pow((cN.y - (nearBase + 0.195)) * 4.2, 2.0));
+        col = col + vec3<f32>(0.30, 0.86, 1.0) * (neonR * 1.1 + neonGlowR * 0.18) * (0.26 + 0.74 * night);
+
+        // ---- 前景：横向街道（楼景与绿地之间）+ 近处绿地 ----
+        // 这条路不再朝镜头延伸，而是横着从画面左边穿到右边；
+        // 地面只做很轻的下垂弧，保留一点地球感，但不能把楼压弯。
+        let streetY = cityBottom + 0.002;
+        if (cN.y < streetY) {
+            let d = streetY - cN.y;
+            let arc = -0.010 * cN.x * cN.x;
+            let dd = d + arc;
+            let walkEnd = 0.020;
+            let roadTop = 0.022;
+            let roadBot = 0.148;
+            let curbEnd = 0.160;
+
+            // 草地打底，横向街道下方整片都是绿地。
+            let gTex = fbm(cN * vec2<f32>(7.0, 11.0));
+            var green = mix(vec3<f32>(0.014, 0.038, 0.018), vec3<f32>(0.105, 0.235, 0.105), day);
+            green = green * (0.72 + 0.48 * gTex);
+            // 很淡的割草纹，给大片绿地一点层次。
+            green = green * (0.96 + 0.04 * step(0.5, fract((cN.y - streetY) * 40.0)));
+
+            // 沥青：横向路带的明暗更均匀，只保留细颗粒和车道磨损。
+            let aTex = fbm(cN * vec2<f32>(12.0, 46.0));
+            var asphalt = mix(vec3<f32>(0.022, 0.025, 0.030), vec3<f32>(0.100, 0.106, 0.118), day);
+            asphalt = asphalt * (0.84 + 0.26 * aTex);
+            let roadBand = smoothstep(roadTop - 0.002, roadTop + 0.002, dd)
+                * (1.0 - smoothstep(roadBot - 0.002, roadBot + 0.002, dd));
+            var ground = mix(green, asphalt, roadBand);
+            // 靠路缘的两条深色磨损带
+            let wear = exp(-pow((dd - (roadTop + 0.020)) * 34.0, 2.0))
+                + exp(-pow((dd - (roadBot - 0.020)) * 34.0, 2.0));
+            ground = ground * (1.0 - 0.06 * wear * roadBand);
+
+            // 路缘石：上下两条浅灰，横贯画面。
+            let curbLine = 1.0 - smoothstep(0.0025, 0.0060, abs(dd - roadTop))
+                + 1.0 - smoothstep(0.0025, 0.0060, abs(dd - roadBot));
+            ground = mix(ground, mix(vec3<f32>(0.08, 0.085, 0.09), vec3<f32>(0.40, 0.40, 0.39), day),
+                clamp(curbLine, 0.0, 1.0) * 0.9);
+
+            // 车道线：中间白色虚线 + 两条实线边线，都是横向走向。
+            let centerY = (roadTop + roadBot) * 0.5;
+            let centerDash = (1.0 - smoothstep(0.0030, 0.0060, abs(dd - centerY)))
+                * step(0.55, fract(cN.x * 24.0));
+            let edgeLine = (1.0 - smoothstep(0.0020, 0.0045, abs(dd - (roadTop + 0.009))))
+                + (1.0 - smoothstep(0.0020, 0.0045, abs(dd - (roadBot - 0.009))));
+            let paint = clamp(centerDash + edgeLine, 0.0, 1.0) * roadBand;
+            ground = mix(ground, mix(vec3<f32>(0.22, 0.23, 0.25), vec3<f32>(0.86, 0.85, 0.80), day),
+                paint * 0.88);
+
+            // 靠楼一侧的人行道：浅暖灰，带砖缝；再往上是城市贴图。
+            let walk = 1.0 - smoothstep(walkEnd, walkEnd + 0.003, dd);
+            let tileX = step(0.5, fract((cN.x + 1.0) * 22.0));
+            let tileY = step(0.5, fract(dd * 90.0));
+            var walkCol = mix(vec3<f32>(0.07, 0.07, 0.075), vec3<f32>(0.20, 0.198, 0.188), day);
+            walkCol = walkCol * (0.93 + 0.10 * (tileX + tileY));
+            ground = mix(ground, walkCol, walk);
+
+            // 路与绿地之间：一条低矮绿篱，横向走，压住生硬的路缘线。
+            let hedgeTop = roadBot + 0.030 + 0.006 * sin(cN.x * 7.0);
+            let hedge = smoothstep(roadBot + 0.006, roadBot + 0.012, dd)
+                * (1.0 - smoothstep(hedgeTop, hedgeTop + 0.012, dd));
+            let hedgeCol = mix(vec3<f32>(0.008, 0.025, 0.012), vec3<f32>(0.075, 0.185, 0.080), day);
+            ground = mix(ground, hedgeCol * (0.85 + 0.30 * gTex), hedge * 0.9);
+
+            // 夜间路灯光池：沿横向道路落在沥青上，暖色很淡。
+            let lamp = exp(-pow((cN.x + 0.55) * 5.0, 2.0) - pow((dd - 0.080) * 12.0, 2.0))
+                + exp(-pow((cN.x - 0.35) * 5.0, 2.0) - pow((dd - 0.080) * 12.0, 2.0));
+            ground = ground + vec3<f32>(1.0, 0.74, 0.38) * lamp * night * 0.10 * roadBand;
+
+            col = mix(col, ground, smoothstep(0.0, 0.008, streetY - cN.y));
         }
     }
     // ---- 白色左右箭头（切换景色：← 上一景 / 下一景 →） ----
@@ -1326,28 +1411,32 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         for (var i = 0; i < 210; i++) {
             let fi = f32(i);
             if (fi >= count) { break; }
-            // 一颗的随机参数（hash21 无 sin，便宜）
+            // 3 次 hash 派生 5 个随机量：粒子位置/大小/相位仍互不相关，但 hash 少一半。
             let r0 = hash21(vec2<f32>(fi, 1.37));
             let r1 = hash21(vec2<f32>(fi, 7.11));
             let r2 = hash21(vec2<f32>(fi, 13.7));
-            let r3 = hash21(vec2<f32>(fi, 29.3));
-            let r4 = hash21(vec2<f32>(fi, 41.9));
-            let r5 = hash21(vec2<f32>(fi, 57.1));
+            let r3 = fract(r0 * 7.13 + r2 * 3.71 + 0.17);
+            let r4 = fract(r1 * 5.37 + r0 * 2.19 + 0.43);
+            let r5 = fract(r2 * 9.11 + r1 * 1.73 + 0.61);
             // 循环世界：x 横漂（基础 + 风），y 按重力下落
             let drift = windP * mix(spdX0, spdX1, r1);
             let fall = mix(spdY0, spdY1, r2) * (grav / 110.0);
             let px = fract((r0 + t * (0.0175 + drift * 0.5)) ) * 2.0 - 1.0;
             let py = fract(r3 - t * fall * 0.5) * 2.0 - 1.0;
-            // 摇摆：sin(t*speed.z)*sway
-            let sway = sin(t * (0.55 + r4 * 1.9) + r5 * 6.2832) * swayA * (0.5 + r2);
+            // 摇摆：平滑三角波替代逐粒子 sin，避免每像素上百次超越函数。
+            let phase = fract((t * (0.55 + r4 * 1.9) + r5) * 0.15915494);
+            let wave = smoothstep(0.0, 1.0, 1.0 - abs(phase * 2.0 - 1.0));
+            let sway = (wave * 2.0 - 1.0) * swayA * (0.5 + r2);
             let c = vec2<f32>(0.5 + (px + sway) * 0.5, 1.0 - (0.41667 - py * 0.41667));
-            // 垂直方向拉长（雨丝）并按风斜切
+            // 垂直方向拉长（雨丝）并按风斜切；用平方距离省掉 sqrt。
             let dv = in.uv - c;
             let dx = dv.x - dv.y * (slant * 3.0);
+            let dy = dv.y / stretch;
             let rad = mix(size0, size1, r4) * 0.5;
-            let dist = length(vec2<f32>(dx, dv.y / stretch));
-            if (dist < rad) {
-                let m = 1.0 - smoothstep(rad * 0.35, rad, dist);
+            let rad2 = rad * rad;
+            let dist2 = dx * dx + dy * dy;
+            if (dist2 < rad2) {
+                let m = 1.0 - smoothstep(rad2 * 0.1225, rad2, dist2);
                 acc += m * mix(aLo, aHi, r5) * 1.4;
             }
         }
@@ -1370,7 +1459,13 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 
     // ---- 雾 ----
     let fogColor = mix(vec3<f32>(0.50, 0.58, 0.70), vec3<f32>(0.78, 0.84, 0.92), day);
-    col = mix(col, fogColor, u.fog * 0.55);
+    var fogMix = u.fog * 0.55;
+    if (sceneId > 4.5) {
+        // 城市景：雾只留在天际线附近，前景路面和绿地保持清晰。
+        let cityClear = smoothstep(-0.52, -0.08, n.y);
+        fogMix = u.fog * mix(0.022, 0.105, cityClear);
+    }
+    col = mix(col, fogColor, fogMix);
 
     // ---- 调色（不加暗角/底部压暗：平面圆里任何中心-边缘渐变都会读成"球"） ----
     // 轻微提亮中间调，避免发灰。

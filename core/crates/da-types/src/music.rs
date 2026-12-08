@@ -72,6 +72,7 @@ pub enum MusicError {
     Network = 3,
     RateLimited = 4,
     Decode = 5,
+    InvalidClient = 6,
 }
 
 #[cfg(test)]

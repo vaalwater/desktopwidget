@@ -1,92 +1,164 @@
-//! 局域网传输（DESIGN §8）。P4 实现。
+//! 局域网发现与文件传输（DESIGN §8 / §8.9）。
 //!
-//! 本阶段只放**协议常量与帧类型**，让上层与测试先有唯一真相源；
-//! 真正的 socket / Noise / 分块逻辑在 P4 补齐。
+//! 线程模型：一个 UDP 发现循环、一个 UDP 心跳循环、一个 TCP accept 循环，
+//! 每个连接/发送任务各一条线程；共享状态由 `Mutex<Inner>` 保护。
 
-use da_types::PeerInfo;
+mod protocol;
+mod service;
 
-/// 发现端口。每进程的 TCP 端口另行随机分配，通过发现包广播出去。
-pub const DISCOVER_PORT: u16 = 47200;
-/// 组播组（TTL=1，不出子网）。
-pub const MULTICAST_GROUP: &str = "239.255.72.0";
-/// 心跳间隔。
-pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(3);
-/// 判定离线。
-pub const OFFLINE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+pub use protocol::{
+    random_code, random_id, Ack, Accept, Bye, DiscoveryPacket, ErrorFrame, Frame, Hello,
+    CHUNK_BYTES, DISCOVERY_PORT, FRAME_ACK, FRAME_BYE, FRAME_CHUNK, FRAME_ERROR, FRAME_HELLO,
+    FRAME_ACCEPT, HEARTBEAT_SECS, MAX_BODY_BYTES, MULTICAST_GROUP, OFFLINE_AFTER_SECS,
+    WINDOW_CHUNKS,
+};
+pub use service::{now_unix, Config, Service};
 
-/// 传输帧类型（DESIGN §8.3）。`u32 len | u8 type | body`。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum FrameType {
-    Hello = 0x01,
-    Response = 0x02,
-    Chunk = 0x03,
-    Ack = 0x04,
-    Ping = 0x05,
-    Pong = 0x06,
-    Bye = 0x07,
-}
-
-impl FrameType {
-    pub fn from_u8(v: u8) -> Option<Self> {
-        Some(match v {
-            0x01 => Self::Hello,
-            0x02 => Self::Response,
-            0x03 => Self::Chunk,
-            0x04 => Self::Ack,
-            0x05 => Self::Ping,
-            0x06 => Self::Pong,
-            0x07 => Self::Bye,
-            _ => return None,
-        })
-    }
-}
-
-/// 分块大小与窗口（窗口 16 块 = 4MB）。
-pub const CHUNK_BYTES: u64 = 256 * 1024;
-pub const WINDOW_CHUNKS: u32 = 16;
-
-/// 发现结果的只读视图。
-#[derive(Default, Debug)]
-pub struct Discovery {
-    peers: Vec<PeerInfo>,
-}
-
-impl Discovery {
-    /// P4 之前是空实现：不广播、不监听，返回空列表。
-    /// 这样上层（UI、测试）可以先接上，不会在 P0 就崩。
-    pub fn start() -> anyhow::Result<Self> {
-        log::warn!("da-net: 发现模块尚未实现（P4），当前返回空设备表");
-        Ok(Self::default())
-    }
-
-    pub fn peers(&self) -> &[PeerInfo] {
-        &self.peers
-    }
-}
+// 旧常量别名，避免上层一次性改完。
+pub const DISCOVER_PORT: u16 = DISCOVERY_PORT;
+pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(HEARTBEAT_SECS);
+pub const OFFLINE_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(OFFLINE_AFTER_SECS as u64);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
-    #[test]
-    fn frame_type_roundtrip() {
-        for t in [
-            FrameType::Hello,
-            FrameType::Response,
-            FrameType::Chunk,
-            FrameType::Ack,
-            FrameType::Ping,
-            FrameType::Pong,
-            FrameType::Bye,
-        ] {
-            assert_eq!(FrameType::from_u8(t as u8), Some(t));
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "da-net-test-{tag}-{}-{}",
+                std::process::id(),
+                now_unix()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
         }
-        assert_eq!(FrameType::from_u8(0xEE), None);
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
-    fn window_is_four_megabytes() {
-        assert_eq!(CHUNK_BYTES * WINDOW_CHUNKS as u64, 4 * 1024 * 1024);
+    fn loopback_transfer_end_to_end() {
+        let ta = TempDir::new("a");
+        let tb = TempDir::new("b");
+        let sa = Service::start(Config {
+            name: "A".into(),
+            receive_dir: ta.path().join("recv"),
+            state_dir: ta.path().join("state"),
+            discovery_port: 0,
+        })
+        .unwrap();
+        let sb = Service::start(Config {
+            name: "B".into(),
+            receive_dir: tb.path().join("recv"),
+            state_dir: tb.path().join("state"),
+            discovery_port: 0,
+        })
+        .unwrap();
+
+        sa.add_peer_for_test(&sb.id(), "B", sb.tcp_addr());
+        let payload = b"hello da-net".repeat(10_000);
+        let src = ta.path().join("payload.bin");
+        std::fs::write(&src, &payload).unwrap();
+
+        let job = sa.send_file(&sb.id(), &src, &sb.code(), Some("hi".into())).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snap = sa.snapshot();
+            if let Some(j) = snap.jobs.iter().find(|j| j.id == job) {
+                if j.state == da_types::TransferState::Received {
+                    break;
+                }
+                if j.state == da_types::TransferState::Failed {
+                    panic!("send failed: {:?}", j.error);
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "transfer timeout");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let out = sb.receive_dir().join("payload.bin");
+        let got = std::fs::read(&out).unwrap();
+        assert_eq!(got, payload);
+
+        // 错误口令必须被拒。
+        let bad = sa.send_file(&sb.id(), &src, "0000", None);
+        if sb.code() != "0000" {
+            let id = bad.unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let snap = sa.snapshot();
+                if let Some(j) = snap.jobs.iter().find(|j| j.id == id) {
+                    if j.state == da_types::TransferState::Failed {
+                        assert!(j.error.as_deref().unwrap_or("").contains("口令"));
+                        break;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let _ = std::io::stdout().flush();
+    }
+
+    #[test]
+    fn text_message_roundtrip() {
+        let ta = TempDir::new("ta");
+        let tb = TempDir::new("tb");
+        let sa = Service::start(Config {
+            name: "A".into(),
+            receive_dir: ta.path().join("recv"),
+            state_dir: ta.path().join("state"),
+            discovery_port: 0,
+        })
+        .unwrap();
+        let sb = Service::start(Config {
+            name: "B".into(),
+            receive_dir: tb.path().join("recv"),
+            state_dir: tb.path().join("state"),
+            discovery_port: 0,
+        })
+        .unwrap();
+        sa.add_peer_for_test(&sb.id(), "B", sb.tcp_addr());
+
+        let job = sa
+            .send_text(&sb.id(), "你好，这是一条纯文本消息", &sb.code(), None)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snap = sa.snapshot();
+            if let Some(j) = snap.jobs.iter().find(|j| j.id == job) {
+                if j.state == da_types::TransferState::Received {
+                    break;
+                }
+                if j.state == da_types::TransferState::Failed {
+                    panic!("send text failed: {:?}", j.error);
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "text timeout");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let recv = sb.snapshot();
+        let got = recv
+            .jobs
+            .iter()
+            .find(|j| j.kind == da_types::PayloadKind::Text)
+            .expect("receiver job");
+        assert_eq!(got.text.as_deref(), Some("你好，这是一条纯文本消息"));
+        assert_eq!(got.state, da_types::TransferState::Received);
+        assert!(got.save_path.is_none());
+        assert_eq!(
+            std::fs::read_dir(sb.receive_dir()).map(|d| d.count()).unwrap_or(0),
+            0
+        );
     }
 }

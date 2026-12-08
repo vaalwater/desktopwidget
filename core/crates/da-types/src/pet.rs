@@ -77,13 +77,12 @@ impl PetKind {
                 PetAction::Graze,
                 PetAction::Look,
             ],
-            // 海豚：一直在游，时不时跃一下
+            // 海豚：一直在游，时不时跃一下；不再选静止 idle。
             PetKind::Dolphin => &[
                 PetAction::Walk,
                 PetAction::Walk,
                 PetAction::Run,
                 PetAction::Jump,
-                PetAction::Idle,
             ],
             // 蟹：横着走很快，停下来钳东西
             PetKind::Crab => &[
@@ -103,14 +102,15 @@ impl PetKind {
                 PetAction::Look,
                 PetAction::Run,
             ],
-            // 猫：坐、张望、舔爪、哈气、扑咬、扒拉、慢慢走
+            // 猫：走两步停一下，停得短；不再长时间坐着。
             PetKind::Cat => &[
-                PetAction::Idle,
-                PetAction::Idle,
+                PetAction::Walk,
+                PetAction::Walk,
+                PetAction::Walk,
                 PetAction::Look,
                 PetAction::Walk,
-                PetAction::Jump,
                 PetAction::Graze,
+                PetAction::Jump,
                 PetAction::Hiss,
                 PetAction::Bite,
                 PetAction::Spin,

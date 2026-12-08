@@ -12,7 +12,11 @@ pub mod world;
 pub use env::{weather_from_wmo, EnvironmentState, LiveWeather, PrecipKind};
 pub use music::{MusicError, MusicState, Track};
 pub use pet::{PetKind, PetPose, PetState};
-pub use transfer::{Caps, Envelope, PayloadKind, PeerInfo, Platform};
+pub use transfer::{
+    Caps, Envelope, NotifyItem, PayloadKind, PeerInfo, PeerStatus, PeerView, Platform,
+    TransferDirection, TransferJob, TransferSnapshot, TransferState, MAX_TEXT_CHARS,
+    PROTO_VERSION,
+};
 pub use world::WorldDescriptor;
 
 /// 统一错误码。壳只负责把 code 映射成文案，不参与判断（DESIGN §14）。

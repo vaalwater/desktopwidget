@@ -1,0 +1,838 @@
+// 文件传输面板：IM 形态（DESIGN §8.9.7）。
+//
+// 左侧会话列表（设备），右侧消息流；文件以气泡形式出现。
+// 本机口令、对方口令、接收文件夹统一收进左下角「通用设置」菜单。
+
+import AppKit
+
+private struct Conversation {
+    let id: String
+    var name: String
+    var platform: String
+    var status: String
+    var lastText: String
+    var lastAt: Int
+}
+
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private final class ConversationCell: NSTableCellView {
+    let dot = NSView()
+    let nameLabel = NSTextField(labelWithString: "")
+    let detailLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        dot.frame = NSRect(x: 8, y: 33, width: 7, height: 7)
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3.5
+        addSubview(dot)
+
+        nameLabel.frame = NSRect(x: 21, y: 30, width: 175, height: 18)
+        nameLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        nameLabel.lineBreakMode = .byTruncatingTail
+        addSubview(nameLabel)
+
+        detailLabel.frame = NSRect(x: 21, y: 10, width: 175, height: 16)
+        detailLabel.font = NSFont.systemFont(ofSize: 10.5)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.lineBreakMode = .byTruncatingTail
+        addSubview(detailLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(_ c: Conversation) {
+        nameLabel.stringValue = c.name
+        let state = c.status == "online" ? "在线" : (c.status == "busy" ? "传输中" : "离线")
+        let preview = c.lastText.isEmpty ? "暂无传输" : c.lastText
+        detailLabel.stringValue = "\(state) · \(preview)"
+        switch c.status {
+        case "online": dot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+        case "busy": dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+        default: dot.layer?.backgroundColor = NSColor.tertiaryLabelColor.cgColor
+        }
+    }
+}
+
+final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+    private let shellProvider: () -> OpaquePointer?
+
+    private var panel: NSPanel!
+    private var conversationTable: NSTableView!
+    private var messagesScroll: NSScrollView!
+    private var emptyLabel: NSTextField!
+    private var chatTitle: NSTextField!
+    private var chatStatus: NSTextField!
+    private var noteField: NSTextField!
+    private var textButton: NSButton!
+    private var fileButton: NSButton!
+    private var pendingFile: URL?
+
+    private var peers: [[String: Any]] = []
+    private var jobs: [[String: Any]] = []
+    private var conversations: [Conversation] = []
+    private var selectedPeerId: String?
+    private var peerCodes: [String: String] = [:]
+
+    private var receiveDir = ""
+    private var localCode = "----"
+    private var lastSeq: UInt64 = 0
+    private var primed = false
+    private var lastConvSig = ""
+    private var lastMsgSig = ""
+    private var lastMessageCount = 0
+    private var timer: Timer?
+    /// 面板关闭后的后台通知轮询降到 1s；面板可见时仍保持 0.5s。
+    private var backgroundTick = 0
+
+    init(shellProvider: @escaping () -> OpaquePointer?) {
+        self.shellProvider = shellProvider
+        super.init()
+    }
+
+    func show() {
+        if panel == nil { build() }
+        refresh()
+        if let vf = (panel.screen ?? NSScreen.main)?.visibleFrame {
+            var f = panel.frame
+            f.origin.x = vf.midX - f.width / 2
+            f.origin.y = vf.midY - f.height / 2
+            panel.setFrame(f, display: false)
+        }
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        startTimer()
+        DispatchQueue.main.async { [weak self] in self?.rebuildMessages(force: true) }
+    }
+
+    // MARK: - 布局
+
+    private func build() {
+        panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 620),
+            styleMask: [.titled, .closable, .utilityWindow],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "桌面小助理 · 文件传输"
+        panel.isReleasedWhenClosed = false
+        panel.level = .floating
+        panel.delegate = self
+        panel.hidesOnDeactivate = false
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 760, height: 620))
+        panel.contentView = content
+
+        // 侧边栏
+        let sidebar = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 220, height: 620))
+        sidebar.material = .sidebar
+        sidebar.blendingMode = .behindWindow
+        sidebar.state = .active
+        content.addSubview(sidebar)
+
+        let title = NSTextField(labelWithString: "文件传输")
+        title.frame = NSRect(x: 16, y: 580, width: 188, height: 24)
+        title.font = NSFont.systemFont(ofSize: 17, weight: .semibold)
+        sidebar.addSubview(title)
+
+        let subtitle = NSTextField(labelWithString: "局域网设备")
+        subtitle.frame = NSRect(x: 16, y: 562, width: 188, height: 16)
+        subtitle.font = NSFont.systemFont(ofSize: 10.5)
+        subtitle.textColor = .secondaryLabelColor
+        sidebar.addSubview(subtitle)
+
+        conversationTable = NSTableView()
+        conversationTable.rowHeight = 56
+        conversationTable.headerView = nil
+        conversationTable.usesAlternatingRowBackgroundColors = false
+        conversationTable.selectionHighlightStyle = .sourceList
+        conversationTable.allowsEmptySelection = true
+        conversationTable.delegate = self
+        conversationTable.dataSource = self
+        let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("conversation"))
+        col.width = 204
+        conversationTable.addTableColumn(col)
+
+        let scroll = NSScrollView(frame: NSRect(x: 8, y: 58, width: 204, height: 496))
+        scroll.documentView = conversationTable
+        scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        sidebar.addSubview(scroll)
+
+        let generalButton = NSButton(title: "通用设置", target: self, action: #selector(showGeneralMenu(_:)))
+        generalButton.bezelStyle = .rounded
+        generalButton.frame = NSRect(x: 12, y: 16, width: 196, height: 30)
+        generalButton.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "通用设置")
+        generalButton.imagePosition = .imageLeading
+        sidebar.addSubview(generalButton)
+
+        // 会话标题
+        chatTitle = NSTextField(labelWithString: "选择设备")
+        chatTitle.frame = NSRect(x: 244, y: 580, width: 420, height: 22)
+        chatTitle.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        content.addSubview(chatTitle)
+
+        chatStatus = NSTextField(labelWithString: "从左侧选择一台设备开始")
+        chatStatus.frame = NSRect(x: 244, y: 560, width: 500, height: 17)
+        chatStatus.font = NSFont.systemFont(ofSize: 11)
+        chatStatus.textColor = .secondaryLabelColor
+        content.addSubview(chatStatus)
+
+        let sep = NSBox(frame: NSRect(x: 232, y: 548, width: 512, height: 1))
+        sep.boxType = .separator
+        content.addSubview(sep)
+
+        // 消息流
+        messagesScroll = NSScrollView(frame: NSRect(x: 232, y: 92, width: 512, height: 448))
+        messagesScroll.hasVerticalScroller = true
+        messagesScroll.scrollerStyle = .overlay
+        messagesScroll.autohidesScrollers = true
+        messagesScroll.drawsBackground = false
+        messagesScroll.borderType = .noBorder
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: 512, height: 448))
+        messagesScroll.documentView = doc
+        content.addSubview(messagesScroll)
+
+        emptyLabel = NSTextField(labelWithString: "选择一个设备，发送第一个文件")
+        emptyLabel.frame = NSRect(x: 282, y: 290, width: 412, height: 20)
+        emptyLabel.alignment = .center
+        emptyLabel.font = NSFont.systemFont(ofSize: 12)
+        emptyLabel.textColor = .tertiaryLabelColor
+        content.addSubview(emptyLabel)
+
+        // 输入区
+        let composer = NSBox(frame: NSRect(x: 220, y: 0, width: 540, height: 92))
+        composer.boxType = .custom
+        composer.borderType = .noBorder
+        composer.fillColor = .windowBackgroundColor
+        content.addSubview(composer)
+
+        let line = NSBox(frame: NSRect(x: 12, y: 82, width: 512, height: 1))
+        line.boxType = .separator
+        composer.addSubview(line)
+
+        fileButton = NSButton(title: "选择文件", target: self, action: #selector(pickFile))
+        fileButton.bezelStyle = .rounded
+        fileButton.frame = NSRect(x: 12, y: 40, width: 88, height: 28)
+        fileButton.image = NSImage(systemSymbolName: "paperclip", accessibilityDescription: "选择文件")
+        fileButton.imagePosition = .imageLeading
+        fileButton.isEnabled = false
+        composer.addSubview(fileButton)
+
+        noteField = NSTextField(frame: NSRect(x: 108, y: 40, width: 348, height: 28))
+        noteField.placeholderString = "输入消息…"
+        noteField.font = NSFont.systemFont(ofSize: 12)
+        noteField.bezelStyle = .roundedBezel
+        noteField.target = self
+        noteField.action = #selector(sendAction)
+        composer.addSubview(noteField)
+
+        textButton = NSButton(title: "发送", target: self, action: #selector(sendAction))
+        textButton.bezelStyle = .rounded
+        textButton.frame = NSRect(x: 464, y: 40, width: 64, height: 28)
+        textButton.isEnabled = false
+        composer.addSubview(textButton)
+
+        let hint = NSTextField(labelWithString: "口令与接收文件夹在左下角「通用设置」中管理")
+        hint.frame = NSRect(x: 12, y: 14, width: 516, height: 16)
+        hint.font = NSFont.systemFont(ofSize: 10)
+        hint.textColor = .tertiaryLabelColor
+        composer.addSubview(hint)
+    }
+
+    // MARK: - 数据
+
+    private func refresh(force: Bool = true) {
+        guard let shell = shellProvider() else { return }
+        if !force, !(panel?.isVisible ?? false) {
+            backgroundTick += 1
+            if backgroundTick % 2 == 1 { return }
+        } else {
+            backgroundTick = 0
+        }
+        var buf = [CChar](repeating: 0, count: 128 * 1024)
+        guard da_transfer_snapshot(shell, &buf, buf.count) == 0 else { return }
+        let json = String(cString: buf)
+        guard let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+
+        peers = obj["peers"] as? [[String: Any]] ?? []
+        jobs = obj["jobs"] as? [[String: Any]] ?? []
+        receiveDir = obj["receive_dir"] as? String ?? ""
+        localCode = obj["code"] as? String ?? "----"
+        if ProcessInfo.processInfo.environment["DA_DEBUG_TRANSFER"] != nil {
+            NSLog("DATRANSFER code=\(localCode) dir=\(receiveDir)")
+        }
+
+        rebuildConversations()
+        let convSig = conversations.map { "\($0.id):\($0.status):\($0.lastAt):\($0.lastText)" }.joined(separator: "|")
+        if convSig != lastConvSig {
+            lastConvSig = convSig
+            conversationTable.reloadData()
+        }
+        restoreSelection()
+        updateHeader()
+        rebuildMessages(force: false)
+        deliverNotifications(obj["notifications"] as? [[String: Any]] ?? [])
+    }
+
+    private func rebuildConversations() {
+        var map: [String: Conversation] = [:]
+        for p in peers {
+            guard let id = p["id"] as? String else { continue }
+            map[id] = Conversation(
+                id: id,
+                name: p["name"] as? String ?? "未命名",
+                platform: p["platform"] as? String ?? "unknown",
+                status: p["status"] as? String ?? "offline",
+                lastText: "",
+                lastAt: 0
+            )
+        }
+        for j in jobs {
+            guard let pid = j["peer_id"] as? String else { continue }
+            let at = (j["updated_at"] as? NSNumber)?.intValue ?? 0
+            var c = map[pid] ?? Conversation(
+                id: pid,
+                name: j["peer_name"] as? String ?? "未知设备",
+                platform: "unknown",
+                status: "offline",
+                lastText: "",
+                lastAt: 0
+            )
+            if at >= c.lastAt {
+                c.lastAt = at
+                c.lastText = preview(j)
+                if let n = j["peer_name"] as? String, !n.isEmpty { c.name = n }
+            }
+            map[pid] = c
+        }
+        conversations = map.values.sorted {
+            if $0.lastAt != $1.lastAt { return $0.lastAt > $1.lastAt }
+            let ao = $0.status == "offline", bo = $1.status == "offline"
+            if ao != bo { return !ao }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private func preview(_ j: [String: Any]) -> String {
+        let state = stateLabel(j["state"] as? String ?? "")
+        if (j["kind"] as? String) == "text" {
+            let t = (j["text"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
+            return "\(t) · \(state)"
+        }
+        let name = j["file_name"] as? String ?? "文件"
+        return "\(name) · \(state)"
+    }
+
+    private func restoreSelection() {
+        guard !conversations.isEmpty else {
+            selectedPeerId = nil
+            conversationTable.deselectAll(nil)
+            return
+        }
+        if let id = selectedPeerId, let idx = conversations.firstIndex(where: { $0.id == id }) {
+            if conversationTable.selectedRow != idx {
+                conversationTable.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            }
+            return
+        }
+        selectedPeerId = conversations[0].id
+        conversationTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+    }
+
+    private func updateHeader() {
+        guard let id = selectedPeerId,
+              let c = conversations.first(where: { $0.id == id }) else {
+            chatTitle.stringValue = "选择设备"
+            chatStatus.stringValue = "从左侧选择一台设备开始"
+            textButton.isEnabled = false
+            fileButton.isEnabled = false
+            return
+        }
+        chatTitle.stringValue = c.name
+        let state = c.status == "online" ? "在线 · 局域网" : (c.status == "busy" ? "正在传输" : "离线 · 等待重新发现")
+        chatStatus.stringValue = "\(state) · \(platformLabel(c.platform))"
+        let online = (c.status == "online" || c.status == "busy")
+        textButton.isEnabled = online
+        fileButton.isEnabled = online
+    }
+
+    private func selectedJobs() -> [[String: Any]] {
+        guard let id = selectedPeerId else { return [] }
+        return jobs
+            .filter { ($0["peer_id"] as? String) == id }
+            .sorted { ((($0["created_at"] as? NSNumber)?.intValue ?? 0) < (($1["created_at"] as? NSNumber)?.intValue ?? 0)) }
+    }
+
+    // MARK: - 消息气泡
+
+    private func rebuildMessages(force: Bool) {
+        let list = selectedJobs()
+        let sig = list.map {
+            "\($0["id"] as? String ?? ""):\($0["state"] as? String ?? ""):\(($0["transferred"] as? NSNumber)?.intValue ?? 0):\($0["text"] as? String ?? "")"
+        }.joined(separator: "|") + "#\(selectedPeerId ?? "")"
+
+        emptyLabel.isHidden = !list.isEmpty
+        guard force || sig != lastMsgSig else { return }
+        lastMsgSig = sig
+
+        let width = max(320, messagesScroll.contentView.bounds.width)
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: 0))
+        var y: CGFloat = 12
+        let maxBubbleWidth = min(380, width - 32)
+
+        for j in list {
+            let outgoing = (j["direction"] as? String) == "send"
+            let bubbleWidth = isText(j) ? textBubbleWidth(j, maxWidth: maxBubbleWidth) : maxBubbleWidth
+            let x = outgoing ? width - 16 - bubbleWidth : 16
+            let h = bubbleHeight(j, width: bubbleWidth)
+            let bubble = makeBubble(j, frame: NSRect(x: x, y: y, width: bubbleWidth, height: h))
+            bubble.layer?.zPosition = 1
+            doc.addSubview(bubble)
+
+            let dot = NSView(frame: NSRect(x: x - 14, y: h - 15, width: 8, height: 8))
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = 2
+            dot.layer?.backgroundColor = statusColor(j["state"] as? String ?? "").cgColor
+            dot.toolTip = stateLabel(j["state"] as? String ?? "")
+            doc.addSubview(dot)
+
+            y += h + 10
+        }
+        doc.frame.size.height = max(y + 8, messagesScroll.contentView.bounds.height)
+
+        let oldCount = lastMessageCount
+        messagesScroll.documentView = doc
+        if list.count != oldCount || force {
+            doc.layoutSubtreeIfNeeded()
+            messagesScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, doc.frame.height - messagesScroll.contentView.bounds.height)))
+            messagesScroll.reflectScrolledClipView(messagesScroll.contentView)
+        }
+        lastMessageCount = list.count
+    }
+
+    private func isText(_ j: [String: Any]) -> Bool {
+        (j["kind"] as? String) == "text"
+    }
+
+    private func textBubbleWidth(_ j: [String: Any], maxWidth: CGFloat) -> CGFloat {
+        let text = j["text"] as? String ?? ""
+        if text.contains("\n") { return maxWidth }
+        let font = NSFont.systemFont(ofSize: 12.5)
+        let oneLine = (text as NSString).size(withAttributes: [.font: font]).width
+        return min(maxWidth, max(96, ceil(oneLine) + 48))
+    }
+
+    private func bubbleHeight(_ j: [String: Any], width: CGFloat) -> CGFloat {
+        guard isText(j) else { return 84 }
+        let text = j["text"] as? String ?? ""
+        let font = NSFont.systemFont(ofSize: 12.5)
+        let rect = (text as NSString).boundingRect(
+            with: NSSize(width: width - 24, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        )
+        return max(52, ceil(rect.height) + 34)
+    }
+
+    private func makeBubble(_ j: [String: Any], frame: NSRect) -> NSView {
+        let bubble = NSView(frame: frame)
+        bubble.wantsLayer = true
+        bubble.layer?.cornerRadius = 10
+        let outgoing = (j["direction"] as? String) == "send"
+        if outgoing {
+            bubble.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
+        } else {
+            bubble.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            bubble.layer?.borderWidth = 1
+            bubble.layer?.borderColor = NSColor.separatorColor.cgColor
+        }
+
+        if isText(j) {
+            let body = NSTextField(wrappingLabelWithString: j["text"] as? String ?? "")
+            body.frame = NSRect(x: 12, y: 22, width: frame.width - 24, height: frame.height - 32)
+            body.font = NSFont.systemFont(ofSize: 12.5)
+            body.textColor = .labelColor
+            body.maximumNumberOfLines = 0
+            bubble.addSubview(body)
+
+            let meta = NSTextField(labelWithString: metaText(j))
+            meta.frame = NSRect(x: 12, y: 6, width: frame.width - 24, height: 14)
+            meta.font = NSFont.systemFont(ofSize: 9.5)
+            meta.textColor = .tertiaryLabelColor
+            meta.lineBreakMode = .byTruncatingTail
+            bubble.addSubview(meta)
+            return bubble
+        }
+
+        let icon = NSImageView(frame: NSRect(x: 12, y: 30, width: 28, height: 28))
+        icon.image = NSImage(systemSymbolName: "doc.fill", accessibilityDescription: "文件")
+        icon.contentTintColor = outgoing ? .controlAccentColor : .secondaryLabelColor
+        icon.imageScaling = .scaleProportionallyDown
+        bubble.addSubview(icon)
+
+        let name = NSTextField(labelWithString: j["file_name"] as? String ?? "文件")
+        name.frame = NSRect(x: 50, y: 50, width: frame.width - 64, height: 18)
+        name.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        name.lineBreakMode = .byTruncatingMiddle
+        bubble.addSubview(name)
+
+        let detail = NSTextField(labelWithString: detailText(j))
+        detail.frame = NSRect(x: 50, y: 30, width: frame.width - 64, height: 17)
+        detail.font = NSFont.systemFont(ofSize: 10.5)
+        detail.textColor = .secondaryLabelColor
+        detail.lineBreakMode = .byTruncatingTail
+        bubble.addSubview(detail)
+
+        let meta = NSTextField(labelWithString: metaText(j))
+        meta.frame = NSRect(x: 50, y: 11, width: frame.width - 64, height: 16)
+        meta.font = NSFont.systemFont(ofSize: 9.5)
+        meta.textColor = (j["state"] as? String) == "failed" ? .systemRed : .tertiaryLabelColor
+        meta.lineBreakMode = .byTruncatingTail
+        bubble.addSubview(meta)
+
+        return bubble
+    }
+
+    private func detailText(_ j: [String: Any]) -> String {
+        let state = stateLabel(j["state"] as? String ?? "")
+        let done = (j["transferred"] as? NSNumber)?.int64Value ?? 0
+        let total = (j["size"] as? NSNumber)?.int64Value ?? 0
+        if total > 0 {
+            let pct = Int(Double(done) / Double(total) * 100)
+            return "\(state) · \(byteString(done)) / \(byteString(total)) · \(pct)%"
+        }
+        return state
+    }
+
+    private func metaText(_ j: [String: Any]) -> String {
+        let at = (j["updated_at"] as? NSNumber)?.doubleValue ?? 0
+        let df = DateFormatter()
+        df.dateFormat = "MM-dd HH:mm"
+        let time = at > 0 ? df.string(from: Date(timeIntervalSince1970: at)) : ""
+        let outgoing = (j["direction"] as? String) == "send"
+        var parts = [time]
+        if outgoing { parts.append("已发送") }
+        if let err = j["error"] as? String, !err.isEmpty { parts.append(err) }
+        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    // MARK: - NSTableView
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        conversations.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard row < conversations.count else { return nil }
+        let id = NSUserInterfaceItemIdentifier("conversation-cell")
+        var cell = tableView.makeView(withIdentifier: id, owner: self) as? ConversationCell
+        if cell == nil {
+            cell = ConversationCell(frame: NSRect(x: 0, y: 0, width: 204, height: 56))
+            cell?.identifier = id
+        }
+        cell?.configure(conversations[row])
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        let row = conversationTable.selectedRow
+        guard row >= 0, row < conversations.count else { return }
+        if selectedPeerId != conversations[row].id {
+            pendingFile = nil
+            noteField.placeholderString = "输入消息…"
+        }
+        selectedPeerId = conversations[row].id
+        updateHeader()
+        rebuildMessages(force: true)
+    }
+
+    // MARK: - 通用菜单
+
+    @objc private func showGeneralMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+
+        let codeItem = NSMenuItem(title: "本机连接口令：\(localCode)", action: nil, keyEquivalent: "")
+        codeItem.isEnabled = false
+        menu.addItem(codeItem)
+
+        let refresh = NSMenuItem(title: "刷新本机口令", action: #selector(refreshCode), keyEquivalent: "")
+        refresh.target = self
+        menu.addItem(refresh)
+        menu.addItem(.separator())
+
+        let peerName = conversations.first(where: { $0.id == selectedPeerId })?.name
+        let peerCode = selectedPeerId.flatMap { peerCodes[$0] }
+        let peerItem = NSMenuItem(
+            title: peerName == nil ? "对方口令：先选择设备" : "\(peerName!) 的口令：\(peerCode ?? "未设置")",
+            action: nil,
+            keyEquivalent: ""
+        )
+        peerItem.isEnabled = false
+        menu.addItem(peerItem)
+
+        let setPeer = NSMenuItem(title: "输入对方口令…", action: #selector(promptPeerCode), keyEquivalent: "")
+        setPeer.target = self
+        setPeer.isEnabled = selectedPeerId != nil
+        menu.addItem(setPeer)
+        menu.addItem(.separator())
+
+        let dirItem = NSMenuItem(title: "接收文件夹：\(prettyPath(receiveDir))", action: nil, keyEquivalent: "")
+        dirItem.isEnabled = false
+        menu.addItem(dirItem)
+
+        let changeDir = NSMenuItem(title: "更改接收文件夹…", action: #selector(changeReceiveDir), keyEquivalent: "")
+        changeDir.target = self
+        menu.addItem(changeDir)
+
+        let openDir = NSMenuItem(title: "在访达中打开", action: #selector(openReceiveDir), keyEquivalent: "")
+        openDir.target = self
+        menu.addItem(openDir)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func refreshCode() {
+        guard let shell = shellProvider() else { return }
+        _ = da_transfer_refresh_code(shell)
+        refresh()
+    }
+
+    @objc private func promptPeerCode() {
+        guard let id = selectedPeerId,
+              let c = conversations.first(where: { $0.id == id }) else { return }
+        if let code = requestCode(for: id, name: c.name) {
+            peerCodes[id] = code
+        }
+    }
+
+    private func requestCode(for id: String, name: String) -> String? {
+        if let code = peerCodes[id] { return code }
+        let alert = NSAlert()
+        alert.messageText = "输入「\(name)」的连接口令"
+        alert.informativeText = "在对方设备文件传输页左下角「通用设置」中查看 4 位口令。"
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
+        field.placeholderString = "4 位数字"
+        field.alignment = .center
+        alert.accessoryView = field
+        let resp = alert.runModal()
+        guard resp == .alertFirstButtonReturn else { return nil }
+        let code = field.stringValue.trimmingCharacters(in: .whitespaces)
+        guard code.count == 4, code.allSatisfy({ $0.isNumber }) else {
+            alertSheet("口令应为 4 位数字。")
+            return nil
+        }
+        peerCodes[id] = code
+        return code
+    }
+
+    // MARK: - 操作
+
+    @objc private func pickFile() {
+        guard let id = selectedPeerId,
+              let c = conversations.first(where: { $0.id == id }) else { return }
+        guard c.status == "online" || c.status == "busy" else {
+            alertSheet("设备已离线，等它重新出现在列表里再选择文件。")
+            return
+        }
+        let picker = NSOpenPanel()
+        picker.canChooseFiles = true
+        picker.canChooseDirectories = false
+        picker.allowsMultipleSelection = false
+        picker.prompt = "选择"
+        picker.message = "选择要发送的文件"
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        pendingFile = url
+        noteField.placeholderString = "已选择：\(url.lastPathComponent)（可加留言）"
+        noteField.becomeFirstResponder()
+    }
+
+    @objc private func sendAction() {
+        if pendingFile != nil {
+            sendFile()
+        } else {
+            sendText()
+        }
+    }
+
+    @objc private func sendText() {
+        guard let shell = shellProvider() else { return }
+        guard let id = selectedPeerId,
+              let c = conversations.first(where: { $0.id == id }) else { return }
+        let text = noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        guard text.count <= 2000 else {
+            alertSheet("消息最多 2000 字，分几条发吧。")
+            return
+        }
+        guard c.status == "online" || c.status == "busy" else {
+            alertSheet("设备已离线，等它重新出现在列表里再发送。")
+            return
+        }
+        guard let code = requestCode(for: id, name: c.name) else { return }
+
+        let rc = text.withCString { t in
+            id.withCString { pid in
+                code.withCString { cd in
+                    da_transfer_send_text(shell, pid, t, cd, nil)
+                }
+            }
+        }
+        if rc != 0 {
+            alertSheet("发送失败：设备可能已离线，或消息为空。")
+        } else {
+            noteField.stringValue = ""
+        }
+        refresh()
+    }
+
+    @objc private func sendFile() {
+        guard let shell = shellProvider() else { return }
+        guard let id = selectedPeerId,
+              let c = conversations.first(where: { $0.id == id }) else { return }
+        guard c.status == "online" || c.status == "busy" else {
+            alertSheet("设备已离线，等它重新出现在列表里再发送。")
+            return
+        }
+        guard let code = requestCode(for: id, name: c.name) else { return }
+        guard let url = pendingFile else { return }
+
+        let note = noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rc = send(shell: shell, peer: id, path: url.path, code: code, note: note.isEmpty ? nil : note)
+        if rc != 0 {
+            alertSheet("发送失败：设备可能已离线，或文件不可读。")
+        } else {
+            noteField.stringValue = ""
+            pendingFile = nil
+            noteField.placeholderString = "输入消息…"
+        }
+        refresh()
+    }
+
+    private func send(shell: OpaquePointer, peer: String, path: String, code: String, note: String?) -> Int32 {
+        path.withCString { p in
+            peer.withCString { pid in
+                code.withCString { c in
+                    if let note {
+                        return note.withCString { n in da_transfer_send(shell, pid, p, c, n) }
+                    }
+                    return da_transfer_send(shell, pid, p, c, nil)
+                }
+            }
+        }
+    }
+
+    @objc private func changeReceiveDir() {
+        guard let shell = shellProvider() else { return }
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.canCreateDirectories = true
+        picker.allowsMultipleSelection = false
+        picker.prompt = "选择"
+        picker.message = "选择接收文件的文件夹"
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        let rc = url.path.withCString { da_transfer_set_receive_dir(shell, $0) }
+        if rc != 0 {
+            alertSheet("这个文件夹不可写，换一个试试。")
+        }
+        refresh()
+    }
+
+    @objc private func openReceiveDir() {
+        guard !receiveDir.isEmpty else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: receiveDir))
+    }
+
+    private func alertSheet(_ text: String) {
+        let a = NSAlert()
+        a.messageText = "文件传输"
+        a.informativeText = text
+        a.addButton(withTitle: "好")
+        a.runModal()
+    }
+
+    // MARK: - 通知 / 定时
+
+    private func startTimer() {
+        timer?.invalidate()
+        // 页面关掉也继续轮询通知；后台降为 1s，可见时仍为 0.5s。
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.refresh(force: false)
+        }
+    }
+
+    private func deliverNotifications(_ list: [[String: Any]]) {
+        let maxSeq = list.compactMap { ($0["seq"] as? NSNumber)?.uint64Value }.max() ?? 0
+        if !primed {
+            primed = true
+            lastSeq = maxSeq
+            return
+        }
+        for item in list {
+            guard let seq = (item["seq"] as? NSNumber)?.uint64Value, seq > lastSeq else { continue }
+            let n = NSUserNotification()
+            n.title = item["title"] as? String ?? "文件传输"
+            n.informativeText = item["body"] as? String ?? ""
+            NSUserNotificationCenter.default.deliver(n)
+        }
+        lastSeq = max(lastSeq, maxSeq)
+    }
+
+    // MARK: - 文案
+
+    private func statusColor(_ s: String) -> NSColor {
+        switch s {
+        case "queued", "waiting_connection": return .systemGray
+        case "sending", "receiving": return .systemOrange
+        case "received": return .systemGreen
+        case "failed": return .systemRed
+        case "canceled": return .systemGray
+        default: return .systemGray
+        }
+    }
+
+    private func stateLabel(_ s: String) -> String {
+        switch s {
+        case "queued", "waiting_connection": return "未连接"
+        case "sending": return "发送中"
+        case "receiving": return "接收中"
+        case "received": return "已接收"
+        case "failed": return "失败"
+        case "canceled": return "已取消"
+        default: return s
+        }
+    }
+
+    private func platformLabel(_ p: String) -> String {
+        switch p {
+        case "macos": return "Mac"
+        case "windows": return "Windows"
+        case "ios": return "iPhone"
+        case "android": return "Android"
+        default: return p
+        }
+    }
+
+    private func byteString(_ n: Int64) -> String {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f.string(fromByteCount: n)
+    }
+
+    private func prettyPath(_ p: String) -> String {
+        guard !p.isEmpty else { return "未设置" }
+        let home = NSHomeDirectory()
+        return p.hasPrefix(home) ? "~" + p.dropFirst(home.count) : p
+    }
+}

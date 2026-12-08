@@ -103,6 +103,31 @@ pub enum Platform {
     Macos,
     Windows,
     Ios,
+    Android,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Platform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Platform::Macos => "macos",
+            Platform::Windows => "windows",
+            Platform::Ios => "ios",
+            Platform::Android => "android",
+            Platform::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "macos" => Platform::Macos,
+            "windows" => Platform::Windows,
+            "ios" => Platform::Ios,
+            "android" => Platform::Android,
+            _ => Platform::Unknown,
+        }
+    }
 }
 
 /// 能力位：用于协商"对方能预览什么"，不用版本号硬拦。
@@ -115,6 +140,9 @@ impl Caps {
     pub const VOICE: Caps = Caps(1 << 2);
     pub const TEXT: Caps = Caps(1 << 3);
     pub const NOTE: Caps = Caps(1 << 4);
+    pub const MPC: Caps = Caps(1 << 5);
+    pub const WIFI_DIRECT: Caps = Caps(1 << 6);
+    pub const HOTSPOT: Caps = Caps(1 << 7);
 
     pub const fn all() -> Caps {
         Caps(Self::FILE.0 | Self::IMAGE.0 | Self::VOICE.0 | Self::TEXT.0 | Self::NOTE.0)
@@ -132,6 +160,9 @@ impl Caps {
             (Caps::VOICE, "voice"),
             (Caps::TEXT, "text"),
             (Caps::NOTE, "note"),
+            (Caps::MPC, "mpc"),
+            (Caps::WIFI_DIRECT, "wifidirect"),
+            (Caps::HOTSPOT, "hotspot"),
         ] {
             if self.contains(cap) {
                 out.push(name.to_string());
@@ -172,6 +203,119 @@ pub struct PeerInfo {
     /// unix 秒
     pub last_seen: i64,
     pub trusted: bool,
+}
+
+/// 设备列表里的在线状态。`Busy` 不改变在线判定，只影响发送建议。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerStatus {
+    Online,
+    Offline,
+    Busy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    Send,
+    Receive,
+}
+
+/// 任务状态：内部状态，UI 合并成「未连接 / 发送中 / 已接收 / 失败」四态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferState {
+    Queued,
+    WaitingConnection,
+    Sending,
+    Receiving,
+    Received,
+    Failed,
+    Canceled,
+}
+
+impl TransferState {
+    pub fn is_finished(self) -> bool {
+        matches!(
+            self,
+            TransferState::Received | TransferState::Failed | TransferState::Canceled
+        )
+    }
+
+    /// 用户可见的四态文案 key。
+    pub fn label_key(self) -> &'static str {
+        match self {
+            TransferState::Queued | TransferState::WaitingConnection => "transfer.waiting",
+            TransferState::Sending | TransferState::Receiving => "transfer.sending",
+            TransferState::Received => "transfer.received",
+            TransferState::Failed | TransferState::Canceled => "transfer.failed",
+        }
+    }
+}
+
+/// 一条发送/接收任务。id 用 16 字节随机数的 hex，便于 FFI/UI 直接引用。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TransferJob {
+    pub id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub direction: TransferDirection,
+    pub state: TransferState,
+    pub file_name: String,
+    pub size: u64,
+    pub transferred: u64,
+    pub sha256_ok: Option<bool>,
+    pub error: Option<String>,
+    pub note: Option<String>,
+    pub save_path: Option<String>,
+    /// 载荷类型；旧快照缺省按文件处理。
+    #[serde(default)]
+    pub kind: PayloadKind,
+    /// 纯文本消息正文；文件任务为 None。
+    #[serde(default)]
+    pub text: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// 设备列表项（快照 / UI 用，不含密钥材料）。
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PeerView {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub status: PeerStatus,
+    pub trusted: bool,
+    pub last_seen: i64,
+    pub address: Option<String>,
+    pub caps: Vec<String>,
+    /// 用户给设备选的分组；未验证设备为空。
+    #[serde(default)]
+    pub group: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NotifyItem {
+    pub seq: u64,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub at: i64,
+}
+
+/// FFI 一次返回的完整界面状态。
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct TransferSnapshot {
+    pub self_id: String,
+    pub self_name: String,
+    pub code: String,
+    pub running: bool,
+    pub receive_dir: String,
+    pub peers: Vec<PeerView>,
+    pub jobs: Vec<TransferJob>,
+    pub notifications: Vec<NotifyItem>,
+    pub event_seq: u64,
+    pub error: Option<String>,
 }
 
 #[cfg(test)]

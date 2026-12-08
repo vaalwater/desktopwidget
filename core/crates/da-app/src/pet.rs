@@ -307,6 +307,8 @@ pub struct PetSim {
     arrival_idle_left: u32,
     /// idle 演完，头部/身体已锁定朝向球。
     face_ball: bool,
+    /// 全屏舞台模式：松手后不往“窗口上沿”掉，保留用户拖到的位置。
+    stage_mode: bool,
     /// 指针是否停在宠物身上（悬停交互）。
     hover: bool,
     /// 悬停交互两段动作之间的停顿剩余时长。
@@ -394,6 +396,7 @@ impl PetSim {
             ball_crw_rel_angle: 0.0,
             arrival_idle_left: 0,
             face_ball: false,
+            stage_mode: false,
             hover: false,
             hover_gap: 0.0,
             dock_left: 0.0,
@@ -549,6 +552,44 @@ impl PetSim {
     pub fn enabled(&self) -> bool {
         self.enabled
     }
+
+    /// 舞台宠物跑完一轮回到球里/透明时，需要重新放回舞台继续随机走动。
+    pub fn stage_needs_roam(&self) -> bool {
+        if !self.stage_mode {
+            return false;
+        }
+        if !self.state.is_desk() || self.pet_alpha < 0.05 {
+            return true;
+        }
+        // 拖到没有“屋顶”的位置后 start_roam 可能连续失败进入长冷却，舞台直接重置回屋顶。
+        self.state == PetState::Free && self.roam_cool > 1.0
+    }
+    /// iOS 全屏舞台：不走球内停留，直接放到屏幕下方的一条“屋顶”上，
+    /// 之后沿用桌面版同一套 CRW / 随机动作状态机。
+    pub fn force_stage_roam(&mut self) -> bool {
+        self.stage_mode = true;
+        if self.start_roam() {
+            // 正常流程里是 Entering 阶段把 alpha 推到 1；舞台直接进 Roaming，
+            // 这里补上，否则 AI 在走但完全透明。
+            self.pet_alpha = 1.0;
+            self.ball_alpha = 0.0;
+            return true;
+        }
+        let Some(rect) = self.cands.first().copied() else {
+            return false;
+        };
+        self.roam_rect = Some(rect);
+        self.desk_pos = (rect.mid_x(), rect.top());
+        self.state = PetState::Roaming;
+        self.state_t = 0.0;
+        self.pet_alpha = 1.0;
+        self.ball_alpha = 0.0;
+        self.arrival_idle_left = 0;
+        self.face_ball = false;
+        self.start_action(PetAction::Idle);
+        true
+    }
+
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
         if !on {
@@ -895,6 +936,24 @@ impl PetSim {
         self.squash = 1.03;
     }
 
+    /// 舞台拖动松手：拖动过程中 `follow_desk` 已经把位置放在指针处，
+    /// 这里直接收尾，不再叠加一次 grab_off 造成跳动。
+    pub fn end_stage_drag(&mut self) {
+        if self.state != PetState::DragFree {
+            return;
+        }
+        self.state = PetState::Free;
+        self.state_t = 0.0;
+        self.squash = 0.88;
+        self.grab_off = (0.0, 0.0);
+        self.desk_vel = (0.0, 0.0);
+        self.pre_act_left = 0.0;
+        self.roam_idle = self.rng.range(2.0, 5.0);
+        self.drop_left = 0.0;
+        self.action = PetAction::Idle;
+        self.act_left = 0.0;
+    }
+
     /// 松手。落在球内 → 吸附回家；否则落地并排下一次漫游。
     pub fn end_desk_drag(&mut self, x: f32, y: f32) {
         if self.state != PetState::DragFree {
@@ -914,6 +973,14 @@ impl PetSim {
         self.grab_off = (0.0, 0.0);
         self.pre_act_left = 0.0;
         self.roam_idle = self.rng.range(2.0, 5.0);
+        if self.stage_mode {
+            // 舞台没有真实窗口：停在用户拖到的位置，之后从这里继续随机走动。
+            self.drop_left = 0.0;
+            self.desk_vel = (0.0, 0.0);
+            self.action = PetAction::Idle;
+            self.act_left = 0.0;
+            return;
+        }
         // 松手后先往最近一扇窗的上沿掉下去（用户口径：落在窗口上沿，不是悬在半空）
         self.begin_drop();
     }
@@ -981,6 +1048,32 @@ impl PetSim {
                 PetAction::Hop
             };
             self.start_action(next);
+        }
+    }
+
+    /// 舞台/桌面直达形象被点一下：从悬停动作池里随机挑一个，立刻演。
+    /// 和球内 `click` 的 Hop/Spin 交替区分开，这里更“随机”。
+    pub fn poke(&mut self) {
+        if !self.state.is_desk() || self.pet_alpha < 0.05 {
+            return;
+        }
+        const POOL: [PetAction; 6] = [
+            PetAction::Hop,
+            PetAction::Graze,
+            PetAction::Spin,
+            PetAction::Bite,
+            PetAction::Hiss,
+            PetAction::Pace,
+        ];
+        let mut pick = POOL[self.rng.below(POOL.len())];
+        if pick == self.last_action && POOL.len() > 1 {
+            pick = POOL[(self.rng.below(POOL.len()) + 1) % POOL.len()];
+        }
+        self.reaction_left = 0.6;
+        self.start_action(pick);
+        // 漫游段每帧会把动作改回 Walk；点一下时先原地停住，把随机动作演完。
+        if self.state == PetState::Roaming {
+            self.roam_pause = self.act_dur.max(1.0);
         }
     }
 

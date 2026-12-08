@@ -272,6 +272,10 @@ engine
 
 完整对比（LocalSend 类 vs Wi-Fi Direct、BLE 边界、5G 打洞成功率、待真机验证项）见 [`docs/文件互传-传输链路选型调研.md`](docs/文件互传-传输链路选型调研.md)。
 
+**第一版实现（macOS，2026-12-07）**：已落地 UDP 47200 发现 + TCP 分块传输 + SHA-256 校验 + 4 位连接口令 + 待发队列 + 收发通知，右键菜单「文件传输…」进入 IM 形态页面（左侧设备会话、右侧文件/文本气泡、消息前彩色状态方块、底部「选择文件 + 输入 + 发送」、左下角「通用设置」管理口令与自定义接收文件夹）；纯文本消息随信封传输、不落盘；Noise IK、断点续传、热点/BLE、Windows/Android 尚未实现，边界见 `DESIGN.md §8.9`。
+
+**iOS 互传壳（2026-12-07）**：新增 `shells/ios` SwiftUI 工程与 `DaTransferSession` 无渲染 FFI（ABI v11）。已实现 UDP 发现、口令验证后添加设备、设备分组/删除、在线心跳、IM 会话、文本/文件/照片收发、照片编辑、图片全屏浏览、彩色状态方块、今日收发汇总、QuickLook 收件箱、本机口令与 `Documents/Received`；添加设备后口令存 Keychain，发送不再重复输入，口令失效时重新弹窗，失败消息手动重发。Rust 只编 `net`，包内不带 wgpu。构建 `core/build-ios.sh` 生成 device + arm64 simulator 的 xcframework。分享扩展、后台补发、语音入口尚未实现，详见 `shells/ios/README.md`。
+
 ---
 
 ## 9. iOS 端（v1：只做互传）
