@@ -35,6 +35,7 @@ struct ChatView: View {
     @State private var codeRequest: CodeRequest?
     @State private var preview: URL?
     @State private var imagePreview: URL?
+    @State private var fileTools: FileToolsRequest?
     @State private var retryingJob: TransferJob?
     @State private var handledFailedJobs: Set<String> = []
     @State private var errorMessage: String?
@@ -169,6 +170,9 @@ struct ChatView: View {
             QuickLookView(url: url)
                 .ignoresSafeArea()
         }
+        .sheet(item: $fileTools) { request in
+            FileToolsSheet(url: request.url)
+        }
         .fullScreenCover(item: $imagePreview) { url in
             ImagePreviewView(url: url)
         }
@@ -242,6 +246,17 @@ struct ChatView: View {
                             onRetry: { retry(job) },
                             onFavorite: { store.setFavorite(job, !job.favorite) }
                         )
+                        .contextMenu {
+                            if !job.isText, !job.isImage, job.isDone,
+                               let url = store.localURL(for: job),
+                               FileToolsSheet.supports(url) {
+                                Button {
+                                    fileTools = FileToolsRequest(url: url)
+                                } label: {
+                                    Label("文件工具…", systemImage: "wrench.and.screwdriver")
+                                }
+                            }
+                        }
                     }
 
                     Color.clear.frame(height: 1).id("bottom")

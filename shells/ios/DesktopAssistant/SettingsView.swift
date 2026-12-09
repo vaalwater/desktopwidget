@@ -15,7 +15,22 @@ struct SettingsView: View {
     @State private var cacheHint = ""
     @State private var pruneHint = ""
     @State private var pruneConfirmDays: Int?
-    @State private var perfMode = PerfMode.isOn
+    @State private var powerMode = PowerMode.current
+
+    /// 三档各自的说明，切档时正文跟着变。
+    private var powerModeHint: String {
+        switch powerMode {
+        case .smooth:
+            return "当前：高画质。动画 30fps，宠物出场，云层与粒子完整；本机发热时仍会自动降档。"
+        case .auto:
+            let on = ProcessInfo.processInfo.isLowPowerModeEnabled
+            return on
+                ? "当前：手机已开低电量模式，仔坞也跟着省电（关宠物、15fps、暂停后台同步）。"
+                : "当前：跟随系统。手机开低电量模式时自动省电，关掉后恢复高画质。"
+        case .saver:
+            return "当前：省电。关宠物、15fps、暂停后台同步；退出该档位后恢复。"
+        }
+    }
 
     /// 字节数转成人看的单位，缓存大小用。
     private static func byteText(_ bytes: UInt64) -> String {
@@ -238,29 +253,31 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle(isOn: Binding(
-                        get: { perfMode },
-                        set: { on in
-                            perfMode = on
-                            PerfMode.set(on)
+                    Picker("省电档位", selection: Binding(
+                        get: { powerMode },
+                        set: { mode in
+                            powerMode = mode
+                            PowerMode.set(mode)
                         }
                     )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("省电模式")
-                            Text("关闭宠物、帧率降到 15fps，更省电。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("流畅").tag(PowerMode.smooth)
+                        Text("自动").tag(PowerMode.auto)
+                        Text("省电").tag(PowerMode.saver)
                     }
+                    .pickerStyle(.segmented)
+                    Text(powerModeHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } header: {
                     Text("省电设置")
                 } footer: {
-                    Text("打开后环境页的宠物不再出场，动画降到 15fps，云层与粒子改用省电档；消息、文件传输和其它页面不受影响。")
+                    Text("流畅：始终高画质；自动：手机上开低电量模式就跟着省电，关掉自动恢复；省电：不管手机状态一律省电（关宠物、15fps、暂停后台同步）。")
                 }
                 .id("power")
 
                 Section {
                     LabeledContent("传输状态", value: store.snapshot.running ? "运行中" : "未启动")
+                        .id("diag")
                     if let error = store.lastError {
                         Text(error)
                             .font(.caption)
@@ -301,10 +318,11 @@ struct SettingsView: View {
             }
             .onAppear {
                 #if DEBUG
-                // 布局回归：`DA_IOS_SETTINGS_SCROLL=power` 直接把设置页滚到省电分区。
-                if ProcessInfo.processInfo.environment["DA_IOS_SETTINGS_SCROLL"] == "power" {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                        withAnimation { proxy.scrollTo("power", anchor: .bottom) }
+                // 布局回归：`DA_IOS_SETTINGS_SCROLL=power|diag` 把设置页滚到对应分区。
+                if let target = ProcessInfo.processInfo.environment["DA_IOS_SETTINGS_SCROLL"],
+                   target == "power" || target == "diag" {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                        withAnimation { proxy.scrollTo(target, anchor: .bottom) }
                     }
                 }
                 #endif

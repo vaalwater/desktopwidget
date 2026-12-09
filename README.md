@@ -10,6 +10,7 @@
 | 本文（README） | 做什么、为什么这么选、边界在哪 | 决策 / 评审 |
 | [DESIGN.md](DESIGN.md) | 具体怎么实现：数据结构、接口、协议帧、状态机、错误码、测试 | 实现 |
 | [PLAN.md](PLAN.md) | 什么时候做、做到什么算过、风险与止损 | 排期 / 验收 |
+| [docs/消息操作与文档处理-方案.md](docs/消息操作与文档处理-方案.md) | 收到消息的右键菜单、PDF 拆分、DOCX 转 PDF、ZIP 解压与简单打印口径 | 实现 / 验收 |
 
 **文档状态约定**：本文与 `DESIGN.md` 描述的是**目标态**；当前实现状态以 [`core/README.md`](core/README.md) 为准（P0：`da-types/da-world/da-app/da-demo` 可用，`da-ffi` 已有 C ABI 且 `shells/macos` 壳已接；P2：`da-audio` 已接 miniaudio 并落地雨/风/水三张程序化环境床，`da-net` 仍为骨架）。凡目标态与当前代码不一致处，以 `core/README.md` 和代码为当前事实来源。
 
@@ -274,11 +275,15 @@ engine
 
 **第一版实现（macOS，2026-12-07）**：已落地 UDP 47200 发现 + TCP 分块传输 + SHA-256 校验 + 4 位连接口令 + 待发队列 + 收发通知，右键菜单「文件传输…」进入 IM 形态页面（左侧设备会话、右侧文件/文本气泡、消息前彩色状态方块、底部「选择文件 + 输入 + 发送」、左下角「通用设置」管理口令与自定义接收文件夹）；纯文本消息随信封传输、不落盘；Noise IK、断点续传、热点/BLE、Windows/Android 尚未实现，边界见 `DESIGN.md §8.9`。
 
-**iOS 互传壳（2026-12-07）**：新增 `shells/ios` SwiftUI 工程与 `DaTransferSession` 无渲染 FFI（ABI v11）。已实现 UDP 发现、口令验证后添加设备、设备分组/删除、在线心跳、IM 会话、文本/文件/照片收发、照片编辑、图片全屏浏览、彩色状态方块、今日收发汇总、QuickLook 收件箱、本机口令与 `Documents/Received`；添加设备后口令存 Keychain，发送不再重复输入，口令失效时重新弹窗，失败消息手动重发。Rust 只编 `net`，包内不带 wgpu。构建 `core/build-ios.sh` 生成 device + arm64 simulator 的 xcframework。分享扩展、后台补发、语音入口尚未实现，详见 `shells/ios/README.md`。
+**iOS 壳（2026-12-07 起，12-09 扩到四 Tab）**：`shells/ios` SwiftUI 工程，`DaTransferSession` / `DaShell` FFI（ABI v11）。互传侧已实现 UDP 发现、口令验证后添加设备、设备分组/删除、在线心跳、IM 会话、文本/文件/照片收发、照片编辑、图片全屏浏览、彩色状态方块、今日收发汇总、QuickLook 收件箱、本机口令与 `Documents/Received`，口令存 Keychain；环境侧已实现六景 + 场景内宠物 + 环境音 + Jamendo 音乐 + 天气 / 5km 云图；文件侧新增「文件工具」（PDF 拆分、docx/doc/rtf/txt 转 A4 PDF、ZIP 解压），Jamendo Key 由 UserDefaults 迁移到 Keychain。构建 `core/build-ios.sh` 生成 device + arm64 simulator 的 xcframework（`--features render,audio`，包内带 wgpu/Metal）。分享扩展、后台补发、语音入口尚未实现，详见 `shells/ios/README.md`。
 
 ---
 
-## 9. iOS 端（v1：只做互传）
+## 9. iOS 端
+
+> **现状（2026-12-09，以代码为准）**：实际实现已超出本节最早的 v1 口径。`shells/ios` 现在是四 Tab：环境（六景 + 场景内宠物 + 环境音 + Jamendo + 天气 / 云图）、网邻（发现、口令、IM 收发）、文件（收件箱 + 文件工具）、设置。构建链编 `render,audio` 两个 feature，iOS 包内带 wgpu/Metal，不再只是「不链 render 的互传壳」。细节见 [`shells/ios/README.md`](shells/ios/README.md)。
+
+下面保留的 v1 设计（分享扩展、离线补发、语音入口、小组件）仍属未实现部分。
 
 v1 的 iOS 不追"移动分身"，只解决一件事：**在 iPhone 上收发文件、图片、语音、文本，并能附备注**。小组件、Live Activity、遥控全部后置到 v2。
 
@@ -292,9 +297,9 @@ v1 的 iOS 不追"移动分身"，只解决一件事：**在 iPhone 上收发文
 | 存储 | App 的 Documents（`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace`），Files 里可见 |
 | 备注 | 发送前一个 200 字输入框，可跳过 |
 
-### 9.2 只链 net，不链渲染
+### 9.2 按 feature 裁剪
 
-iOS 端不跑 wgpu。`core` 按 feature 裁剪，iOS 只编 `net` + `ffi`，xcframework 体积与构建复杂度都大幅下降；P0 的构建链验证目标就是"Rust 网络层在真机跑通"，不要求三端共享渲染。
+iOS 端早期只链 `net` + `ffi`，不跑 wgpu；现在为了环境页的六景与宠物，构建改为 `--no-default-features --features render,audio`，同一套 `da-ffi` 同时服务 macOS 与 iOS。`core/build-ios.sh` 处理了 miniaudio 的 ObjC 与 bindgen 模拟器三元组两个坑。
 
 ### 9.3 硬约束（不变）
 

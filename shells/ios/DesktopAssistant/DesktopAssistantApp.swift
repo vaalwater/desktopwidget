@@ -21,6 +21,8 @@ struct DesktopAssistantApp: App {
                 .tint(Color(red: 0.16, green: 0.58, blue: 0.40))
         }
         .onChange(of: scenePhase) { _, phase in
+            // 后台/锁屏：场景停刷、轮询停摆；回来再恢复。
+            EnvEngine.shared.setAppActive(phase == .active)
             if phase == .active {
                 store.announce()
                 store.refresh()

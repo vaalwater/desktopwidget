@@ -87,6 +87,8 @@ struct RootView: View {
         }
         .onChange(of: tab) {
             env.setTabActive(tab == .environment)
+            // 省电档关了自动同步，进消息/文件页时补刷一次，免得看到的是旧数据。
+            if tab != .environment { store.refresh() }
         }
         .onChange(of: showAudioSettings) { _, open in
             env.setOverlay("audio-settings", active: open)
@@ -1049,6 +1051,7 @@ enum FileSortKind: String, CaseIterable, Identifiable {
 struct InboxView: View {
     @EnvironmentObject private var store: TransferStore
     @State private var preview: URL?
+    @State private var fileTools: FileToolsRequest?
     @State private var sort: FileSortKind = .time
 
     private var jobs: [TransferJob] {
@@ -1160,6 +1163,15 @@ struct InboxView: View {
                         .padding(.vertical, 3)
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        if let url = store.localURL(for: job), FileToolsSheet.supports(url) {
+                            Button {
+                                fileTools = FileToolsRequest(url: url)
+                            } label: {
+                                Label("文件工具…", systemImage: "wrench.and.screwdriver")
+                            }
+                        }
+                    }
                     .listRowBackground(Color.white.opacity(0.10))
                 }
                 .listStyle(.insetGrouped)
@@ -1174,6 +1186,9 @@ struct InboxView: View {
                 QuickLookView(url: url)
                     .ignoresSafeArea()
             }
+        }
+        .sheet(item: $fileTools) { request in
+            FileToolsSheet(url: request.url)
         }
     }
 }

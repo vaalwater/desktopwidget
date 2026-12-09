@@ -24,6 +24,9 @@
 		100000000000000000000013 /* CloudMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000013 /* CloudMapView.swift */; };
 		100000000000000000000014 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000014 /* Assets.xcassets */; };
 		100000000000000000000015 /* ambience in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000015 /* ambience */; };
+		100000000000000000000016 /* DocumentTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000016 /* DocumentTools.swift */; };
+		100000000000000000000017 /* ZipArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000017 /* ZipArchive.swift */; };
+		100000000000000000000018 /* FileTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000018 /* FileTools.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -47,6 +50,9 @@
 		200000000000000000000013 /* CloudMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudMapView.swift; sourceTree = "<group>"; };
 		200000000000000000000014 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		200000000000000000000015 /* ambience */ = {isa = PBXFileReference; lastKnownFileType = folder; path = ambience; sourceTree = "<group>"; };
+		200000000000000000000016 /* DocumentTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/DocumentTools.swift; sourceTree = "<group>"; };
+		200000000000000000000017 /* ZipArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/ZipArchive.swift; sourceTree = "<group>"; };
+		200000000000000000000018 /* FileTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/FileTools.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -91,6 +97,9 @@
 				200000000000000000000013 /* CloudMapView.swift */,
 				200000000000000000000011 /* SceneShellView.swift */,
 				200000000000000000000010 /* EnvEngine.swift */,
+				200000000000000000000016 /* DocumentTools.swift */,
+				200000000000000000000017 /* ZipArchive.swift */,
+				200000000000000000000018 /* FileTools.swift */,
 			);
 			path = DesktopAssistant;
 			sourceTree = "<group>";
@@ -195,6 +204,9 @@
 				100000000000000000000013 /* CloudMapView.swift in Sources */,
 				100000000000000000000011 /* SceneShellView.swift in Sources */,
 				100000000000000000000010 /* EnvEngine.swift in Sources */,
+				100000000000000000000016 /* DocumentTools.swift in Sources */,
+				100000000000000000000017 /* ZipArchive.swift in Sources */,
+				100000000000000000000018 /* FileTools.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

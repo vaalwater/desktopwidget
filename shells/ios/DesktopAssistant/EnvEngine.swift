@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import MediaPlayer
+import Security
 import UIKit
 
 /// 环境页的「大脑」：持有 C 侧 DaShell，把天气、环境音效和 Jamendo 音乐接到 SwiftUI。
@@ -68,12 +69,22 @@ final class EnvEngine: ObservableObject {
     /// 环境页在前台、且没有弹层时才驱动渲染；切 tab / 开 sheet 都冻结场景。
     private var tabActive = true
     private var overlays = Set<String>()
+    /// App 是否在前台。锁屏/切到别的 App 时即使还活着（比如在放音乐），
+    /// 场景也没必要继续刷帧。
+    private var appActive = true
     var onSceneActiveChange: ((Bool) -> Void)?
-    var sceneActive: Bool { tabActive && overlays.isEmpty }
+    var sceneActive: Bool { tabActive && overlays.isEmpty && appActive }
 
     func setTabActive(_ active: Bool) {
         guard tabActive != active else { return }
         tabActive = active
+        notifySceneActive()
+    }
+
+    /// 前台/后台切换：后台就冻结场景 + 停掉音乐状态轮询。
+    func setAppActive(_ active: Bool) {
+        guard appActive != active else { return }
+        appActive = active
         notifySceneActive()
     }
 
@@ -111,7 +122,12 @@ final class EnvEngine: ObservableObject {
         } else {
             isMuted = defaults.bool(forKey: "daMuted")
         }
-        let savedKey = (defaults.string(forKey: "daJamendoClientID") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // 旧版本把 Jamendo Key 存在 UserDefaults 明文里，迁移到 Keychain 后清掉。
+        if let legacy = defaults.string(forKey: "daJamendoClientID"), !legacy.isEmpty {
+            JamendoKeyStore.set(legacy)
+            defaults.removeObject(forKey: "daJamendoClientID")
+        }
+        let savedKey = (JamendoKeyStore.read() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let builtInKey = Self.builtInJamendoKey()
         let activeKey = savedKey.isEmpty ? builtInKey : savedKey
         // 只要实际用的是桌面版内置 Key，就计入 10 次试用；填了不同 Key 才解除限制。
@@ -348,13 +364,18 @@ final class EnvEngine: ObservableObject {
 
     // MARK: - 音乐组件
 
-    /// 设置页保存 Jamendo Client ID：写 UserDefaults + 环境变量，并热更新 C 侧客户端。
+    /// 设置页保存 Jamendo Client ID：写 Keychain + 环境变量，并热更新 C 侧客户端。
     /// 留空则回到内置试听 Key；填自己的 Key 后不再计试用次数。
     func setJamendoClientID(_ raw: String) {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let builtInKey = Self.builtInJamendoKey()
         let activeKey = key.isEmpty ? builtInKey : key
-        UserDefaults.standard.set(key, forKey: "daJamendoClientID")
+        if key.isEmpty {
+            JamendoKeyStore.remove()
+        } else {
+            JamendoKeyStore.set(key)
+        }
+        UserDefaults.standard.removeObject(forKey: "daJamendoClientID")
         // 只要配置项非空，就当作自带 Key：不再计试用次数，即使填的是内置 Key。
         usingTrialKey = !builtInKey.isEmpty && key.isEmpty
         musicConfigured = !activeKey.isEmpty
@@ -533,7 +554,8 @@ final class EnvEngine: ObservableObject {
     }
 
     private func poll() {
-        guard let shell else { return }
+        // 后台/锁屏期间不查音乐状态（轮询 timer 仍在，直接返回省 CPU）。
+        guard appActive, let shell else { return }
         let state = da_music_state(shell)
         let playing = da_music_playing(shell)
         // @Published 即使赋同值也会触发整棵 SwiftUI 树重算；轮询先比较再写。
@@ -954,4 +976,48 @@ func musicLog(_ message: String) {
     guard ProcessInfo.processInfo.environment["DA_IOS_MUSIC_LOG"] == "1" else { return }
     NSLog("DAIOS %@", message)
     #endif
+}
+
+/// Jamendo Client ID 存 Keychain（与 PeerCodeStore 同一套写法），不落 UserDefaults 明文。
+enum JamendoKeyStore {
+    private static let service = "com.rongweiwei.docklet.jamendo"
+    private static let account = "client-id"
+
+    private static var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    static func read() -> String? {
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let text = String(data: data, encoding: .utf8),
+              !text.isEmpty else { return nil }
+        return text
+    }
+
+    static func set(_ value: String) {
+        let data = Data(value.utf8)
+        let status = SecItemUpdate(
+            query as CFDictionary,
+            [kSecValueData as String: data] as CFDictionary
+        )
+        if status == errSecItemNotFound {
+            var q = query
+            q[kSecValueData as String] = data
+            q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            _ = SecItemAdd(q as CFDictionary, nil)
+        }
+    }
+
+    static func remove() {
+        _ = SecItemDelete(query as CFDictionary)
+    }
 }

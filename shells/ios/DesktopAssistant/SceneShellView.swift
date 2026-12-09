@@ -71,12 +71,15 @@ struct SceneShellView: UIViewRepresentable {
         private var shell: OpaquePointer?
         private var link: CADisplayLink?
         private var lastTimestamp: CFTimeInterval = 0
-        /// 期望帧率：平时 30，点/拖宠物时短暂 60。
+        /// 期望帧率：平时 30，点/拖宠物时短暂 60，静止一会儿落到 20。
         private var desiredFps: Float = 30
+        /// 静止档：云层/宠物待机动作在 20fps 下看不出来，但省一大截。
+        private let idleFps: Float = 20
+        private var lastInteraction = Date()
         /// 热节流或低电量：整机已经在省电，场景也要跟着降。
         private var constrained = false
-        /// 性能优先：整机不算吃紧，但用户主动要求省电时也走同一条降级路径。
-        private var perfMode = PerfMode.isOn
+        /// 省电档是否生效（省电档恒真；自动档跟随系统低电量模式）。
+        private var saverMode = PowerMode.saverActive
         /// 严重热节流（.critical）：压到 20fps，普通节流 24。
         private var critical = false
         private var powerObservers: [NSObjectProtocol] = []
@@ -93,6 +96,7 @@ struct SceneShellView: UIViewRepresentable {
                 let (x, y) = self.petPoint(point, in: view)
                 guard y >= 0, da_pet_hit(shell, x, y) != 0 else { return }
                 da_pet_poke(shell)
+                self.lastInteraction = Date()
                 // 点击后的随机动作需要看清，短暂升到 60fps，落回时再降。
                 self.setFps(60)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
@@ -105,9 +109,11 @@ struct SceneShellView: UIViewRepresentable {
                 let (x, y) = self.petPoint(point, in: view)
                 switch state {
                 case .began:
+                    self.lastInteraction = Date()
                     self.draggingPet = da_pet_begin_drag(shell, x, y) != 0
                     if self.draggingPet { self.setFps(60) }
                 case .changed:
+                    self.lastInteraction = Date()
                     if self.draggingPet { da_pet_drag(shell, x, y) }
                 case .ended:
                     if self.draggingPet { da_pet_end_drag(shell, x, y, 0) }
@@ -153,24 +159,27 @@ struct SceneShellView: UIViewRepresentable {
             watchPowerState()
             powerObservers.append(
                 NotificationCenter.default.addObserver(
-                    forName: PerfMode.didChange, object: nil, queue: .main
-                ) { [weak self] _ in self?.applyPerfMode() }
+                    forName: PowerMode.didChange, object: nil, queue: .main
+                ) { [weak self] _ in self?.applyPowerMode() }
             )
-            if perfMode { applyPerfModeToCore() }
+            if saverMode { applyPowerModeToCore() }
         }
 
-        /// 拨动「性能优先」：立即改帧率、shader 档位和宠物，不用重启 App。
-        private func applyPerfMode() {
-            perfMode = PerfMode.isOn
-            applyPerfModeToCore()
+        /// 切换档位：立即改帧率、shader 档位和宠物，不用重启 App。
+        private func applyPowerMode() {
+            let before = saverMode
+            saverMode = PowerMode.saverActive
+            applyPowerModeToCore()
             refreshPowerState()
-            NSLog("DAIOS 性能优先 %@", perfMode ? "开" : "关")
+            if before != saverMode {
+                NSLog("DAIOS 省电档 %@（档位=%d）", saverMode ? "开" : "关", PowerMode.current.rawValue)
+            }
         }
 
-        private func applyPerfModeToCore() {
+        private func applyPowerModeToCore() {
             guard let shell else { return }
             // 宠物藏在 core 里画，只有 da_pet_hide/show 能真正让它停渲染。
-            if perfMode { da_pet_hide(shell) } else { da_pet_show(shell) }
+            if saverMode { da_pet_hide(shell) } else { da_pet_show(shell) }
         }
 
         /// 热节流 / 低电量联动：系统已经在省电时，场景降帧 + 让 shader 走省电档
@@ -194,12 +203,16 @@ struct SceneShellView: UIViewRepresentable {
         }
 
         private func refreshPowerState() {
+            // 自动档：系统低电量模式变了，省电档要不要跟着变，在这里统一重算。
+            saverMode = PowerMode.saverActive
             let info = ProcessInfo.processInfo
             let nowCritical = info.thermalState == .critical
-            var nowConstrained = info.isLowPowerModeEnabled
+            // 流畅档下不跟随系统低电量模式；自动档靠 saverMode 已经把低电量折进去了。
+            let followsSystem = PowerMode.current != .smooth
+            var nowConstrained = saverMode
+                || (followsSystem && info.isLowPowerModeEnabled)
                 || info.thermalState == .serious
                 || nowCritical
-                || perfMode
             #if DEBUG
             // 模拟器上没法真的让手机发烫，留个强制开关做视觉回归（对应 macOS 的 DA_LOWPOWER）。
             if let forced = ProcessInfo.processInfo.environment["DA_IOS_LOWPOWER"] {
@@ -222,7 +235,7 @@ struct SceneShellView: UIViewRepresentable {
         private func applyFrameRate() {
             // 性能优先：压到 15fps；热节流继续叠加（取更严的那一档）。
             let perfCap: Float = 15
-            let cap: Float = perfMode ? perfCap : (constrained ? (critical ? 20 : 24) : 60)
+            let cap: Float = saverMode ? perfCap : (constrained ? (critical ? 20 : 24) : 60)
             let preferred = min(desiredFps, cap)
             link?.preferredFrameRateRange = CAFrameRateRange(
                 minimum: 15, maximum: 60, preferred: min(max(preferred, 15), 60)
@@ -260,6 +273,11 @@ struct SceneShellView: UIViewRepresentable {
                 lastTimestamp = 0
                 return
             }
+            // 4 秒没碰过场景就落回静止档；一动（tap/拖）马上回 30。
+            if !draggingPet, desiredFps > idleFps, Date().timeIntervalSince(lastInteraction) > 4,
+               !saverMode {
+                setFps(idleFps)
+            }
             let dt: Double
             if lastTimestamp == 0 {
                 dt = 1.0 / 60.0
@@ -283,22 +301,44 @@ struct SceneShellView: UIViewRepresentable {
 
 /// 通用设置里的「性能优先」：关宠物、帧率降到 15fps、shader 走省电档。
 /// 和 macOS 用同一个 UserDefaults 键，默认关闭。
-enum PerfMode {
-    static let key = "da.perfMode"
-    static let didChange = Notification.Name("da.perfModeChanged")
+enum PowerMode: Int, CaseIterable {
+    case smooth = 0   // 流畅：不看系统低电量模式，始终高画质
+    case auto = 1     // 自动：跟随系统低电量模式（开则省电，关则流畅）
+    case saver = 2    // 省电：不管手机状态，一律省电
 
-    static var isOn: Bool {
+    static let key = "da.powerMode"
+    static let didChange = Notification.Name("da.powerModeChanged")
+
+    static var current: PowerMode {
         #if DEBUG
-        // 模拟器上没法点开关时用来做回归：`DA_IOS_PERF=1|0`。
+        // 模拟器上没法点开关：`DA_IOS_POWER=0|1|2`（旧的 `DA_IOS_PERF=1` 仍当省电档）。
+        if let forced = ProcessInfo.processInfo.environment["DA_IOS_POWER"],
+           let value = Int(forced), let mode = PowerMode(rawValue: value) {
+            return mode
+        }
         if let forced = ProcessInfo.processInfo.environment["DA_IOS_PERF"] {
-            return forced == "1"
+            return forced == "1" ? .saver : .smooth
         }
         #endif
-        return UserDefaults.standard.bool(forKey: key)
+        // 老版本只有一个开关：没设过新键就按老值迁移（开→省电，关→自动）。
+        if UserDefaults.standard.object(forKey: key) == nil {
+            let old = UserDefaults.standard.bool(forKey: "da.perfMode")
+            return old ? .saver : .auto
+        }
+        return PowerMode(rawValue: UserDefaults.standard.integer(forKey: key)) ?? .auto
     }
 
-    static func set(_ on: Bool) {
-        UserDefaults.standard.set(on, forKey: key)
+    static func set(_ mode: PowerMode) {
+        UserDefaults.standard.set(mode.rawValue, forKey: key)
         NotificationCenter.default.post(name: didChange, object: nil)
+    }
+
+    /// 此刻是不是真的在省电档：省电档永远算，自动档看系统低电量模式，流畅档不算。
+    static var saverActive: Bool {
+        switch current {
+        case .saver: return true
+        case .smooth: return false
+        case .auto: return ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
     }
 }

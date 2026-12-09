@@ -1,7 +1,7 @@
-# 桌面小助理 · iOS 互传壳
+# 桌面小助理 · iOS 壳
 
-只做局域网互传：附近设备、IM 式会话、文件 / 文本收发、收件箱。
-不包含 macOS 的球体渲染、背景音和宠物。
+四 Tab：环境（六景 + 场景内宠物 + 环境音 + Jamendo + 天气 / 云图）、网邻（局域网发现与 IM 收发）、文件（收件箱 + 文件工具）、设置。
+环境页的渲染与音频都走共享 Rust core（`da-ffi` 的 `render,audio` feature），不重写一套。
 
 ## 构建
 
@@ -27,6 +27,9 @@ xcodebuild -project shells/ios/DesktopAssistant.xcodeproj \
 | `DesktopAssistant/RootView.swift` | 「附近 / 收件箱」两个 Tab、设备列表、收件箱 |
 | `DesktopAssistant/ChatView.swift` | 会话页：文本 / 文件气泡、状态方块、选择文件 + 发送 |
 | `DesktopAssistant/SettingsView.swift` | 本机口令、设备名、接收目录、诊断 |
+| `DesktopAssistant/FileActions/DocumentTools.swift` | PDF 拆分、docx/doc/rtf/txt → A4 PDF、ZIP 解包 |
+| `DesktopAssistant/FileActions/ZipArchive.swift` | 只读 ZIP 解包（stored / deflate，拒绝路径穿越与符号链接） |
+| `DesktopAssistant/FileActions/FileTools.swift` | 「文件工具」面板，挂在消息气泡 / 收件箱右键菜单上 |
 | `Frameworks/DaFFI.xcframework` | 由 `core/build-ios.sh` 生成，不进 git |
 
 ## 与 macOS 的差异

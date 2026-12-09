@@ -56,6 +56,7 @@ final class TransferStore: ObservableObject {
 
     private var session: OpaquePointer?
     private var timer: Timer?
+    private var powerObserver: NSObjectProtocol?
     private var lastEventSeq: UInt64 = 0
     private var peerCodes: [String: String] = [:]
 
@@ -90,13 +91,28 @@ final class TransferStore: ObservableObject {
         _ = da_transfer_session_start(s)
         _ = da_transfer_session_announce(s)
         refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+        // 0.6s→1s：收文件/消息对 1 秒的延迟无感，少掉四成唤醒。
+        // 省电档下整个自动轮询停掉（"关闭同步"），切回档位/回前台/进文件页时再补一次。
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard !PowerMode.saverActive else { return }
+                self?.refresh()
+            }
         }
+        powerObserver = NotificationCenter.default.addObserver(
+            forName: PowerMode.didChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard !PowerMode.saverActive else { return }
+                self?.refresh()
+            }
+        }
+        timer?.tolerance = 0.2
         RunLoop.main.add(timer!, forMode: .common)
     }
 
     deinit {
+        if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
         timer?.invalidate()
         if let session { da_transfer_session_free(session) }
     }
@@ -129,6 +145,8 @@ final class TransferStore: ObservableObject {
     #endif
 
     func refresh() {
+        // 后台/锁屏不轮询：回到前台由 scenePhase 主动刷一次。
+        guard UIApplication.shared.applicationState == .active else { return }
         guard let session else { return }
         var buffer = [CChar](repeating: 0, count: 256 * 1024)
         let rc = buffer.withUnsafeMutableBufferPointer {
