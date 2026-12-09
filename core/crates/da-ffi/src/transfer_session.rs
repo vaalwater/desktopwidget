@@ -3,14 +3,19 @@
 //! macOS 的传输入口挂在 `DaShell` 上，而 iOS 不做 wgpu 渲染，
 //! 所以单独开一个只持有 `da_app::Core` 的句柄，避免把 Metal 依赖带进手机包。
 
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 
 use da_app::Core;
 
 /// iOS 壳持有的传输会话。Swift 侧只拿不透明指针。
 pub struct DaTransferSession {
     core: Core,
+    event_cb: Option<DaEventCallback>,
+    event_ctx: *mut c_void,
 }
+
+/// 状态变化回调：core 在任意线程上叫它，壳子自己切主线程。
+pub type DaEventCallback = extern "C" fn(*mut c_void);
 
 unsafe fn str_arg<'a>(p: *const c_char) -> Option<&'a str> {
     if p.is_null() {
@@ -39,7 +44,11 @@ fn write_c_string(text: &str, out: *mut c_char, cap: usize) -> i32 {
 #[no_mangle]
 pub extern "C" fn da_transfer_session_new() -> *mut DaTransferSession {
     match Core::new() {
-        Ok(core) => Box::into_raw(Box::new(DaTransferSession { core })),
+        Ok(core) => Box::into_raw(Box::new(DaTransferSession {
+            core,
+            event_cb: None,
+            event_ctx: std::ptr::null_mut(),
+        })),
         Err(err) => {
             log::warn!("da_transfer_session_new failed: {err}");
             std::ptr::null_mut()
@@ -68,6 +77,31 @@ pub extern "C" fn da_transfer_session_set_name(
         return -1;
     };
     session.core.set_transfer_name(name);
+    0
+}
+
+/// 注册状态变化回调，替代 1 秒一次的轮询。ctx 由壳子自己解释（Swift 侧是 Unmanaged 指针）。
+/// 回调可能在任意线程触发，壳子负责切回主线程。0 成功，-1 参数错。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_set_event_callback(
+    session: *mut DaTransferSession,
+    ctx: *mut c_void,
+    cb: Option<DaEventCallback>,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    session.event_cb = cb;
+    session.event_ctx = ctx;
+    match cb {
+        Some(cb) => {
+            let addr = ctx as usize;
+            session.core.set_transfer_on_change(Some(std::sync::Arc::new(move || unsafe {
+                cb(addr as *mut c_void)
+            })));
+        }
+        None => session.core.set_transfer_on_change(None),
+    }
     0
 }
 
@@ -166,6 +200,49 @@ pub extern "C" fn da_transfer_session_send_text(
         Ok(_) => 0,
         Err(e) => {
             log::warn!("da_transfer_session_send_text failed: {e}");
+            -1
+        }
+    }
+}
+
+/// 删除一条消息（连同接收目录里的文件）。返回 0 成功 / -1 失败。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_delete_job(
+    session: *mut DaTransferSession,
+    job_id_hex: *const c_char,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(job_id) = (unsafe { str_arg(job_id_hex) }) else {
+        return -1;
+    };
+    if session.core.transfer_delete_job(job_id) { 0 } else { -1 }
+}
+
+/// 外部文件入库（微信「用其它方式打开」/ 文件 App）。返回 0 成功 / -1 失败。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_ingest_file(
+    session: *mut DaTransferSession,
+    path: *const c_char,
+    note: *const c_char,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(path) = (unsafe { str_arg(path) }) else {
+        return -1;
+    };
+    let note = unsafe { str_arg(note) }
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match session
+        .core
+        .transfer_ingest_file(std::path::Path::new(path), note)
+    {
+        Ok(_) => 0,
+        Err(e) => {
+            log::warn!("da_transfer_session_ingest_file failed: {e}");
             -1
         }
     }

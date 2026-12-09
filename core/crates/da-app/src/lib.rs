@@ -325,6 +325,32 @@ impl Core {
         svc.send_file(peer_id, path, code, note)
     }
 
+    /// 状态变化回调（iOS 用来代替轮询）。
+    pub fn set_transfer_on_change(&mut self, cb: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        if let Some(svc) = self.transfer.as_ref() {
+            svc.set_on_change(cb);
+        }
+    }
+
+    /// 删除一条消息（连同接收目录里的文件）。
+    pub fn transfer_delete_job(&mut self, job_id: &str) -> bool {
+        match self.transfer.as_ref() {
+            Some(svc) => svc.delete_job(job_id),
+            None => false,
+        }
+    }
+
+    /// 外部文件入库：复制进接收目录并变成一条已收到的消息。
+    pub fn transfer_ingest_file(
+        &mut self,
+        path: &std::path::Path,
+        note: Option<String>,
+    ) -> anyhow::Result<String> {
+        self.start_transfer()?;
+        let svc = self.transfer.as_ref().expect("just started");
+        svc.ingest_file(path, note)
+    }
+
     pub fn transfer_send_text(
         &mut self,
         peer_id: &str,

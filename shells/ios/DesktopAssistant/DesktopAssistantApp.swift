@@ -19,6 +19,10 @@ struct DesktopAssistantApp: App {
             RootView()
                 .environmentObject(store)
                 .tint(Color(red: 0.16, green: 0.58, blue: 0.40))
+                // 挂在 Scene 上比挂在内层 View 稳：冷启动被「用其它方式打开」拉起时也不会丢。
+                .onOpenURL { url in
+                    ExternalOpenBus.shared.deliver(url)
+                }
         }
         .onChange(of: scenePhase) { _, phase in
             // 后台/锁屏：场景停刷、轮询停摆；回来再恢复。

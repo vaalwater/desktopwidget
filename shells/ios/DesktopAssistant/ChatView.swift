@@ -35,10 +35,13 @@ struct ChatView: View {
     @State private var codeRequest: CodeRequest?
     @State private var preview: URL?
     @State private var imagePreview: URL?
-    @State private var fileTools: FileToolsRequest?
+    @State private var fileAction: FileActionSheet?
     @State private var retryingJob: TransferJob?
     @State private var handledFailedJobs: Set<String> = []
     @State private var errorMessage: String?
+    @State private var actionJob: TransferJob?
+    @State private var showActions = false
+    @State private var deleteJob: TransferJob?
     #if DEBUG
     @State private var didAutoSend = false
     #endif
@@ -50,6 +53,9 @@ struct ChatView: View {
     private var jobs: [TransferJob] {
         store.snapshot.jobs(for: peer.id)
     }
+
+    /// 外部文件归档用的「助手」会话：只读、只收。
+    private var isLocalInbox: Bool { peer.id == "external-local" }
 
     private var todaySummary: String {
         let s = store.snapshot.todaySummary(for: peer.id)
@@ -69,7 +75,7 @@ struct ChatView: View {
                 .padding(.vertical, 5)
                 .background(Color(.secondarySystemBackground).opacity(0.6))
 
-            if !currentPeer.isOnline {
+            if !currentPeer.isOnline && !isLocalInbox {
                 Label("对方当前不在线，消息会进入等待队列", systemImage: "wifi.slash")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -81,9 +87,18 @@ struct ChatView: View {
             messageList
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            composer
-                .padding(.bottom, 26)
-                .background(.bar)
+            if isLocalInbox {
+                Label("这里只收本机其它 App 分享过来的文件，不能往外发", systemImage: "tray.and.arrow.down")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+                    .background(.bar)
+            } else {
+                composer
+                    .padding(.bottom, 26)
+                    .background(.bar)
+            }
         }
         .navigationTitle(currentPeer.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -103,7 +118,7 @@ struct ChatView: View {
                         Circle()
                             .fill(currentPeer.isOnline ? Color.green : Color.gray.opacity(0.5))
                             .frame(width: 6, height: 6)
-                        Text("\(currentPeer.isOnline ? "在线" : "离线") · \(currentPeer.platformLabel)")
+                        Text(isLocalInbox ? "本机 · 其它 App 分享的文件" : "\(currentPeer.isOnline ? "在线" : "离线") · \(currentPeer.platformLabel)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -170,8 +185,27 @@ struct ChatView: View {
             QuickLookView(url: url)
                 .ignoresSafeArea()
         }
-        .sheet(item: $fileTools) { request in
-            FileToolsSheet(url: request.url)
+        .fileActionSheets($fileAction)
+        .messageActionDialog(
+            job: actionJob,
+            store: store,
+            sheet: $fileAction,
+            onFailure: { errorMessage = $0 },
+            isPresented: $showActions
+        )
+        .confirmationDialog(
+            "删除这条消息？",
+            isPresented: Binding(get: { deleteJob != nil }, set: { if !$0 { deleteJob = nil } }),
+            titleVisibility: .visible,
+            presenting: deleteJob
+        ) { job in
+            Button("删除", role: .destructive) {
+                if !store.delete(job) { errorMessage = "删除失败，可能已被清理" }
+                deleteJob = nil
+            }
+            Button("取消", role: .cancel) { deleteJob = nil }
+        } message: { job in
+            Text(job.isText ? "这条文本消息会从本机记录里移除。" : "「\(job.fileName)」和本机文件会一起删掉。")
         }
         .fullScreenCover(item: $imagePreview) { url in
             ImagePreviewView(url: url)
@@ -220,50 +254,79 @@ struct ChatView: View {
 
     private var messageList: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 14) {
-                    if jobs.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: "bubble.left.and.bubble.right")
-                                .font(.system(size: 30, weight: .light))
-                                .foregroundStyle(.tertiary)
-                            Text("还没有消息")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                            Text("发一条文本，或从「照片」「文件」里选一个")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 80)
+            List {
+                if jobs.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 30, weight: .light))
+                            .foregroundStyle(.tertiary)
+                        Text("还没有消息")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Text("发一条文本，或从「照片」「文件」里选一个")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
-
-                    ForEach(jobs) { job in
-                        MessageRow(
-                            job: job,
-                            thumbnail: thumbnail(for: job),
-                            onOpen: { open(job) },
-                            onRetry: { retry(job) },
-                            onFavorite: { store.setFavorite(job, !job.favorite) }
-                        )
-                        .contextMenu {
-                            if !job.isText, !job.isImage, job.isDone,
-                               let url = store.localURL(for: job),
-                               FileToolsSheet.supports(url) {
-                                Button {
-                                    fileTools = FileToolsRequest(url: url)
-                                } label: {
-                                    Label("文件工具…", systemImage: "wrench.and.screwdriver")
-                                }
-                            }
-                        }
-                    }
-
-                    Color.clear.frame(height: 1).id("bottom")
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 60)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 16)
+
+                ForEach(jobs) { job in
+                    // 用 List 的原生滑动：右滑删除、左滑收藏 / 操作。
+                    // 不要自己糊 DragGesture——它和气泡自己的点击手势打架，滑动会被当成点开文件。
+                    MessageRow(
+                        job: job,
+                        thumbnail: thumbnail(for: job),
+                        onOpen: { open(job) },
+                        onRetry: { retry(job) },
+                        onFavorite: { store.setFavorite(job, !job.favorite) }
+                    )
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets(top: 5, leading: 14, bottom: 5, trailing: 14))
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            deleteJob = job
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
+                            store.setFavorite(job, !job.favorite)
+                        } label: {
+                            Label(job.favorite ? "取消收藏" : "收藏",
+                                  systemImage: job.favorite ? "star.slash" : "star")
+                        }
+                        .tint(.orange)
+                        Button {
+                            actionJob = job
+                            showActions = true
+                        } label: {
+                            Label("操作", systemImage: "ellipsis.circle")
+                        }
+                        .tint(.blue)
+                    }
+                    .contextMenu {
+                        MessageActionMenu(
+                            job: job,
+                            store: store,
+                            sheet: $fileAction,
+                            onFailure: { errorMessage = $0 }
+                        )
+                    }
+                }
+
+                Color.clear.frame(height: 1)
+                    .id("bottom")
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets())
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: jobs.count) {
                 withAnimation(.easeOut(duration: 0.2)) {
@@ -272,6 +335,7 @@ struct ChatView: View {
             }
             .onAppear {
                 proxy.scrollTo("bottom", anchor: .bottom)
+                if isLocalInbox { store.markFilesSeen() }
             }
         }
         .background(Color(.systemBackground))

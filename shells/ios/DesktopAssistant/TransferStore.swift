@@ -50,12 +50,21 @@ final class TransferStore: ObservableObject {
     @Published private(set) var lastError: String?
     @Published private(set) var localPaths: [String: URL] = [:]
     @Published private(set) var deviceName = ""
+    /// 「文件」角标：上次看过文件页之后新进来的文件数。
+    @Published private(set) var unreadFiles = 0
+    private static let filesSeenAtKey = "daFilesSeenAt"
     @Published private(set) var needsNameSetup = false
 
     private static let deviceNameKey = "daDeviceName"
 
     private var session: OpaquePointer?
     private var timer: Timer?
+    private var refreshQueued = false
+    private static let coreEventCallback: @convention(c) (UnsafeMutableRawPointer?) -> Void = { ctx in
+        guard let ctx else { return }
+        let store = Unmanaged<TransferStore>.fromOpaque(ctx).takeUnretainedValue()
+        DispatchQueue.main.async { store.coreStateChanged() }
+    }
     private var powerObserver: NSObjectProtocol?
     private var lastEventSeq: UInt64 = 0
     private var peerCodes: [String: String] = [:]
@@ -90,10 +99,14 @@ final class TransferStore: ObservableObject {
         _ = deviceName.withCString { da_transfer_session_set_name(s, $0) }
         _ = da_transfer_session_start(s)
         _ = da_transfer_session_announce(s)
+        // 事件驱动：core 一有变化就叫我们，不用再每秒钟拉一次快照。
+        _ = da_transfer_session_set_event_callback(
+            s, Unmanaged.passUnretained(self).toOpaque(), Self.coreEventCallback
+        )
         refresh()
-        // 0.6s→1s：收文件/消息对 1 秒的延迟无感，少掉四成唤醒。
-        // 省电档下整个自动轮询停掉（"关闭同步"），切回档位/回前台/进文件页时再补一次。
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        // 主路径是 core 的事件回调；这个 10 秒心跳只是兜底（万一漏了事件，
+        // 界面最多旧 10 秒），省电档下仍然停掉。
+        timer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard !PowerMode.saverActive else { return }
                 self?.refresh()
@@ -145,8 +158,9 @@ final class TransferStore: ObservableObject {
     #endif
 
     func refresh() {
-        // 后台/锁屏不轮询：回到前台由 scenePhase 主动刷一次。
-        guard UIApplication.shared.applicationState == .active else { return }
+        // 只挡后台；不能挡 .inactive——冷启动时 Scene 变 active 比 UIApplication
+        // 状态早一步，低电量模式下自动轮询又停摆，会被卡成「永远空列表」。
+        guard UIApplication.shared.applicationState != .background else { return }
         guard let session else { return }
         var buffer = [CChar](repeating: 0, count: 256 * 1024)
         let rc = buffer.withUnsafeMutableBufferPointer {
@@ -161,6 +175,15 @@ final class TransferStore: ObservableObject {
             let decoded = try JSONDecoder().decode(TransferSnapshot.self, from: Data(json.utf8))
             snapshot = decoded
             lastError = decoded.error
+            // 第一次装（没有记录）就把「现在」当已读时间，不把历史文件算成未读。
+            let seenKey = Self.filesSeenAtKey
+            if UserDefaults.standard.object(forKey: seenKey) == nil {
+                UserDefaults.standard.set(Double(Date().timeIntervalSince1970), forKey: seenKey)
+            }
+            let seenAt = Int64(UserDefaults.standard.double(forKey: seenKey))
+            unreadFiles = decoded.jobs.filter {
+                !$0.isOutgoing && $0.isDone && !$0.isText && $0.createdAt > seenAt
+            }.count
             #if DEBUG
             if ProcessInfo.processInfo.environment["DA_IOS_DEMO"] == "1" {
                 snapshot.jobs = Self.demoJobs + decoded.jobs
@@ -174,6 +197,23 @@ final class TransferStore: ObservableObject {
             }
         } catch {
             lastError = "状态解析失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 看过文件页 / 助手会话就把角标清掉。
+    func markFilesSeen() {
+        UserDefaults.standard.set(Double(Date().timeIntervalSince1970), forKey: Self.filesSeenAtKey)
+        if unreadFiles != 0 { unreadFiles = 0 }
+    }
+
+    /// core 说「有变化了」。网络线程上可能一秒叫很多次，合并成 80ms 一次快照。
+    private func coreStateChanged() {
+        guard !refreshQueued else { return }
+        refreshQueued = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self else { return }
+            self.refreshQueued = false
+            self.refresh()
         }
     }
 
@@ -292,11 +332,47 @@ final class TransferStore: ObservableObject {
         return ok == 0
     }
 
+    /// 外部 App（微信「用其它方式打开」、文件 App）交过来的文件：
+    /// 先复制进沙盒临时目录（源 URL 的授权是临时的），再交给 core 登记成一条已收到的消息。
+    /// 返回落盘后的位置，失败返回 nil 并把原因写进 lastError。
+    func ingestExternalFile(_ url: URL, note: String? = nil) -> URL? {
+        guard let session else { return nil }
+        let before = Set(snapshot.jobs.map(\.id))
+        let staged: URL
+        do {
+            staged = try stagePickedFile(url)
+        } catch {
+            lastError = "外部文件读取失败：\(error.localizedDescription)"
+            return nil
+        }
+        let rc = staged.path.withCString { p in
+            if let note, !note.isEmpty {
+                return note.withCString { n in da_transfer_session_ingest_file(session, p, n) }
+            }
+            return da_transfer_session_ingest_file(session, p, nil)
+        }
+        try? FileManager.default.removeItem(at: staged.deletingLastPathComponent())
+        refresh()
+        guard rc == 0 else {
+            lastError = "文件登记失败，可能是文件不可读或已损坏"
+            return nil
+        }
+        if let job = snapshot.jobs.first(where: {
+            !before.contains($0.id) && !$0.isOutgoing && $0.fileName == url.lastPathComponent
+        }), let saved = localURL(for: job) {
+            return saved
+        }
+        return nil
+    }
+
     func localURL(for job: TransferJob) -> URL? {
         if let path = job.savePath, !path.isEmpty {
             let url = URL(fileURLWithPath: path)
             if FileManager.default.fileExists(atPath: path) { return url }
         }
+        // 重装 / 迁移后旧的绝对路径会失效，按文件名回落到当前接收目录。
+        let rebased = receiveDirectory.appendingPathComponent(job.fileName)
+        if FileManager.default.fileExists(atPath: rebased.path) { return rebased }
         return localPaths[job.id]
     }
 
@@ -321,6 +397,15 @@ final class TransferStore: ObservableObject {
         guard let session else { return }
         _ = job.id.withCString { da_transfer_session_set_favorite(session, $0, on ? 1 : 0) }
         refresh()
+    }
+
+    /// 删除一条消息；接收目录里的文件一起删。返回是否删掉。
+    @discardableResult
+    func delete(_ job: TransferJob) -> Bool {
+        guard let session else { return false }
+        let rc = job.id.withCString { da_transfer_session_delete_job(session, $0) }
+        refresh()
+        return rc == 0
     }
 
     /// 消息保留天数，0 = 永久。

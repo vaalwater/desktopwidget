@@ -77,6 +77,11 @@ pub const DEFAULT_RETENTION_DAYS: u32 = 90;
 /// messages.json 最多留多少条，防止无限膨胀。
 const MAX_PERSISTED_JOBS: usize = 5000;
 
+/// 外部文件（微信 / 文件 App 打开）归属的本地虚拟设备。
+/// 不参与发现和传输，只用来在会话列表里聚一栏。
+pub const EXTERNAL_PEER_ID: &str = "external-local";
+pub const EXTERNAL_PEER_NAME: &str = "助手";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct TrustedPeer {
     id: String,
@@ -84,6 +89,11 @@ struct TrustedPeer {
     platform: String,
     #[serde(default)]
     group: String,
+    /// 上次见到它时的地址。广播被路由器/防火墙拦掉时，靠这个地址单播还能找到人。
+    #[serde(default)]
+    addr: String,
+    #[serde(default)]
+    port: u16,
 }
 
 struct PeerRec {
@@ -120,9 +130,18 @@ struct Inner {
     running: bool,
     error: Option<String>,
     discovery_socket: Option<UdpSocket>,
+    /// 状态有任何变化时叫一声，壳子据此拉一次快照（替代 1 秒轮询）。
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Inner {
+    /// 叫壳子一声：调用方通常还握着锁，所以回调里只能排个异步任务，不能立刻读快照。
+    fn changed(&self) {
+        if let Some(cb) = self.on_change.as_ref() {
+            cb();
+        }
+    }
+
     fn notify(&mut self, kind: &str, title: &str, body: &str) {
         self.seq += 1;
         self.notifications.push_back(NotifyItem {
@@ -135,6 +154,7 @@ impl Inner {
         while self.notifications.len() > 32 {
             self.notifications.pop_front();
         }
+        self.changed();
     }
 
     fn job_mut(&mut self, id: &str) -> Option<&mut TransferJob> {
@@ -147,6 +167,7 @@ impl Inner {
             j.error = error;
             j.updated_at = now_unix();
             self.dirty = true;
+            self.changed();
         }
     }
 
@@ -229,6 +250,7 @@ impl Inner {
             if let Some(ip) = from_ip {
                 p.addr = ip;
             }
+            self.changed();
             return;
         }
         if let Some(ip) = from_ip {
@@ -252,7 +274,27 @@ impl Service {
         let code = load_or_create_code(&cfg.state_dir);
         let trusted = load_trusted(&cfg.state_dir);
         let retention_days = load_retention(&cfg.state_dir);
-        let jobs = load_jobs(&cfg.state_dir);
+        let mut jobs = load_jobs(&cfg.state_dir);
+        // 早期外部文件用的是「外部文件」这个旧名字，读盘时统一改成「助手」。
+        for job in jobs.iter_mut() {
+            if job.peer_id == EXTERNAL_PEER_ID && job.peer_name != EXTERNAL_PEER_NAME {
+                job.peer_name = EXTERNAL_PEER_NAME.into();
+            }
+            // 重装后容器路径会变，旧 save_path 失效：按文件名在接收目录里找回来。
+            if job.direction == TransferDirection::Receive {
+                let stale = job
+                    .save_path
+                    .as_ref()
+                    .map(|p| !Path::new(p).exists())
+                    .unwrap_or(false);
+                if stale {
+                    let rebased = cfg.receive_dir.join(&job.file_name);
+                    if rebased.exists() {
+                        job.save_path = Some(rebased.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
 
         let listener = TcpListener::bind(("0.0.0.0", 0))?;
         listener.set_nonblocking(true)?;
@@ -278,7 +320,36 @@ impl Service {
             running: true,
             error: None,
             discovery_socket: None,
+            on_change: None,
         }));
+        {
+            // 记住过地址的信任设备先塞进 peers：即使广播被拦，下面的单播也能问到「你在不在」。
+            let mut g = inner.lock().unwrap();
+            let seeds: Vec<(String, String, String, IpAddr, u16)> = g
+                .trusted
+                .values()
+                .filter(|t| t.port != 0)
+                .filter_map(|t| {
+                    t.addr
+                        .parse::<IpAddr>()
+                        .ok()
+                        .map(|ip| (t.id.clone(), t.name.clone(), t.platform.clone(), ip, t.port))
+                })
+                .collect();
+            for (id, name, platform, ip, port) in seeds {
+                g.peers.entry(id.clone()).or_insert(PeerRec {
+                    id,
+                    name,
+                    platform: Platform::from_wire(&platform),
+                    addr: ip,
+                    port,
+                    caps: Caps::all().to_wire(),
+                    last_seen: 0,
+                    trusted: true,
+                    busy: false,
+                });
+            }
+        }
         let stopped = Arc::new(AtomicBool::new(false));
 
         // 启动就按保留期清一遍：上次退出到这次启动之间也可能过期。
@@ -405,6 +476,8 @@ impl Service {
                 name: p.name.clone(),
                 platform: p.platform.as_str().to_string(),
                 group: group.trim().to_string(),
+                addr: p.addr.to_string(),
+                port: p.port,
             })
         } else {
             None
@@ -439,6 +512,15 @@ impl Service {
                 .values()
                 .map(|p| SocketAddr::new(p.addr, p.port))
                 .collect();
+            // 信任记录里记过地址的设备也直接敲一遍：广播被拦时这就是唯一的探活手段。
+            for t in g.trusted.values() {
+                if let (Ok(ip), true) = (t.addr.parse::<IpAddr>(), t.port != 0) {
+                    let addr = SocketAddr::new(ip, t.port);
+                    if !targets.contains(&addr) {
+                        targets.push(addr);
+                    }
+                }
+            }
             targets.push(([255, 255, 255, 255], DISCOVERY_PORT).into());
             targets.push((MULTICAST_GROUP, DISCOVERY_PORT).into());
             (sock, pkt, targets)
@@ -456,6 +538,11 @@ impl Service {
         } else {
             false
         }
+    }
+
+    /// 注册状态变化回调（壳子用来代替轮询）。传 None 取消。
+    pub fn set_on_change(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.inner.lock().unwrap().on_change = cb;
     }
 
     pub fn snapshot(&self) -> TransferSnapshot {
@@ -503,6 +590,20 @@ impl Service {
                 address: None,
                 caps: Caps::all().to_wire(),
                 group: t.group.clone(),
+            });
+        }
+        // 外部文件（微信 / 文件 App 打开）归到「助手」这一档会话里。
+        if g.jobs.iter().any(|j| j.peer_id == EXTERNAL_PEER_ID) {
+            peers.push(PeerView {
+                id: EXTERNAL_PEER_ID.into(),
+                name: EXTERNAL_PEER_NAME.into(),
+                platform: "local".into(),
+                status: PeerStatus::Online,
+                trusted: true,
+                last_seen: now,
+                address: None,
+                caps: Vec::new(),
+                group: "本机".into(),
             });
         }
         peers.sort_by(|a, b| {
@@ -607,6 +708,55 @@ impl Service {
         Ok(job_id)
     }
 
+    /// 把外部来源（微信「用其它方式打开」、文件 App 分享）的文件登记成一条已收到的消息。
+    /// 文件会被复制进接收目录，会话归属一个本地虚拟设备，不参与网络传输。
+    pub fn ingest_file(&self, path: &Path, note: Option<String>) -> anyhow::Result<String> {
+        let meta = fs::metadata(path)?;
+        anyhow::ensure!(meta.is_file(), "不是文件");
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+
+        let receive_dir = {
+            let g = self.inner.lock().unwrap();
+            g.receive_dir.clone()
+        };
+        fs::create_dir_all(&receive_dir)?;
+        let target = unique_path(&receive_dir, &file_name);
+        // 同一个卷上直接搬，跨卷（系统 Inbox 在别的容器）退回复制。
+        if fs::rename(path, &target).is_err() {
+            fs::copy(path, &target)?;
+        }
+        let size = fs::metadata(&target).map(|m| m.len()).unwrap_or(meta.len());
+
+        let mut g = self.inner.lock().unwrap();
+        let job_id = hex(&random_id());
+        g.jobs.push(TransferJob {
+            id: job_id.clone(),
+            peer_id: EXTERNAL_PEER_ID.into(),
+            peer_name: EXTERNAL_PEER_NAME.into(),
+            direction: TransferDirection::Receive,
+            state: TransferState::Received,
+            file_name: file_name.clone(),
+            size,
+            transferred: size,
+            sha256_ok: None,
+            error: None,
+            note,
+            save_path: Some(target.to_string_lossy().to_string()),
+            kind: PayloadKind::File,
+            text: None,
+            created_at: now_unix(),
+            updated_at: now_unix(),
+            favorite: false,
+        });
+        g.dirty = true;
+        g.notify("received", "已加入文件", &file_name);
+        g.changed();
+        Ok(job_id)
+    }
+
     /// 入队一条纯文本消息；文本不落盘，只出现在会话里。
     pub fn send_text(
         &self,
@@ -690,14 +840,36 @@ impl Service {
                 j.state = TransferState::Canceled;
                 j.updated_at = now_unix();
                 g.dirty = true;
+                g.changed();
             }
         }
+    }
+
+    /// 删除一条消息记录；接收目录里的实体文件一起删掉。
+    /// 用户是明确点了删除，收藏状态不阻止删除。
+    pub fn delete_job(&self, job_id: &str) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let Some(pos) = g.jobs.iter().position(|j| j.id == job_id) else {
+            return false;
+        };
+        let job = g.jobs.remove(pos);
+        if let Some(path) = job.save_path.as_ref() {
+            let p = Path::new(path);
+            let dir = g.receive_dir.clone();
+            if p.parent() == Some(dir.as_path()) {
+                let _ = fs::remove_file(p);
+            }
+        }
+        g.dirty = true;
+        g.changed();
+        true
     }
 
     pub fn clear_finished(&self) {
         let mut g = self.inner.lock().unwrap();
         g.jobs.retain(|j| !j.state.is_finished() || j.favorite);
         g.dirty = true;
+        g.changed();
     }
 
     // MARK: - 消息历史 / 收藏 / 保留期
@@ -732,6 +904,7 @@ impl Service {
         };
         if hit {
             g.dirty = true;
+            g.changed();
         }
         hit
     }
@@ -989,7 +1162,8 @@ fn process_discovery(inner: &Arc<Mutex<Inner>>, pkt: DiscoveryPacket, src: Socke
         return;
     }
     let now = now_unix();
-    let is_new = !g.peers.contains_key(&id);
+    // 从 trusted_peers.json 种进来的占位记录 last_seen=0，这次真收到包也算首次出现。
+    let is_new = g.peers.get(&id).map(|p| p.last_seen == 0).unwrap_or(true);
     let is_trusted = g.trusted.contains_key(&id);
     g.peers.insert(
         id.clone(),
@@ -1005,9 +1179,24 @@ fn process_discovery(inner: &Arc<Mutex<Inner>>, pkt: DiscoveryPacket, src: Socke
             busy: pkt.busy,
         },
     );
+    if is_trusted {
+        let ip = src.ip().to_string();
+        let port = pkt.port;
+        if let Some(t) = g.trusted.get_mut(&id) {
+            if t.addr != ip || t.port != port {
+                t.addr = ip;
+                t.port = port;
+                g.save_trusted();
+            }
+        }
+    }
     if is_new {
         let name = g.peers.get(&id).map(|p| p.name.clone()).unwrap_or_default();
         g.notify("peer_online", "发现设备", &name);
+    } else {
+        // 老设备每次广播也要叫一声：在线状态是从 last_seen 算出来的，
+        // 不发事件的话壳子会一直显示「离线」。
+        g.changed();
     }
 }
 
@@ -1303,6 +1492,7 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
                         j.transferred = received;
                         j.updated_at = now_unix();
                     }
+                    g.changed();
                 }
                 if write_frame(&mut stream, &Frame::Ack(Ack { bytes: received })).is_err() {
                     break;
@@ -1631,6 +1821,7 @@ fn send_worker(
                 j.transferred = sent;
                 j.updated_at = now_unix();
             }
+            g.changed();
         }
         if unacked >= 8 {
             for _ in 0..unacked {
@@ -1729,6 +1920,36 @@ fn friendly_error(e: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 外部文件入库：复制进接收目录、变成一条已收到消息、同名不覆盖。
+    #[test]
+    fn ingest_external_file_creates_received_job() {
+        let svc = tmp_service("ingest");
+        let src_dir = std::env::temp_dir().join(format!("da-ingest-src-{}", now_unix()));
+        fs::create_dir_all(&src_dir).unwrap();
+        let src = src_dir.join("外部文件.txt");
+        fs::write(&src, b"hello").unwrap();
+
+        let id = svc.ingest_file(&src, Some("来自微信".into())).unwrap();
+        let snap = svc.snapshot();
+        let job = snap.jobs.iter().find(|j| j.id == id).expect("job 应存在");
+        assert_eq!(job.direction, TransferDirection::Receive);
+        assert_eq!(job.state, TransferState::Received);
+        assert_eq!(job.peer_id, EXTERNAL_PEER_ID);
+        assert_eq!(job.size, 5);
+        assert_eq!(job.note.as_deref(), Some("来自微信"));
+        let saved = job.save_path.clone().expect("应落盘");
+        assert_eq!(fs::read(&saved).unwrap(), b"hello");
+        assert!(saved.starts_with(svc.receive_dir().to_string_lossy().as_ref()));
+
+        // 同名第二次入库：不覆盖，改名保存。
+        fs::write(&src, b"again").unwrap();
+        let id2 = svc.ingest_file(&src, None).unwrap();
+        let snap = svc.snapshot();
+        let job2 = snap.jobs.iter().find(|j| j.id == id2).unwrap();
+        assert_ne!(job2.save_path.as_deref(), Some(saved.as_str()));
+        assert_eq!(fs::read(saved).unwrap(), b"hello");
+    }
 
     fn tmp_service(tag: &str) -> Service {
         let dir = std::env::temp_dir().join(format!("da-net-{tag}-{}-{}", std::process::id(), now_unix()));

@@ -1801,6 +1801,34 @@ pub extern "C" fn da_transfer_send_text(
     }
 }
 
+/// 外部文件入库：复制进接收目录，变成一条「已收到」的消息。0 成功，-1 失败。
+#[no_mangle]
+pub extern "C" fn da_transfer_ingest_file(
+    shell: *mut DaShell,
+    path: *const c_char,
+    note: *const c_char,
+) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(path) = (unsafe { ffi_str(path) }) else {
+        return -1;
+    };
+    let note = unsafe { ffi_str(note) }
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match shell
+        .core
+        .transfer_ingest_file(std::path::Path::new(path), note)
+    {
+        Ok(_) => 0,
+        Err(e) => {
+            log::warn!("da_transfer_ingest_file failed: {e}");
+            -1
+        }
+    }
+}
+
 /// 换一个 4 位口令，返回数字（1..10000）；0 表示失败。
 #[no_mangle]
 pub extern "C" fn da_transfer_refresh_code(shell: *mut DaShell) -> u32 {
@@ -2013,6 +2041,7 @@ mod tests {
         assert_eq!(da_transfer_snapshot(null, buf.as_mut_ptr(), buf.len()), -1);
         assert_eq!(da_transfer_send(null, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()), -1);
         assert_eq!(da_transfer_send_text(null, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null()), -1);
+        assert_eq!(da_transfer_ingest_file(null, std::ptr::null(), std::ptr::null()), -1);
         assert_eq!(da_transfer_refresh_code(null), 0);
         assert_eq!(da_transfer_verify_peer(null, std::ptr::null(), std::ptr::null(), std::ptr::null()), -1);
         assert_eq!(da_transfer_announce(null), -1);

@@ -86,11 +86,16 @@ swiftc -O -swift-version 5 \
   -framework CoreVideo \
   -framework ServiceManagement \
   -framework Carbon \
+  -framework PDFKit \
+  -framework CoreText \
   -framework ApplicationServices \
   -framework ScreenCaptureKit \
   "$HERE/Sources/main.swift" \
   "$HERE/Sources/Settings.swift" \
   "$HERE/Sources/TransferPanel.swift" \
+  "$HERE/Sources/DocumentTools.swift" \
+  "$HERE/Sources/ResultFilesWindow.swift" \
+  "$HERE/Sources/SimplePrintPanel.swift" \
   "$HERE/Sources/Onboarding.swift" \
   "$HERE/Sources/TourSwitch.swift" \
   "$HERE/Sources/Weather.swift" \

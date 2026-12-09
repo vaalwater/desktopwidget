@@ -64,6 +64,9 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
 
     // MARK: - 显示面板
 
+    /// 设置面板此刻是否露着（帧率/停渲判断要用）。
+    var isShowing: Bool { panel?.isVisible ?? false }
+
     func show() {
         if panel == nil {
             build()

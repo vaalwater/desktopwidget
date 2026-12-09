@@ -8,6 +8,25 @@ struct RootView: View {
     @State private var showNameSetup = false
     @State private var showAudioSettings = false
     @State private var showMusicSettings = false
+    // 外部 App 交进来的文件：入库后弹一条提示，可以直接进「文件工具」。
+    @State private var externalNotice: ExternalNotice?
+    @State private var externalChatPeer: Peer?
+    @State private var externalAction: FileActionSheet?
+
+    /// 外部打开统一入口：入库 → 切到文件页 → 弹提示。
+    /// 冷启动时 URL 会在视图挂载前到达，@State 这时改了会被初始值覆盖，
+    /// 所以入库照常同步做，跳转和提示放到下一轮 runloop。
+    private func handleExternal(_ urls: [URL]) {
+        let result = ExternalFileIntake.accept(urls, store: store)
+        DispatchQueue.main.async {
+            if result.first != nil {
+                // 分享进来的文件直接进「助手」对话，不再绕到文件页。
+                externalChatPeer = ExternalFileIntake.assistantPeer(in: store)
+            } else if let error = result.error {
+                externalNotice = .failed(error)
+            }
+        }
+    }
 
     private var totalPending: Int {
         store.snapshot.peers.reduce(0) { $0 + store.snapshot.pendingSendCount(for: $1.id) }
@@ -54,7 +73,37 @@ struct RootView: View {
 
             VStack {
                 Spacer()
-                MainTabBar(selection: $tab, networkBadge: totalPending, fileBadge: store.snapshot.inbox.count)
+                MainTabBar(selection: $tab, networkBadge: totalPending, fileBadge: store.unreadFiles)
+            }
+        }
+        .onReceive(ExternalOpenBus.shared.$urls) { urls in
+            guard !urls.isEmpty else { return }
+            ExternalOpenBus.shared.consume()
+            handleExternal(urls)
+        }
+        .fileActionSheets($externalAction)
+        .alert(item: $externalNotice) { notice in
+            switch notice {
+            case .saved(let url):
+                return Alert(
+                    title: Text("已收到外部文件"),
+                    message: Text("已保存为「\(url.lastPathComponent)」，在文件页可以拆分、解压、打印或转发。"),
+                    primaryButton: .default(Text("文件工具…")) {
+                        externalAction = .tools(FileToolsRequest(url: url))
+                    },
+                    secondaryButton: .cancel(Text("好"))
+                )
+            case .failed(let reason):
+                return Alert(
+                    title: Text("无法打开文件"),
+                    message: Text(reason),
+                    dismissButton: .cancel(Text("好"))
+                )
+            }
+        }
+        .fullScreenCover(item: $externalChatPeer) { peer in
+            NavigationStack {
+                ChatView(peer: peer)
             }
         }
         .sheet(isPresented: $showAudioSettings) { AudioSettingsView().environmentObject(store) }
@@ -67,6 +116,10 @@ struct RootView: View {
         }
         .onAppear {
             env.setTabActive(tab == .environment)
+            // 冷启动时 openURL 可能早于 .onReceive 订阅，补取一次。
+            if let urls = ExternalOpenBus.shared.take() {
+                handleExternal(urls)
+            }
             #if DEBUG
             let skipName = ProcessInfo.processInfo.environment["DA_IOS_SKIP_NAME_SETUP"] == "1"
             #else
@@ -76,9 +129,21 @@ struct RootView: View {
                 showNameSetup = true
             }
             #if DEBUG
+            if ProcessInfo.processInfo.environment["DA_IOS_OPEN_ASSISTANT"] == "1" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    externalChatPeer = ExternalFileIntake.assistantPeer(in: store)
+                }
+            }
             if let raw = ProcessInfo.processInfo.environment["DA_IOS_TAB"],
                let wanted = MainTab(rawValue: raw) {
                 tab = wanted
+            }
+            // 调试钩子：DA_IOS_OPEN_EXTERNAL_FILE=/path 模拟「用其它方式打开」。
+            if let path = ProcessInfo.processInfo.environment["DA_IOS_OPEN_EXTERNAL_FILE"], !path.isEmpty {
+                let src = URL(fileURLWithPath: path)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    handleExternal([src])
+                }
             }
             if ProcessInfo.processInfo.environment["DA_IOS_AUDIO_SETTINGS"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { showAudioSettings = true }
@@ -738,6 +803,23 @@ struct NearbyView: View {
 
     @State private var selectedPeer: Peer?
     @State private var showScanner = false
+    @State private var isProbing = false
+
+    /// 手工探活：给记得地址的设备各发一个发现包，等一秒再拉快照。
+    private func probePeers() {
+        guard !isProbing else { return }
+        isProbing = true
+        store.announce()
+        Task {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            store.announce()
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            await MainActor.run {
+                store.refresh()
+                isProbing = false
+            }
+        }
+    }
 
     private var addedPeers: [Peer] {
         store.snapshot.peers.filter(\.trusted)
@@ -761,6 +843,18 @@ struct NearbyView: View {
                     .font(.system(size: 34, weight: .bold))
                     .foregroundStyle(.white)
                 Spacer()
+                Button(action: probePeers) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .rotationEffect(.degrees(isProbing ? 360 : 0))
+                        .animation(isProbing ? .linear(duration: 0.7).repeatForever(autoreverses: false) : .default,
+                                   value: isProbing)
+                }
+                .accessibilityLabel("刷新在线状态")
+                .padding(.trailing, 8)
                 Button { showScanner = true } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 18, weight: .semibold))
@@ -1051,8 +1145,12 @@ enum FileSortKind: String, CaseIterable, Identifiable {
 struct InboxView: View {
     @EnvironmentObject private var store: TransferStore
     @State private var preview: URL?
-    @State private var fileTools: FileToolsRequest?
+    @State private var fileAction: FileActionSheet?
+    @State private var actionError: String?
     @State private var sort: FileSortKind = .time
+    @State private var actionJob: TransferJob?
+    @State private var showActions = false
+    @State private var deleteJob: TransferJob?
 
     private var jobs: [TransferJob] {
         let list = store.snapshot.jobs
@@ -1127,10 +1225,11 @@ struct InboxView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                ScrollViewReader { proxy in
                 List(jobs) { job in
-                    Button {
-                        if let url = store.localURL(for: job) { preview = url }
-                    } label: {
+                    // 交互统一走滑动：右滑出删除，左滑出收藏 / 操作。
+                    // 行内只留内容区手势（点开预览），不再嵌按钮，避免点击被吞。
+                    HStack(spacing: 10) {
                         HStack(spacing: 12) {
                             Image(systemName: job.isImage ? "photo.fill" : "doc.fill")
                                 .font(.system(size: 20))
@@ -1145,37 +1244,64 @@ struct InboxView: View {
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.55))
                             }
-                            Spacer()
-                            Button {
-                                store.setFavorite(job, !job.favorite)
-                            } label: {
-                                Image(systemName: job.favorite ? "star.fill" : "star")
-                                    .font(.system(size: 15))
-                                    .foregroundStyle(job.favorite ? Color.yellow : Color.white.opacity(0.45))
-                                    .frame(width: 32, height: 32)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(job.favorite ? "取消收藏" : "收藏")
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.35))
+                            Spacer(minLength: 0)
                         }
-                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if let url = store.localURL(for: job) {
+                                preview = url
+                            } else {
+                                actionError = "文件不在本机，可能已被清理"
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        if let url = store.localURL(for: job), FileToolsSheet.supports(url) {
-                            Button {
-                                fileTools = FileToolsRequest(url: url)
-                            } label: {
-                                Label("文件工具…", systemImage: "wrench.and.screwdriver")
-                            }
+                    .padding(.vertical, 2)
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            deleteJob = job
+                        } label: {
+                            Label("删除", systemImage: "trash")
                         }
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
+                            store.setFavorite(job, !job.favorite)
+                        } label: {
+                            Label(job.favorite ? "取消收藏" : "收藏",
+                                  systemImage: job.favorite ? "star.slash" : "star")
+                        }
+                        .tint(.orange)
+                        Button {
+                            actionJob = job
+                            showActions = true
+                        } label: {
+                            Label("操作", systemImage: "ellipsis.circle")
+                        }
+                        .tint(.blue)
+                    }
+                    .contextMenu {
+                        MessageActionMenu(
+                            job: job,
+                            store: store,
+                            sheet: $fileAction,
+                            onFailure: { actionError = $0 }
+                        )
                     }
                     .listRowBackground(Color.white.opacity(0.10))
+                    .id(job.id)
                 }
                 .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
+                // 停在这一页时进来的新文件也算已读，角标不该留着。
+                .onChange(of: jobs.count) { store.markFilesSeen() }
+                // 新文件进来（局域网 / 外部打开）后自动回到顶部，保证一眼看到。
+                .onChange(of: jobs.first?.id) { _, new in
+                    guard let new else { return }
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        proxy.scrollTo(new, anchor: .top)
+                    }
+                }
+                }
             }
         }
         .background(Color.clear)
@@ -1187,8 +1313,45 @@ struct InboxView: View {
                     .ignoresSafeArea()
             }
         }
-        .sheet(item: $fileTools) { request in
-            FileToolsSheet(url: request.url)
+        .fileActionSheets($fileAction)
+        .messageActionDialog(
+            job: actionJob,
+            store: store,
+            sheet: $fileAction,
+            onFailure: { actionError = $0 },
+            isPresented: $showActions
+        )
+        .confirmationDialog(
+            "删除这条消息？",
+            isPresented: Binding(get: { deleteJob != nil }, set: { if !$0 { deleteJob = nil } }),
+            titleVisibility: .visible,
+            presenting: deleteJob
+        ) { job in
+            Button("删除文件", role: .destructive) {
+                if !store.delete(job) { actionError = "删除失败，可能已被清理" }
+                deleteJob = nil
+            }
+            Button("取消", role: .cancel) { deleteJob = nil }
+        } message: { job in
+            Text("「\(job.fileName)」会从消息列表移除，本机文件也会一起删掉。")
+        }
+        .alert("操作失败", isPresented: Binding(
+            get: { actionError != nil },
+            set: { if !$0 { actionError = nil } }
+        )) {
+            Button("好", role: .cancel) { actionError = nil }
+        } message: {
+            Text(actionError ?? "")
+        }
+        .onAppear {
+            store.markFilesSeen()
+            #if DEBUG
+            // 调试钩子：DA_IOS_FILE_TOOLS=/path/to/file 直接打开文件工具面板，
+            // 用来在没有对端设备时回归拆分 / 解压 / 打印面板。
+            if let path = ProcessInfo.processInfo.environment["DA_IOS_FILE_TOOLS"], !path.isEmpty {
+                fileAction = .tools(FileToolsRequest(url: URL(fileURLWithPath: path)))
+            }
+            #endif
         }
     }
 }
@@ -1199,4 +1362,17 @@ struct FilesView: View {
 
 extension URL: @retroactive Identifiable {
     public var id: String { absoluteString }
+}
+
+/// 外部文件入库的提示。
+enum ExternalNotice: Identifiable {
+    case saved(URL)
+    case failed(String)
+
+    var id: String {
+        switch self {
+        case .saved(let url): return "saved-\(url.path)"
+        case .failed(let reason): return "failed-\(reason)"
+        }
+    }
 }

@@ -4,6 +4,8 @@
 // 本机口令、对方口令、接收文件夹统一收进左下角「通用设置」菜单。
 
 import AppKit
+import CoreText
+import PDFKit
 
 private struct Conversation {
     let id: String
@@ -103,6 +105,10 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var lastConvSig = ""
     private var lastMsgSig = ""
     private var lastMessageCount = 0
+    /// 消息操作产生的临时窗口，必须强持有到关闭（关闭回调里清理临时文件）。
+    private var resultWindow: ResultFilesWindowController?
+    private var splitPanel: SplitRulePanel?
+    private var printPanel: SimplePrintPanel?
     private var timer: Timer?
     /// 面板关闭后的后台通知轮询降到 1s；面板可见时仍保持 0.5s。
     private var backgroundTick = 0
@@ -112,8 +118,13 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         super.init()
     }
 
+    /// 面板此刻是否露着（帧率/轮询频率判断要用）。
+    var isShowing: Bool { panel?.isVisible ?? false }
+
     func show() {
         if panel == nil { build() }
+        // 面板露出来了：轮询提速到 0.5s（隐藏时是 1.5s）。
+        startTimer()
         refresh()
         if let vf = (panel.screen ?? NSScreen.main)?.visibleFrame {
             var f = panel.frame
@@ -519,8 +530,83 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         ]]
     }
 
+    /// 演示用的真实文件：PDF / DOCX / ZIP 各一份，落在临时目录里，
+    /// 让 `DA_DEMO_MSGS=1` 也能点开打印、拆分、解压、另存为这些文件类动作。
+    private static let demoAssetsDir: URL = {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("docklet-demo-msgs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // 8 页 PDF，页脚印上页码，拆分 / 双面打印时一眼能对上。
+        let pdf = dir.appendingPathComponent("八页测试.pdf")
+        if !FileManager.default.fileExists(atPath: pdf.path) {
+            var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+            if let ctx = CGContext(pdf as CFURL, mediaBox: &box, nil) {
+                for page in 1...8 {
+                    ctx.beginPage(mediaBox: &box)
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: 28),
+                    ]
+                    let line = CTLineCreateWithAttributedString(
+                        NSAttributedString(string: "演示文档 · 第 \(page) 页", attributes: attrs)
+                    )
+                    ctx.textPosition = CGPoint(x: 60, y: 720)
+                    CTLineDraw(line, ctx)
+                    ctx.endPage()
+                }
+                ctx.closePDF()
+            }
+        }
+
+        // DOCX：先写 RTF，再交给 textutil 转，避免手搓 zip 容器。
+        let docx = dir.appendingPathComponent("演示文档.docx")
+        if !FileManager.default.fileExists(atPath: docx.path) {
+            let rtf = NSMutableAttributedString(
+                string: "仔坞演示文档\n\n这是 DA_DEMO_MSGS 生成的样例文件，用来验证菜单里的打印与简单打印。"
+            )
+            rtf.addAttribute(
+                .font, value: NSFont.systemFont(ofSize: 14),
+                range: NSRange(location: 0, length: rtf.length)
+            )
+            let rtfURL = dir.appendingPathComponent("演示文档.rtf")
+            if let data = try? rtf.data(
+                from: NSRange(location: 0, length: rtf.length),
+                documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
+            ) {
+                try? data.write(to: rtfURL)
+                let convert = Process()
+                convert.executableURL = URL(fileURLWithPath: "/usr/bin/textutil")
+                convert.arguments = ["-convert", "docx", "-output", docx.path, rtfURL.path]
+                try? convert.run()
+                convert.waitUntilExit()
+            }
+        }
+
+        // ZIP：两个小文件，验证「解压查看」的结果列表。
+        let zip = dir.appendingPathComponent("素材包.zip")
+        if !FileManager.default.fileExists(atPath: zip.path) {
+            let pack = dir.appendingPathComponent("素材包", isDirectory: true)
+            try? FileManager.default.createDirectory(at: pack, withIntermediateDirectories: true)
+            try? "第一个文件".write(
+                to: pack.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8
+            )
+            try? "second file".write(
+                to: pack.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8
+            )
+            let zipper = Process()
+            zipper.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+            zipper.arguments = ["-q", "-r", zip.path, "素材包"]
+            zipper.currentDirectoryURL = dir
+            try? zipper.run()
+            zipper.waitUntilExit()
+        }
+
+        return dir
+    }()
+
     private static var demoJobs: [[String: Any]] {
         let now = Date().timeIntervalSince1970
+        let assets = demoAssetsDir
         func job(
             _ seq: Int, dir: String, kind: String, state: String,
             text: String = "", file: String = "",
@@ -541,22 +627,34 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
                 "error": error,
                 "favorite": favorite,
                 "save_path": savePath,
-                "created_at": now - Double(600 - seq * 20),
-                "updated_at": now - Double(600 - seq * 20),
+                "created_at": now - Double(900 - seq * 20),
+                "updated_at": now - Double(900 - seq * 20),
             ]
         }
+        func fileSize(_ url: URL) -> Int {
+            (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        }
+        let pdf = assets.appendingPathComponent("八页测试.pdf")
+        let docx = assets.appendingPathComponent("演示文档.docx")
+        let zip = assets.appendingPathComponent("素材包.zip")
         return [
             job(1, dir: "recv", kind: "text", state: "received", text: "在"),
-            job(2, dir: "send", kind: "file", state: "sent",
-                file: "仔坞图标设计.png", done: 1_360_000, size: 1_360_000),
+            job(2, dir: "recv", kind: "file", state: "received",
+                file: "八页测试.pdf", done: fileSize(pdf), size: fileSize(pdf), savePath: pdf.path),
             job(3, dir: "recv", kind: "file", state: "received",
+                file: "演示文档.docx", done: fileSize(docx), size: fileSize(docx), savePath: docx.path),
+            job(4, dir: "recv", kind: "file", state: "received",
+                file: "素材包.zip", done: fileSize(zip), size: fileSize(zip), savePath: zip.path),
+            job(5, dir: "send", kind: "file", state: "sent",
+                file: "仔坞图标设计.png", done: 1_360_000, size: 1_360_000),
+            job(6, dir: "recv", kind: "file", state: "received",
                 file: "edited-941C89BC-E72B-4D5B-9DB6-47526B3C46A3.jpg",
                 done: 4_100_000, size: 4_100_000, favorite: true, savePath: "/tmp/tp5_panel.png"),
-            job(4, dir: "send", kind: "text", state: "sent",
+            job(7, dir: "send", kind: "text", state: "sent",
                 text: "这是一条比较长的消息，用来检查自动换行之后气泡的高度对不对、时间戳有没有压在文字上。"),
-            job(5, dir: "send", kind: "file", state: "sending",
+            job(8, dir: "send", kind: "file", state: "sending",
                 file: "素材包-2026-12.zip", done: 60_000_000, size: 220_000_000),
-            job(6, dir: "recv", kind: "file", state: "failed",
+            job(9, dir: "recv", kind: "file", state: "failed",
                 file: "录屏.mov", done: 0, size: 180_000_000, error: "连接已断开"),
         ]
     }
@@ -731,11 +829,19 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         return max(52, ceil(rect.height) + 34)
     }
 
-    private func makeBubble(_ j: [String: Any], row: Int, frame: NSRect) -> NSView {
-        let bubble = NSView(frame: frame)
+    private func makeBubble(_ j: [String: Any], row: Int, frame: NSRect) -> MessageBubbleView {
+        let bubble = MessageBubbleView(frame: frame)
+        let outgoing = (j["direction"] as? String) == "send"
+        // 方案 §1：菜单只挂在「已收到的消息」上，自己发出去的消息不给操作项。
+        if !outgoing {
+            bubble.onContextMenu = { [weak self] view in
+                guard let self else { return }
+                let menu = self.actionMenu(for: j)
+                menu.popUp(positioning: nil, at: NSPoint(x: 10, y: 10), in: view)
+            }
+        }
         bubble.wantsLayer = true
         bubble.layer?.cornerRadius = 10
-        let outgoing = (j["direction"] as? String) == "send"
         if outgoing {
             bubble.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.16).cgColor
         } else {
@@ -1290,12 +1396,15 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
     private func startTimer() {
         timer?.invalidate()
-        // 页面关掉也继续轮询通知；后台降为 1s，可见时仍为 0.5s。
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        // 页面关掉也要轮询通知，否则新消息不弹；但没人看的时候 1.5s 一次
+        // 已经足够（原来 0.5s 一次，等于每秒两次白唤醒）。
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: isShowing ? 0.5 : 1.5, repeats: true) {
+            [weak self] _ in
             self?.refresh(force: false)
         }
         // 通知轮询晚 100ms 完全看不出来，但系统就能把这次唤醒和别人合并。
-        timer?.tolerance = 0.1
+        timer?.tolerance = isShowing ? 0.1 : 0.5
     }
 
     private func deliverNotifications(_ list: [[String: Any]]) {
@@ -1362,5 +1471,227 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard !p.isEmpty else { return "未设置" }
         let home = NSHomeDirectory()
         return p.hasPrefix(home) ? "~" + p.dropFirst(home.count) : p
+    }
+}
+
+// MARK: - 消息右键操作
+
+extension TransferPanel {
+    private func localURL(for job: [String: Any]) -> URL? {
+        guard let path = job["save_path"] as? String, !path.isEmpty else { return nil }
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
+    private func actionMenu(for job: [String: Any]) -> NSMenu {
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector, enabled: Bool = true) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = job
+            item.isEnabled = enabled
+            menu.addItem(item)
+        }
+        let file = localURL(for: job)
+        add("转发…", #selector(forwardMessage(_:)))
+        add("分享给微信", #selector(shareToWeChat(_:)))
+        if !isText(job) {
+            add("另存为…", #selector(saveAsMessage(_:)), enabled: file != nil)
+        }
+        let e = ext(job)
+        if DocumentTools.isDocument(e) {
+            add("打印…", #selector(printDocument(_:)), enabled: file != nil)
+        }
+        if e == "pdf" {
+            add("文档拆分…", #selector(splitDocument(_:)), enabled: file != nil)
+            add("简单打印…", #selector(simplePrintMessage(_:)), enabled: file != nil)
+        } else if e == "docx" {
+            add("简单打印…", #selector(simplePrintMessage(_:)), enabled: file != nil)
+        } else if e == "zip" {
+            add("解压查看…", #selector(unzipMessage(_:)), enabled: file != nil)
+        }
+        return menu
+    }
+
+    /// 用系统弹窗选一台在线设备，避免右键菜单里再嵌一层菜单难以回归。
+    private func choosePeer(_ completion: (Conversation) -> Void) {
+        let candidates = conversations.filter { $0.status == "online" || $0.status == "busy" }
+        guard !candidates.isEmpty else {
+            alertSheet("没有在线设备可转发，等对方重新出现再试。")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "转发到"
+        alert.informativeText = "选择一台在线设备"
+        alert.addButton(withTitle: "转发")
+        alert.addButton(withTitle: "取消")
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 26))
+        popup.addItems(withTitles: candidates.map { "\($0.name) · \(platformLabel($0.platform))" })
+        alert.accessoryView = popup
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        completion(candidates[popup.indexOfSelectedItem])
+    }
+
+    private func forwardFile(_ url: URL, to peer: Conversation) {
+        guard let shell = shellProvider(),
+              let code = requestCode(for: peer.id, name: peer.name) else { return }
+        let rc = send(shell: shell, peer: peer.id, path: url.path, code: code, note: "转发")
+        if rc != 0 { alertSheet("转发失败，请确认设备在线且文件可读。") }
+        refresh()
+    }
+
+    @objc private func forwardMessage(_ sender: NSMenuItem) {
+        guard let job = sender.representedObject as? [String: Any] else { return }
+        choosePeer { [weak self] peer in
+            guard let self, let shell = shellProvider(),
+                  let code = requestCode(for: peer.id, name: peer.name) else { return }
+            if isText(job) {
+                let text = "转发：" + (job["text"] as? String ?? "")
+                let rc = text.withCString { t in
+                    peer.id.withCString { pid in
+                        code.withCString { cd in da_transfer_send_text(shell, pid, t, cd, nil) }
+                    }
+                }
+                if rc != 0 { alertSheet("转发失败，请确认设备在线。") }
+            } else if let url = localURL(for: job) {
+                forwardFile(url, to: peer)
+            } else {
+                alertSheet("这个文件不在本机，无法转发。")
+            }
+            refresh()
+        }
+    }
+
+    @objc private func shareToWeChat(_ sender: NSMenuItem) {
+        guard let job = sender.representedObject as? [String: Any] else { return }
+        let wechat = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.tencent.WeChat")
+            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.tencent.wechat")
+        guard wechat != nil else {
+            alertSheet("没有检测到 macOS 版微信。安装微信后重试。")
+            return
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        var tip = "已复制文字"
+        if isText(job) {
+            pasteboard.setString(job["text"] as? String ?? "", forType: .string)
+        } else if let url = localURL(for: job) {
+            pasteboard.writeObjects([url as NSURL])
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            tip = "已复制文件，可粘贴到微信聊天框发送"
+        } else {
+            alertSheet("这个文件不在本机，无法分享。")
+            return
+        }
+        alertSheet("\(tip)。即将打开微信，请在聊天框粘贴发送。")
+        if let url = URL(string: "weixin://") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func saveAsMessage(_ sender: NSMenuItem) {
+        guard let job = sender.representedObject as? [String: Any],
+              let url = localURL(for: job) else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = url.lastPathComponent
+        panel.prompt = "存储"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        do {
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.copyItem(at: url, to: dest)
+        } catch {
+            alertSheet("另存为失败：\(error.localizedDescription)")
+        }
+    }
+
+    @objc private func printDocument(_ sender: NSMenuItem) {
+        guard let job = sender.representedObject as? [String: Any],
+              let url = localURL(for: job) else { return }
+        do {
+            let result = try DocumentTools.printablePDF(for: url, ext: ext(job))
+            defer {
+                if result.temporary {
+                    DocumentTools.removeTempDir(result.url.deletingLastPathComponent())
+                }
+            }
+            guard let doc = PDFDocument(url: result.url),
+                  let op = doc.printOperation(
+                      for: NSPrintInfo.shared, scalingMode: .pageScaleToFit, autoRotate: true
+                  ) else {
+                alertSheet("无法打开打印面板，这个文件可能不受支持。")
+                return
+            }
+            op.showsPrintPanel = true
+            op.run()
+        } catch {
+            alertSheet("打印失败：\(error.localizedDescription)")
+        }
+    }
+
+    @objc private func simplePrintMessage(_ sender: NSMenuItem) {
+        guard let job = sender.representedObject as? [String: Any],
+              let url = localURL(for: job) else { return }
+        do {
+            let result = try DocumentTools.printablePDF(for: url, ext: ext(job))
+            let panel = SimplePrintPanel(pdfURL: result.url, name: url.lastPathComponent)
+            panel.onFinish = { [weak self] in
+                if result.temporary { DocumentTools.removeTempDir(result.url.deletingLastPathComponent()) }
+                self?.printPanel = nil
+            }
+            printPanel = panel
+            panel.showWindow(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } catch {
+            alertSheet("转换或打印失败：\(error.localizedDescription)")
+        }
+    }
+
+    @objc private func splitDocument(_ sender: NSMenuItem) {
+        guard let job = sender.representedObject as? [String: Any],
+              let url = localURL(for: job) else { return }
+        let panel = SplitRulePanel()
+        panel.onConfirm = { [weak self] rules in
+            do {
+                let result = try DocumentTools.splitPDF(at: url, rules: rules)
+                let temp = result.files.first?.deletingLastPathComponent()
+                self?.showResultFiles(result.files, tempDir: temp, title: "文档拆分结果")
+                if !result.invalid.isEmpty {
+                    self?.alertSheet("已忽略无效或越界页码：\(result.invalid.joined(separator: "、"))")
+                }
+            } catch {
+                self?.alertSheet("拆分失败：\(error.localizedDescription)")
+            }
+        }
+        panel.onClose = { [weak self] in self?.splitPanel = nil }
+        splitPanel = panel
+        panel.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func unzipMessage(_ sender: NSMenuItem) {
+        guard let job = sender.representedObject as? [String: Any],
+              let url = localURL(for: job) else { return }
+        do {
+            let result = try DocumentTools.unzipToTemp(at: url)
+            showResultFiles(result.entries, tempDir: result.dir, title: "解压查看")
+        } catch {
+            alertSheet("解压失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func showResultFiles(_ files: [URL], tempDir: URL?, title: String) {
+        let window = ResultFilesWindowController(files: files, tempDir: tempDir, title: title)
+        window.onForward = { [weak self] url in
+            self?.choosePeer { peer in self?.forwardFile(url, to: peer) }
+        }
+        window.onClose = { [weak self] in
+            DocumentTools.removeTempDir(tempDir)
+            self?.resultWindow = nil
+        }
+        resultWindow = window
+        window.showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 }

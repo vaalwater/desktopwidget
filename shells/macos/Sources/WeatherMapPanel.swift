@@ -1156,6 +1156,9 @@ final class WeatherMapPanel: NSObject, NSWindowDelegate {
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
     }
 
+    /// 云图面板此刻是否露着（帧率判断要用）。
+    var isShowing: Bool { panel?.isVisible ?? false }
+
     func show() {
         if panel == nil { build() }
         mapEnabled = Self.isCloudMapEnabled

@@ -208,6 +208,13 @@ int32_t da_pet_need_frame(DaShell *shell);
 // ---- 文件传输（ABI v8）----
 // 快照为 UTF-8 JSON；建议 cap >= 64 KiB。命令返回 0 成功 / -1 失败。
 
+/// 状态变化回调：core 在任意线程叫它，壳子自己切主线程。
+typedef void (*DaTransferEventCallback)(void *ctx);
+/// 注册状态变化回调（替代轮询）。cb 传 NULL 取消。0 成功 / -1 参数错。
+int32_t da_transfer_session_set_event_callback(
+    DaTransferSession *session,
+    void *ctx,
+    DaTransferEventCallback cb);
 /// 幂等启动 UDP 发现 + TCP 接收。
 int32_t da_transfer_start(DaShell *shell);
 /// {"self_id","self_name","code","running","receive_dir","peers","jobs","notifications","event_seq","error"}
@@ -218,6 +225,9 @@ int32_t da_transfer_send(DaShell *shell, const char *peer_id_hex, const char *pa
 /// 入队一条纯文本消息：peer_id_hex 来自快照，code 是对方 4 位口令。
 int32_t da_transfer_send_text(DaShell *shell, const char *peer_id_hex, const char *text,
                               const char *code, const char *note);
+/// 外部文件入库（微信「用其它方式打开」/ 文件 App）：复制进接收目录并登记成已收到的消息。
+/// 0 成功 / -1 失败（文件不可读、不是普通文件等）。
+int32_t da_transfer_ingest_file(DaShell *shell, const char *path, const char *note);
 /// 刷新连接口令，返回数字（1..10000），0 = 失败。
 uint32_t da_transfer_refresh_code(DaShell *shell);
 /// 口令验证并添加设备：0 成功 / 1 口令错误 / 2 连接失败 / -1 参数错。
@@ -251,6 +261,11 @@ int32_t da_transfer_session_start(DaTransferSession *session);
 int32_t da_transfer_session_snapshot(DaTransferSession *session, char *out, size_t cap);
 int32_t da_transfer_session_send(DaTransferSession *session, const char *peer_id_hex,
                                  const char *path, const char *code, const char *note);
+/// 删除一条消息（连同接收目录里的文件）。0 成功 / -1 失败。
+int32_t da_transfer_session_delete_job(DaTransferSession *session, const char *job_id_hex);
+/// 外部文件入库：复制进接收目录并登记成一条已收到的消息。0 成功 / -1 失败。
+int32_t da_transfer_session_ingest_file(DaTransferSession *session, const char *path,
+                                        const char *note);
 int32_t da_transfer_session_send_text(DaTransferSession *session, const char *peer_id_hex,
                                       const char *text, const char *code, const char *note);
 /// 口令验证并添加设备：0 成功 / 1 口令错误 / 2 连接失败 / -1 参数错。

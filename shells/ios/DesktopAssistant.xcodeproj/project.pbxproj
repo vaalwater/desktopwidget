@@ -27,6 +27,12 @@
 		100000000000000000000016 /* DocumentTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000016 /* DocumentTools.swift */; };
 		100000000000000000000017 /* ZipArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000017 /* ZipArchive.swift */; };
 		100000000000000000000018 /* FileTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000018 /* FileTools.swift */; };
+		100000000000000000000019 /* PrintService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000019 /* PrintService.swift */; };
+		100000000000000000000020 /* SimplePrintView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000020 /* SimplePrintView.swift */; };
+		100000000000000000000021 /* ShareExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000021 /* ShareExport.swift */; };
+		100000000000000000000022 /* ForwardSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000022 /* ForwardSheet.swift */; };
+		100000000000000000000023 /* MessageActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000023 /* MessageActions.swift */; };
+		100000000000000000000024 /* ExternalFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000024 /* ExternalFiles.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -53,6 +59,12 @@
 		200000000000000000000016 /* DocumentTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/DocumentTools.swift; sourceTree = "<group>"; };
 		200000000000000000000017 /* ZipArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/ZipArchive.swift; sourceTree = "<group>"; };
 		200000000000000000000018 /* FileTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/FileTools.swift; sourceTree = "<group>"; };
+		200000000000000000000019 /* PrintService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/PrintService.swift; sourceTree = "<group>"; };
+		200000000000000000000020 /* SimplePrintView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/SimplePrintView.swift; sourceTree = "<group>"; };
+		200000000000000000000021 /* ShareExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/ShareExport.swift; sourceTree = "<group>"; };
+		200000000000000000000022 /* ForwardSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/ForwardSheet.swift; sourceTree = "<group>"; };
+		200000000000000000000023 /* MessageActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/MessageActions.swift; sourceTree = "<group>"; };
+		200000000000000000000024 /* ExternalFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/ExternalFiles.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -100,6 +112,12 @@
 				200000000000000000000016 /* DocumentTools.swift */,
 				200000000000000000000017 /* ZipArchive.swift */,
 				200000000000000000000018 /* FileTools.swift */,
+				200000000000000000000019 /* PrintService.swift */,
+				200000000000000000000020 /* SimplePrintView.swift */,
+				200000000000000000000021 /* ShareExport.swift */,
+				200000000000000000000022 /* ForwardSheet.swift */,
+				200000000000000000000023 /* MessageActions.swift */,
+				200000000000000000000024 /* ExternalFiles.swift */,
 			);
 			path = DesktopAssistant;
 			sourceTree = "<group>";
@@ -207,6 +225,12 @@
 				100000000000000000000016 /* DocumentTools.swift in Sources */,
 				100000000000000000000017 /* ZipArchive.swift in Sources */,
 				100000000000000000000018 /* FileTools.swift in Sources */,
+				100000000000000000000019 /* PrintService.swift in Sources */,
+				100000000000000000000020 /* SimplePrintView.swift in Sources */,
+				100000000000000000000021 /* ShareExport.swift in Sources */,
+				100000000000000000000022 /* ForwardSheet.swift in Sources */,
+				100000000000000000000023 /* MessageActions.swift in Sources */,
+				100000000000000000000024 /* ExternalFiles.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

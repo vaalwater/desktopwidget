@@ -1,16 +1,39 @@
-// 文件工具面板：把 PDF 拆分、文档转 PDF、ZIP 解压接到消息气泡和收件箱上。
+// 文件工具面板：PDF 拆分、文档转 PDF、ZIP 解压，以及生成结果的逐项操作。
 // 底层能力在 FileActions/DocumentTools.swift，本文件只负责入口与结果展示。
 
 import SwiftUI
 
+enum FileToolsIntent {
+    case general
+    case split
+    case unzip
+}
+
 struct FileToolsRequest: Identifiable {
     let url: URL
-    var id: String { url.absoluteString }
+    var intent: FileToolsIntent = .general
+
+    var id: String {
+        let suffix: String
+        switch intent {
+        case .general: suffix = "general"
+        case .split: suffix = "split"
+        case .unzip: suffix = "unzip"
+        }
+        return "\(url.absoluteString)-\(suffix)"
+    }
 }
 
 struct FileToolsSheet: View {
     let url: URL
+    var intent: FileToolsIntent
 
+    init(url: URL, intent: FileToolsIntent = .general) {
+        self.url = url
+        self.intent = intent
+    }
+
+    @EnvironmentObject private var store: TransferStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var pageSpec = ""
@@ -18,14 +41,17 @@ struct FileToolsSheet: View {
     @State private var tempDir: URL?
     @State private var message: String?
     @State private var preview: URL?
+    @State private var action: FileActionSheet?
+    @State private var errorMessage: String?
     @State private var working = false
+    @State private var didAutoRun = false
 
     private var ext: String { DocumentTools.ext(url.lastPathComponent) }
 
     /// 有可用动作的文件才显示入口：ZIP、PDF、可转换的文档。
     static func supports(_ url: URL) -> Bool {
-        let ext = DocumentTools.ext(url.lastPathComponent)
-        return ext == "zip" || DocumentTools.isDocument(ext)
+        let fileExt = DocumentTools.ext(url.lastPathComponent)
+        return fileExt == "zip" || DocumentTools.isDocument(fileExt)
     }
 
     var body: some View {
@@ -38,6 +64,16 @@ struct FileToolsSheet: View {
                         Text(sizeLabel)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        action = .share(DocumentDelivery.share(items: [url]))
+                    } label: {
+                        Label("分享给微信", systemImage: "square.and.arrow.up")
+                    }
+                    Button {
+                        action = .export(url)
+                    } label: {
+                        Label("另存为…", systemImage: "folder.badge.plus")
                     }
                 }
 
@@ -86,24 +122,14 @@ struct FileToolsSheet: View {
                 }
 
                 if !outputs.isEmpty {
-                    Section("生成的文件") {
+                    Section {
                         ForEach(outputs, id: \.absoluteString) { file in
-                            Button {
-                                preview = file
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "doc.text")
-                                        .foregroundStyle(.tint)
-                                    Text(file.lastPathComponent)
-                                        .font(.subheadline)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Image(systemName: "eye")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                            resultRow(file)
                         }
+                    } header: {
+                        Text("生成的文件（\(outputs.count) 个）")
+                    } footer: {
+                        Text("点文件名直接预览；右侧菜单可以另存为、分享、打印或转发。")
                     }
                 }
             }
@@ -121,8 +147,85 @@ struct FileToolsSheet: View {
                 QuickLookView(url: file)
                     .ignoresSafeArea()
             }
+            .fileActionSheets($action)
+            .alert("文件工具", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )) {
+                Button("好", role: .cancel) { errorMessage = nil }
+            } message: {
+                Text(errorMessage ?? "")
+            }
+            .task { autoRunIfNeeded() }
             .onDisappear {
                 DocumentTools.removeTempDir(tempDir)
+                tempDir = nil
+            }
+        }
+    }
+
+    private func resultRow(_ file: URL) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                preview = file
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.text")
+                        .foregroundStyle(.tint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(file.lastPathComponent)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Text(detail(for: file))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button {
+                    preview = file
+                } label: {
+                    Label("打开", systemImage: "eye")
+                }
+                Button {
+                    action = .export(file)
+                } label: {
+                    Label("另存为…", systemImage: "folder.badge.plus")
+                }
+                Button {
+                    action = .share(DocumentDelivery.share(items: [file]))
+                } label: {
+                    Label("分享给微信", systemImage: "square.and.arrow.up")
+                }
+                if DocumentTools.isDocument(DocumentTools.ext(file.lastPathComponent)) {
+                    Button {
+                        PrintEntry.systemPrint(url: file, failure: { errorMessage = $0 })
+                    } label: {
+                        Label("打印…", systemImage: "printer")
+                    }
+                }
+                if DocumentTools.ext(file.lastPathComponent) == "pdf" {
+                    Button {
+                        prepareSimplePrint(file)
+                    } label: {
+                        Label("简单打印…", systemImage: "printer.dotmatrix")
+                    }
+                }
+                Button {
+                    action = .forward(ForwardRequest(
+                        fileURL: file, text: nil, title: "转发文件"
+                    ))
+                } label: {
+                    Label("转发…", systemImage: "arrowshape.turn.up.right")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -132,6 +235,61 @@ struct FileToolsSheet: View {
         let size = (attributes?[.size] as? NSNumber)?.int64Value
         guard let size else { return ext.uppercased() }
         return "\(ext.uppercased()) · \(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))"
+    }
+
+    private func detail(for file: URL) -> String {
+        let pages = DocumentTools.pageCount(file)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: file.path)
+        let size = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        let sizeText = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+        return pages > 0 ? "\(pages) 页 · \(sizeText)" : sizeText
+    }
+
+    /// 从「文档拆分…」「解压查看…」进来时直接跑对应动作。
+    private func autoRunIfNeeded() {
+        guard !didAutoRun else { return }
+        didAutoRun = true
+        #if DEBUG
+        // 调试钩子：DA_IOS_SPLIT_RULES="1,3,5;2-8" / DA_IOS_UNZIP=1 免手点，
+        // 用于在没有对端设备时回归拆分与解压。
+        let env = ProcessInfo.processInfo.environment
+        if let rules = env["DA_IOS_SPLIT_RULES"], !rules.isEmpty {
+            pageSpec = rules
+            split()
+            return
+        }
+        if env["DA_IOS_UNZIP"] == "1", ext == "zip" {
+            unzip()
+            return
+        }
+        if env["DA_IOS_CONVERT"] == "1", DocumentTools.isDocument(ext) {
+            convertToPDF()
+            return
+        }
+        if env["DA_IOS_SIMPLE_PRINT"] == "1", ext == "pdf" {
+            prepareSimplePrint(url)
+            return
+        }
+        #endif
+        switch intent {
+        case .general:
+            break
+        case .split:
+            if ext == "pdf", pageSpec.isEmpty { pageSpec = "1" }
+        case .unzip:
+            if ext == "zip", outputs.isEmpty { unzip() }
+        }
+    }
+
+    private func prepareSimplePrint(_ file: URL) {
+        Task {
+            do {
+                let prepared = try await PrintEntry.prepareSimplePrint(url: file)
+                action = .simplePrint(url: prepared.pdf, tempDir: prepared.tempDir)
+            } catch {
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
+        }
     }
 
     private func split() {

@@ -160,7 +160,7 @@ struct FileBubble: View {
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(p.primary)
                         .lineLimit(2)
-                    Text("\(job.sizeLabel) · \(job.statusLabel)")
+                    Text(job.isOutgoing ? "\(job.sizeLabel) · \(job.statusLabel)" : job.sizeLabel)
                         .font(.caption2)
                         .foregroundStyle(p.secondary)
                 }
@@ -187,8 +187,7 @@ struct MessageRow: View {
 
             VStack(alignment: job.isOutgoing ? .trailing : .leading, spacing: 3) {
                 HStack(alignment: .center, spacing: 7) {
-                    StatusSquare(color: job.statusColor, pulsing: job.statusPulses)
-
+                    // 状态已经写在气泡下面的「已送达 / 发送中」里，不再额外挂小方块。
                     if job.isText {
                         TextBubble(job: job)
                     } else if job.isImage {

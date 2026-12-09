@@ -30,6 +30,7 @@ struct Peer: Decodable, Identifiable, Hashable {
         case "ios": return "iPhone"
         case "windows": return "Windows"
         case "android": return "Android"
+        case "local": return "本机"
         default: return "设备"
         }
     }

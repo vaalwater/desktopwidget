@@ -286,14 +286,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var ballView: BallView!
     private var shell: OpaquePointer?
     private var frameTimer: Timer?
-    private var hoverTimer: Timer?
     private var statusItem: NSStatusItem!
     private var settingsPanel: SettingsPanel!
     private var pet: PetController?
     /// 性能优先模式（通用设置里可开关）：关宠物、帧率砍半、shader 走省电档。
     private var perfMode = PerfMode.isOn
-    /// 半帧计数：性能优先时每两帧只渲染一帧，30fps → 15fps。
-    private var perfSkip = 0
+    /// 基础帧率（`DA_FPS` 可覆盖），交互/动画时用它。
+    private var baseHz: Double = 30
+    /// 静止帧率：没有悬停、没有宠物动作、没有面板、鼠标也离开一段时间后降到这档。
+    private var idleHz: Double = 8
+    /// 当前帧定时器实际跑的频率（0 = 没有定时器）。
+    private var frameHz: Double = 0
+    /// 最后一次"看得见的交互"（指针靠近球 / 点了菜单 / 拖了球）。
+    private var lastInteractionAt = Date()
+    private var lastMousePos = NSPoint(x: -1, y: -1)
+    /// 屏幕休眠、锁屏、App 隐藏时整个帧循环停掉，醒来再重建。
+    private var framesSuspended = false
+    private var launchAt = Date()
+    private var lastActiveReason: String?
     private var screenshot: ScreenshotController!
     private var screenshotHotKeys: ScreenshotHotKeys?
     private var screenRecorder: ScreenRecorderController!
@@ -367,6 +377,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard startShell() else { return }
         // 先让帧循环跑起来，再注册媒体键；MediaPlayer 初始化不应阻塞渲染。
         startTimers()
+        setupRenderSuspendObservers()
+        // 回归钩子：`DA_SUSPEND_TEST=50` 在第 50 秒模拟一次"不可见"停渲，
+        // 15 秒后恢复，用来量停渲期间到底还剩多少 CPU。
+        if let raw = ProcessInfo.processInfo.environment["DA_SUSPEND_TEST"], let at = Double(raw) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + at) { [weak self] in
+                self?.suspendRendering("测试钩子")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + at + 15) { [weak self] in
+                self?.resumeRendering("测试钩子")
+            }
+        }
         pet = PetController(shell: { [weak self] in self?.shell }, ballWindow: window)
         pet?.start()
         pet?.setPerfMode(perfMode)
@@ -465,7 +486,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 通用设置里「性能优先」被拨动：立即生效，不用重启。
     private func perfModeChanged() {
         perfMode = PerfMode.isOn
-        perfSkip = 0
         pet?.setPerfMode(perfMode)
         applyPowerPolicy()
         // 恢复时让宠物重新出场，否则要等下一个漫游周期。
@@ -495,7 +515,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         frameTimer?.invalidate()
-        hoverTimer?.invalidate()
         musicTimer?.invalidate()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         pet?.shutdown()
@@ -652,43 +671,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastFrame = DispatchTime.now()
         // 定时器一律给 tolerance：默认 0 意味着"到点必须立刻唤醒"，
         // 系统就没法把相邻几次唤醒合并，表现为功耗高、CPU 锯齿。见 docs/性能瓶颈分析.md P1-2。
-        frameTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) {
-            [weak self] _ in
-            self?.frameTick()
+        // 调试钩子：`DA_FPS=8` 直接改基础帧率，用来量"每帧固定成本"；
+        // `DA_IDLE_HZ=4` 改静止档，用来量自适应逻辑本身省了多少。
+        baseHz = ProcessInfo.processInfo.environment["DA_FPS"]
+            .flatMap { Double($0) } .map { min(max($0, 0.1), 60) } ?? 30.0
+        if let raw = ProcessInfo.processInfo.environment["DA_IDLE_HZ"], let v = Double(raw) {
+            idleHz = min(max(v, 0.5), baseHz)
         }
-        if let frameTimer {
-            frameTimer.tolerance = 0.003
-            RunLoop.main.add(frameTimer, forMode: .common)
-        }
+        startFrameTimer(hz: perfMode ? max(2, baseHz / 2) : baseHz)
+        // 命中测试（球内/球外）并进帧循环：原来单独一个 8.3Hz 的 timer，
+        // 只是为了翻 ignoresMouseEvents，白多一份唤醒。
 
-        hoverTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) {
-            [weak self] _ in
-            self?.updateHitTest()
-        }
-        if let hoverTimer {
-            hoverTimer.tolerance = 0.02
-            RunLoop.main.add(hoverTimer, forMode: .common)
-        }
-
-        // 播放器状态与署名变化较慢，半秒刷新足够，避免每帧改菜单。
-        musicTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) {
+        // 播放器状态与署名变化较慢，1s 刷新足够（原来 0.5s），少一半唤醒。
+        musicTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) {
             [weak self] _ in
             self?.refreshMusic()
         }
         if let musicTimer {
-            musicTimer.tolerance = 0.1
+            musicTimer.tolerance = 0.3
             RunLoop.main.add(musicTimer, forMode: .common)
         }
     }
 
     private func frameTick() {
         guard let shell else { return }
-        // 性能优先：两帧只渲染一帧。这里不更新 lastFrame，下一次真正渲染时
-        // elapsed 会自然累积到 ~66ms，模拟速度不变，只是画面变成 15fps。
-        if perfMode {
-            perfSkip += 1
-            if perfSkip % 2 == 1 { return }
-        }
+        // 球内/球外：指针压到球上才接收鼠标，否则穿透给桌面。并进帧循环。
+        updateHitTest()
+        detectNearbyInteraction()
         let now = DispatchTime.now()
         let elapsedMs = Double(now.uptimeNanoseconds - lastFrame.uptimeNanoseconds) / 1_000_000
         lastFrame = now
@@ -716,14 +725,152 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let dt = UInt32(max(1, min(100, elapsedMs)))
-        da_shell_tick(shell, dt)
-        pet?.tick(dtMs: dt)
-        let code = da_shell_render(shell)
+        let env = ProcessInfo.processInfo.environment
+        let skipTick = env["DA_NOTICK"] == "1"
+        let skipRender = env["DA_NORENDER"] == "1"
+        if !skipTick {
+            da_shell_tick(shell, dt)
+            pet?.tick(dtMs: dt)
+        }
+        let code = skipRender ? 0 : da_shell_render(shell)
         if !firstFrameLogged {
             firstFrameLogged = true
             NSLog("DesktopAssistant: first frame rc=\(code)")
         } else if code != 0 {
             NSLog("DesktopAssistant: render rc=\(code)")
+        }
+        // 这一帧画完再决定下一帧按什么频率跑：静止就降到 idleHz，一动就回 30。
+        applyFrameRateIfNeeded()
+    }
+
+    /// 建/换帧定时器。频率没变就不动，避免每帧重建 runloop source。
+    private func startFrameTimer(hz: Double) {
+        let target = max(0.1, hz)
+        if frameTimer != nil, abs(target - frameHz) < 0.01 { return }
+        frameTimer?.invalidate()
+        frameHz = target
+        lastFrame = DispatchTime.now()
+        NSLog("DesktopAssistant: 帧率 → \(String(format: "%.1f", target))Hz (\(activeReason() ?? "静止"))")
+        let t = Timer.scheduledTimer(withTimeInterval: 1.0 / target, repeats: true) {
+            [weak self] _ in
+            self?.frameTick()
+        }
+        // 30fps 时留 3ms（约 1/10 帧）给系统合并唤醒；越低频越可以放宽。
+        t.tolerance = min(0.05, 0.1 / target)
+        RunLoop.main.add(t, forMode: .common)
+        frameTimer = t
+    }
+
+    /// 指针进了球的近场（1.6 倍半径）就算"人回来了"，先把帧率顶上去，
+    /// 这样 8fps 的静止档不会让点击响应慢半拍。
+    private func detectNearbyInteraction() {
+        let mouse = NSEvent.mouseLocation
+        guard mouse != lastMousePos else { return }
+        lastMousePos = mouse
+        guard let frame = window?.frame else { return }
+        let r = frame.width * 0.8
+        let dx = mouse.x - frame.midX
+        let dy = mouse.y - frame.midY
+        if dx * dx + dy * dy <= r * r {
+            lastInteractionAt = Date()
+        }
+    }
+
+    /// 现在该跑多少帧：有看得见的动态就基础帧率，否则静止档。
+    private func activeReason() -> String? {
+        if Date().timeIntervalSince(launchAt) < 5 { return "启动 5s 内" }
+        if pet?.needsFrames == true { return "宠物在动" }
+        if hoverValue > 0.02 { return "指针在球上" }
+        if menuIsOpen { return "菜单打开" }
+        // 任何自家面板/浮层露着都按交互态跑（设置、网上邻居、云图、快捷键…），
+        // 反正这些时候球本来就在被看。
+        // 状态栏项自己也是个 NSWindow，而且永远"可见"，得排掉。
+        let others = NSApp.windows.filter {
+            $0 !== window && $0.isVisible && !$0.className.contains("StatusBar")
+        }
+        if !others.isEmpty {
+            let names = others.map { "\(type(of: $0))/\($0.title)" }.joined(separator: ",")
+            return "有面板露着(\(names))"
+        }
+        if Date().timeIntervalSince(lastInteractionAt) < 2.5 { return "刚动过指针" }
+        return nil
+    }
+
+    private func wantsActiveFrames() -> Bool { activeReason() != nil }
+
+    private func applyFrameRateIfNeeded() {
+        let active = perfMode ? max(8, baseHz / 2) : baseHz
+        let idle = perfMode ? min(idleHz, 6) : idleHz
+        let reason = activeReason()
+        let hz = reason == nil ? idle : active
+        if reason != lastActiveReason {
+            lastActiveReason = reason
+            NSLog("DesktopAssistant: 帧率档位 = \(String(format: "%.1f", hz))Hz，原因：\(reason ?? "静止")")
+        }
+        startFrameTimer(hz: hz)
+    }
+
+    // MARK: - 不可见就彻底停
+
+    /// 系统睡眠/锁屏/切用户/App 隐藏：把帧定时器整个拆掉，CPU 归零。
+    private func suspendRendering(_ reason: String) {
+        guard !framesSuspended else { return }
+        framesSuspended = true
+        frameTimer?.invalidate()
+        frameTimer = nil
+        frameHz = 0
+        if let shell {
+            da_shell_set_paused(shell, true)
+            lastCorePaused = true
+        }
+        NSLog("DesktopAssistant: 停渲（\(reason)）")
+    }
+
+    private func resumeRendering(_ reason: String) {
+        guard framesSuspended else { return }
+        framesSuspended = false
+        lastFrame = DispatchTime.now()
+        NSLog("DesktopAssistant: 恢复渲染（\(reason)）")
+        // 先按静止档起，下一帧再自己升上去，避免一醒就 30fps 空转。
+        startFrameTimer(hz: idleHz)
+    }
+
+    private func setupRenderSuspendObservers() {
+        let wc = NSWorkspace.shared.notificationCenter
+        wc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) {
+            [weak self] _ in self?.suspendRendering("显示器休眠")
+        }
+        wc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) {
+            [weak self] _ in self?.suspendRendering("系统睡眠")
+        }
+        wc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) {
+            [weak self] _ in self?.suspendRendering("切换用户")
+        }
+        wc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) {
+            [weak self] _ in self?.resumeRendering("显示器唤醒")
+        }
+        wc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) {
+            [weak self] _ in self?.resumeRendering("系统唤醒")
+        }
+        wc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) {
+            [weak self] _ in self?.resumeRendering("会话激活")
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didHideNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.suspendRendering("App 隐藏") }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didUnhideNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.resumeRendering("App 取消隐藏") }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.resumeRendering("App 激活") }
+        // 锁屏不走 NSWorkspace，只有这条分布式通知。
+        let dc = DistributedNotificationCenter.default()
+        dc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) {
+            [weak self] _ in self?.suspendRendering("锁屏")
+        }
+        dc.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) {
+            [weak self] _ in self?.resumeRendering("解锁")
         }
     }
 

@@ -23,13 +23,19 @@ xcodebuild -project shells/ios/DesktopAssistant.xcodeproj \
 
 | 文件 | 作用 |
 |---|---|
-| `DesktopAssistant/TransferStore.swift` | SwiftUI ↔ Rust 传输会话桥，0.6s 轮询 JSON 快照 |
+| `DesktopAssistant/TransferStore.swift` | SwiftUI ↔ Rust 传输会话桥；core 变更事件驱动拉快照（80ms 合并），另有 10s 心跳兜底 |
 | `DesktopAssistant/RootView.swift` | 「附近 / 收件箱」两个 Tab、设备列表、收件箱 |
 | `DesktopAssistant/ChatView.swift` | 会话页：文本 / 文件气泡、状态方块、选择文件 + 发送 |
 | `DesktopAssistant/SettingsView.swift` | 本机口令、设备名、接收目录、诊断 |
 | `DesktopAssistant/FileActions/DocumentTools.swift` | PDF 拆分、docx/doc/rtf/txt → A4 PDF、ZIP 解包 |
 | `DesktopAssistant/FileActions/ZipArchive.swift` | 只读 ZIP 解包（stored / deflate，拒绝路径穿越与符号链接） |
-| `DesktopAssistant/FileActions/FileTools.swift` | 「文件工具」面板，挂在消息气泡 / 收件箱右键菜单上 |
+| `DesktopAssistant/FileActions/FileTools.swift` | 「文件工具」面板：拆分 / 解压 / 转 PDF，结果可另存为、分享、打印、转发 |
+| `DesktopAssistant/FileActions/MessageActions.swift` | 消息长按菜单（与桌面端同一套矩阵）与 sheet 分发 |
+| `DesktopAssistant/FileActions/PrintService.swift` | 系统打印面板、分队列打印、打印机选择 |
+| `DesktopAssistant/FileActions/SimplePrintView.swift` | 简单打印：自建面板 + 手动双面（偶数 → 翻纸 → 奇数 → 补第 1 页） |
+| `DesktopAssistant/FileActions/ShareExport.swift` | 系统分享面板与「存储到文件」导出 |
+| `DesktopAssistant/FileActions/ForwardSheet.swift` | 把收到的文件 / 文本转发到另一台在线设备 |
+| `DesktopAssistant/FileActions/ExternalFiles.swift` | 外部文件入口：微信「用其它方式打开」/ 文件 App 交来的文件入库 |
 | `Frameworks/DaFFI.xcframework` | 由 `core/build-ios.sh` 生成，不进 git |
 
 ## 与 macOS 的差异
@@ -41,6 +47,23 @@ xcodebuild -project shells/ios/DesktopAssistant.xcodeproj \
 - 附近设备不默认展示：点设备页右上角「+」进入扫描页，选中设备后输入口令验证；分组提供「家 / 单位 / 学校 / 自定义」，默认「家」。
 - iOS 进入后台会暂停局域网接收，回前台自动恢复；离线补发（RESUME）尚未实现。
 
+## 外部文件（微信 / 文件 App 打开）
+
+`Info.plist` 注册了 `CFBundleDocumentTypes`（`public.data` / `public.content`，`Alternate` 优先级），
+所以微信「用其它方式打开」和文件 App 的「打开方式」里会出现仔坞。文件经 `onOpenURL` 进来后：
+
+1. 先复制到沙盒临时目录（外部 URL 的授权只在这一瞬有效）；
+2. 调 core 的 `da_transfer_session_ingest_file`，复制进接收目录并登记成一条「已收到」的消息，
+   归属「助手」这个本机会话（网邻里显示为「助手」，只收不发），同名文件自动改名 `xxx (1).ext`，不覆盖；
+3. 自动切到「文件」页并弹提示，可直接进「文件工具」做拆分 / 解压 / 打印 / 分享 / 转发。
+
+## 滑动操作
+
+消息和文件行统一用滑动：**右滑出「删除」**（连同接收目录里的文件一起删，删前二次确认），
+**左滑出「收藏 / 操作」**，点「操作」弹出与长按菜单一致的动作列表。
+文件页的 `List` 用系统 `.swipeActions`；聊天页是 ScrollView + 自绘气泡，用 `FileActions/SwipeActions.swift`
+里的 `SwipeActionRow` 实现同样的手势。
+
 ## 调试钩子（仅 DEBUG 编译）
 
 | 环境变量 | 作用 |
@@ -49,13 +72,17 @@ xcodebuild -project shells/ios/DesktopAssistant.xcodeproj \
 | `DA_IOS_OPEN_SETTINGS=1` | 启动即打开通用设置 |
 | `DA_IOS_LOG_CODE=1` | 把本机口令打到系统日志 |
 | `DA_IOS_DEMO_TEXT` / `DA_IOS_DEMO_FILE` + `DA_IOS_DEMO_CODE` | 自动发一条文本 / 文件，验证 FFI 链路 |
+| `DA_IOS_FILE_TOOLS=/path/to/file` | 启动即打开该文件的「文件工具」面板（配合下面的开关免手点） |
+| `DA_IOS_SPLIT_RULES="1,3,5;2-8"` | 自动按规则拆分 PDF |
+| `DA_IOS_UNZIP=1` / `DA_IOS_CONVERT=1` / `DA_IOS_SIMPLE_PRINT=1` | 自动解压 / 转 PDF / 打开简单打印面板 |
+| `DA_IOS_OPEN_EXTERNAL_FILE=/path/to/file` | 模拟外部 App「用其它方式打开」一个文件 |
 
 模拟器联调时注意：Mac 与模拟器共用宿主机的 UDP 47200，二者不能同时占用；
 可先退出 Mac 版，或只保留一端，再用假设备脚本注入发现包。
 
 ## 尚未实现
 
-- 分享扩展（从相册 / 文件 App 直接分享进来）
+- 分享扩展（从相册 / 文件 App 的分享菜单直接选中仔坞，而不是「用其它方式打开」）
 - 后台接收与离线补发
 - 语音录制、图片多选
 - 真机签名 / TestFlight 分发

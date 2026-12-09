@@ -234,10 +234,11 @@ final class PetController: NSObject, NSMenuDelegate {
         hitTimer = hit
 
         // 1s 扫一次窗口，给"游到窗口边上"当目标。
-        let scan = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        // 1s→2s：窗口边缘对"游过去"的目标不敏感，2 秒够用，顺便少一半唤醒。
+        let scan = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.pushCandidates()
         }
-        scan.tolerance = 0.2
+        scan.tolerance = 0.5
         RunLoop.main.add(scan, forMode: .common)
         scanTimer = scan
         pushCandidates()
@@ -262,7 +263,12 @@ final class PetController: NSObject, NSMenuDelegate {
     }
 
     private func pushCandidates() {
-        guard enabled, !perfMode, let shell = shellProvider() else { return }
+        // 宠物被收起来时（引导、手动隐藏、性能档）就不再枚举全系统窗口：
+        // 看得见才有意义，看不见每秒扫一次纯属浪费唤醒。
+        guard enabled, !perfMode, let panel, panel.isVisible,
+              let shell = shellProvider() else { return }
+        // 调试钩子：量"每秒一次全窗口枚举"到底值多少。
+        if ProcessInfo.processInfo.environment["DA_PET_NOSCAN"] == "1" { return }
         var rects = WindowScanner.candidates(excluding: ProcessInfo.processInfo.processIdentifier)
         // 联调：`DA_PET_FAKE_WIN="x,y,w,h"` 指定一个假窗口，免得受"看不到别的窗口"影响
         if let spec = ProcessInfo.processInfo.environment["DA_PET_FAKE_WIN"] {
