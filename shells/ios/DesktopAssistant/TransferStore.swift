@@ -56,6 +56,27 @@ final class TransferStore: ObservableObject {
     @Published private(set) var needsNameSetup = false
 
     private static let deviceNameKey = "daDeviceName"
+    /// 「已发送」提醒：看过的最后一条时间（秒级时间戳）。
+    private static let sentSeenAtKey = "daSentSeenAt"
+
+    /// 离线排队、对方上线后自动补发成功的消息（core 打 auto_sent 标记）。
+    var autoSentJobs: [TransferJob] {
+        snapshot.jobs
+            .filter { $0.autoSent }
+            .sorted { $0.updatedAt < $1.updatedAt }
+    }
+
+    var sentUnread: Int {
+        let seen = Int64(UserDefaults.standard.integer(forKey: Self.sentSeenAtKey))
+        return autoSentJobs.filter { $0.updatedAt > seen }.count
+    }
+
+    func markSentSeen() {
+        guard let last = autoSentJobs.last else { return }
+        let seen = max(Int64(UserDefaults.standard.integer(forKey: Self.sentSeenAtKey)), last.updatedAt)
+        UserDefaults.standard.set(Int(seen), forKey: Self.sentSeenAtKey)
+        objectWillChange.send()
+    }
 
     private var session: OpaquePointer?
     private var timer: Timer?
@@ -296,7 +317,7 @@ final class TransferStore: ObservableObject {
             }
         }
         refresh()
-        if ok != 0 { lastError = "文本发送失败，请确认对方在线且口令正确" }
+        if ok != 0 { lastError = "文本发送失败，请确认口令正确" }
         return ok == 0
     }
 
@@ -327,7 +348,7 @@ final class TransferStore: ObservableObject {
                 localPaths[job.id] = url
             }
         } else {
-            lastError = "文件发送失败，请确认对方在线且口令正确"
+            lastError = "文件发送失败，请确认口令正确"
         }
         return ok == 0
     }

@@ -56,7 +56,11 @@ enum DocumentTools {
                     continue
                 }
                 if to > maxPage { invalid.append(chunk) }
-                for page in from...min(to, maxPage) { selected.insert(page) }
+                // 起点也可能整段越界（比如只有 1 页却写 2-4），不能直接构造区间。
+                let upper = min(to, maxPage)
+                if from <= upper {
+                    for page in from...upper { selected.insert(page) }
+                }
             } else if let page = Int(chunk), page >= 1 {
                 if page > maxPage { invalid.append(chunk) } else { selected.insert(page) }
             } else {

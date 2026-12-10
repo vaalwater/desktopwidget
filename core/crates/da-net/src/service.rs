@@ -101,7 +101,10 @@ struct PeerRec {
     name: String,
     platform: Platform,
     addr: IpAddr,
+    /// 对端 TCP 端口（传输 / 口令验证用）。
     port: u16,
+    /// 对端的 UDP 发现端口：广播被拦时单播探活得发到这里。
+    discovery_port: u16,
     caps: Vec<String>,
     last_seen: i64,
     trusted: bool,
@@ -343,6 +346,7 @@ impl Service {
                     platform: Platform::from_wire(&platform),
                     addr: ip,
                     port,
+                    discovery_port: port,
                     caps: Caps::all().to_wire(),
                     last_seen: 0,
                     trusted: true,
@@ -477,7 +481,7 @@ impl Service {
                 platform: p.platform.as_str().to_string(),
                 group: group.trim().to_string(),
                 addr: p.addr.to_string(),
-                port: p.port,
+                port: p.discovery_port,
             })
         } else {
             None
@@ -510,7 +514,7 @@ impl Service {
             let mut targets: Vec<SocketAddr> = g
                 .peers
                 .values()
-                .map(|p| SocketAddr::new(p.addr, p.port))
+                .map(|p| SocketAddr::new(p.addr, p.discovery_port))
                 .collect();
             // 信任记录里记过地址的设备也直接敲一遍：广播被拦时这就是唯一的探活手段。
             for t in g.trusted.values() {
@@ -644,7 +648,7 @@ impl Service {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "file".into());
 
-        let (job_id, lock) = {
+        let (job_id, lock, offline) = {
             let mut g = self.inner.lock().unwrap();
             let (peer_key, peer_name, last_seen) = {
                 let peer = g
@@ -653,37 +657,57 @@ impl Service {
                     .ok_or_else(|| anyhow::anyhow!("设备不在列表中"))?;
                 (peer.id.clone(), peer.name.clone(), peer.last_seen)
             };
-            if now_unix() - last_seen > OFFLINE_AFTER_SECS {
-                anyhow::bail!("设备已离线");
-            }
+            // 对方离线也照样入列：状态记「等待」，等它上线由 flush_waiting 补发。
+            let offline = now_unix() - last_seen > OFFLINE_AFTER_SECS;
             let job_id = hex(&random_id());
             g.jobs.push(TransferJob {
                 id: job_id.clone(),
                 peer_id: peer_key.clone(),
                 peer_name,
                 direction: TransferDirection::Send,
-                state: TransferState::Queued,
+                state: if offline {
+                    TransferState::WaitingConnection
+                } else {
+                    TransferState::Queued
+                },
                 file_name: file_name.clone(),
                 size: meta.len(),
                 transferred: 0,
                 sha256_ok: None,
-                error: None,
+                error: if offline {
+                    Some("等待对方上线".into())
+                } else {
+                    None
+                },
                 note: note.clone(),
                 save_path: None,
+                source_path: if offline {
+                    Some(path.to_string_lossy().to_string())
+                } else {
+                    None
+                },
+                queued_code: if offline { Some(code.trim().to_string()) } else { None },
                 kind: PayloadKind::File,
                 text: None,
                 created_at: now_unix(),
                 updated_at: now_unix(),
                 favorite: false,
+            auto_sent: false,
             });
             g.dirty = true;
+            g.changed();
             let lock = g
                 .peer_locks
                 .entry(peer_key)
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone();
-            (job_id, lock)
+            (job_id, lock, offline)
         };
+
+        // 离线：先挂在消息列表里等对方上线，不发线程。
+        if offline {
+            return Ok(job_id);
+        }
 
         let inner = self.inner.clone();
         let peer_id = peer_id.to_string();
@@ -692,18 +716,7 @@ impl Service {
         let worker_job = job_id.clone();
         thread::spawn(move || {
             let _serial = lock.lock().unwrap();
-            if let Err(e) = send_worker(&inner, &worker_job, &peer_id, &path, &code, note) {
-                let mut g = inner.lock().unwrap();
-                if !g.is_canceled(&worker_job) {
-                    let msg = friendly_error(&e);
-                    g.set_job(&worker_job, TransferState::Failed, Some(msg.clone()));
-                    let name = g
-                        .job_mut(&worker_job)
-                        .map(|j| j.file_name.clone())
-                        .unwrap_or_default();
-                    g.notify("send_failed", "发送失败", &format!("{name}：{msg}"));
-                }
-            }
+            run_send_worker(&inner, &worker_job, &peer_id, SendPayload::File { path, code }, note, false);
         });
         Ok(job_id)
     }
@@ -745,11 +758,14 @@ impl Service {
             error: None,
             note,
             save_path: Some(target.to_string_lossy().to_string()),
+            source_path: None,
+            queued_code: None,
             kind: PayloadKind::File,
             text: None,
             created_at: now_unix(),
             updated_at: now_unix(),
             favorite: false,
+        auto_sent: false,
         });
         g.dirty = true;
         g.notify("received", "已加入文件", &file_name);
@@ -774,7 +790,7 @@ impl Service {
             da_types::MAX_TEXT_CHARS
         );
 
-        let (job_id, lock) = {
+        let (job_id, lock, offline) = {
             let mut g = self.inner.lock().unwrap();
             let (peer_key, peer_name, last_seen) = {
                 let peer = g
@@ -783,37 +799,52 @@ impl Service {
                     .ok_or_else(|| anyhow::anyhow!("设备不在列表中"))?;
                 (peer.id.clone(), peer.name.clone(), peer.last_seen)
             };
-            if now_unix() - last_seen > OFFLINE_AFTER_SECS {
-                anyhow::bail!("设备已离线");
-            }
+            // 与发文件一致：对方离线也入列，状态「等待」，上线后由 flush_waiting 补发。
+            let offline = now_unix() - last_seen > OFFLINE_AFTER_SECS;
             let job_id = hex(&random_id());
             g.jobs.push(TransferJob {
                 id: job_id.clone(),
                 peer_id: peer_key.clone(),
                 peer_name,
                 direction: TransferDirection::Send,
-                state: TransferState::Queued,
+                state: if offline {
+                    TransferState::WaitingConnection
+                } else {
+                    TransferState::Queued
+                },
                 file_name: "文本消息".into(),
                 size: 0,
                 transferred: 0,
                 sha256_ok: None,
-                error: None,
+                error: if offline {
+                    Some("等待对方上线".into())
+                } else {
+                    None
+                },
                 note,
                 save_path: None,
+                source_path: None,
+                queued_code: if offline { Some(code.trim().to_string()) } else { None },
                 kind: PayloadKind::Text,
                 text: Some(text.clone()),
                 created_at: now_unix(),
                 updated_at: now_unix(),
                 favorite: false,
+            auto_sent: false,
             });
             g.dirty = true;
+            g.changed();
             let lock = g
                 .peer_locks
                 .entry(peer_key)
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone();
-            (job_id, lock)
+            (job_id, lock, offline)
         };
+
+        if offline {
+            return Ok(job_id);
+        }
 
         let inner = self.inner.clone();
         let peer_id = peer_id.to_string();
@@ -821,14 +852,7 @@ impl Service {
         let worker_job = job_id.clone();
         thread::spawn(move || {
             let _serial = lock.lock().unwrap();
-            if let Err(e) = send_text_worker(&inner, &worker_job, &peer_id, &text, &code) {
-                let mut g = inner.lock().unwrap();
-                if !g.is_canceled(&worker_job) {
-                    let msg = friendly_error(&e);
-                    g.set_job(&worker_job, TransferState::Failed, Some(msg.clone()));
-                    g.notify("send_failed", "发送失败", &msg);
-                }
-            }
+            run_send_worker(&inner, &worker_job, &peer_id, SendPayload::Text { text, code }, None, false);
         });
         Ok(job_id)
     }
@@ -925,12 +949,49 @@ impl Service {
                 platform: Platform::Macos,
                 addr: addr.ip(),
                 port: addr.port(),
+                discovery_port: addr.port(),
                 caps: Caps::all().to_wire(),
                 last_seen: now_unix(),
                 trusted: false,
                 busy: false,
             },
         );
+    }
+
+    /// 测试用：登记一个「已经离线」的设备，模拟对方关掉之后再发消息。
+    #[cfg(test)]
+    pub(crate) fn add_offline_peer_for_test(&self, id: &str, name: &str, addr: SocketAddr) {
+        let mut g = self.inner.lock().unwrap();
+        g.peers.insert(
+            id.to_string(),
+            PeerRec {
+                id: id.to_string(),
+                name: name.to_string(),
+                platform: Platform::Macos,
+                addr: addr.ip(),
+                port: addr.port(),
+                discovery_port: addr.port(),
+                caps: Caps::all().to_wire(),
+                last_seen: now_unix() - OFFLINE_AFTER_SECS - 5,
+                trusted: false,
+                busy: false,
+            },
+        );
+    }
+
+    /// 测试用：把设备置为在线并触发一次补发（等价于收到它的广播包）。
+    #[cfg(test)]
+    pub(crate) fn bring_online_for_test(&self, id: &str, addr: SocketAddr) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(p) = g.peers.get_mut(id) {
+                p.addr = addr.ip();
+                p.port = addr.port();
+                p.discovery_port = addr.port();
+                p.last_seen = now_unix();
+            }
+        }
+        flush_waiting(&self.inner, id);
     }
 
     #[cfg(test)]
@@ -1055,14 +1116,23 @@ fn accept_loop(listener: TcpListener, inner: Arc<Mutex<Inner>>, stopped: Arc<Ato
 }
 
 fn start_discovery(inner: Arc<Mutex<Inner>>, stopped: Arc<AtomicBool>, port: u16) {
+    // 端口被占（多开一个实例、或旧进程还没退干净）时退到临时端口：
+    // 广播照样能发，对方的回复会回到这个临时端口，发现不会整个瘫掉。
     let socket = match UdpSocket::bind(("0.0.0.0", port)) {
         Ok(s) => s,
-        Err(e) => {
-            let msg = format!("UDP 发现端口 {port} 不可用：{e}");
-            log::warn!("{msg}");
-            inner.lock().unwrap().error = Some(msg);
-            return;
-        }
+        Err(e) => match UdpSocket::bind(("0.0.0.0", 0)) {
+            Ok(s) => {
+                let actual = s.local_addr().map(|a| a.port()).unwrap_or(0);
+                log::warn!("UDP 发现端口 {port} 不可用（{e}），改用临时端口 {actual}");
+                s
+            }
+            Err(e2) => {
+                let msg = format!("UDP 发现端口 {port} 不可用：{e2}");
+                log::warn!("{msg}");
+                inner.lock().unwrap().error = Some(msg);
+                return;
+            }
+        },
     };
     let _ = socket.set_broadcast(true);
     let _ = socket.join_multicast_v4(&MULTICAST_GROUP.into(), &[0, 0, 0, 0].into());
@@ -1112,7 +1182,7 @@ fn start_discovery(inner: Arc<Mutex<Inner>>, stopped: Arc<AtomicBool>, port: u16
                     discovery_packet(&g),
                     g.peers
                         .values()
-                        .map(|p| SocketAddr::new(p.addr, p.port))
+                        .map(|p| SocketAddr::new(p.addr, p.discovery_port))
                         .collect::<Vec<_>>(),
                 )
             };
@@ -1164,6 +1234,12 @@ fn process_discovery(inner: &Arc<Mutex<Inner>>, pkt: DiscoveryPacket, src: Socke
     let now = now_unix();
     // 从 trusted_peers.json 种进来的占位记录 last_seen=0，这次真收到包也算首次出现。
     let is_new = g.peers.get(&id).map(|p| p.last_seen == 0).unwrap_or(true);
+    // 之前判离线（或压根没见过）的设备这次发来广播 = 上线，需要补发排队消息。
+    let came_online = g
+        .peers
+        .get(&id)
+        .map(|p| now - p.last_seen > OFFLINE_AFTER_SECS)
+        .unwrap_or(true);
     let is_trusted = g.trusted.contains_key(&id);
     g.peers.insert(
         id.clone(),
@@ -1173,6 +1249,7 @@ fn process_discovery(inner: &Arc<Mutex<Inner>>, pkt: DiscoveryPacket, src: Socke
             platform: Platform::from_wire(&pkt.plat),
             addr: src.ip(),
             port: pkt.port,
+            discovery_port: src.port(),
             caps: pkt.caps,
             last_seen: now,
             trusted: is_trusted,
@@ -1181,7 +1258,7 @@ fn process_discovery(inner: &Arc<Mutex<Inner>>, pkt: DiscoveryPacket, src: Socke
     );
     if is_trusted {
         let ip = src.ip().to_string();
-        let port = pkt.port;
+        let port = src.port();
         if let Some(t) = g.trusted.get_mut(&id) {
             if t.addr != ip || t.port != port {
                 t.addr = ip;
@@ -1197,6 +1274,11 @@ fn process_discovery(inner: &Arc<Mutex<Inner>>, pkt: DiscoveryPacket, src: Socke
         // 老设备每次广播也要叫一声：在线状态是从 last_seen 算出来的，
         // 不发事件的话壳子会一直显示「离线」。
         g.changed();
+    }
+    drop(g);
+    // 上线即补发：把离线期间排队的消息按顺序放出去。
+    if came_online {
+        flush_waiting(inner, &id);
     }
 }
 
@@ -1317,11 +1399,14 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
                 error: None,
                 note: env.note.clone(),
                 save_path: None,
+                source_path: None,
+                queued_code: None,
                 kind: PayloadKind::Text,
                 text: Some(text.clone()),
                 created_at: now_unix(),
                 updated_at: now_unix(),
                 favorite: false,
+            auto_sent: false,
             });
             g.dirty = true;
         }
@@ -1447,11 +1532,14 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
             error: None,
             note: env.note.clone(),
             save_path: None,
+            source_path: None,
+            queued_code: None,
             kind: env.kind,
             text: None,
             created_at: now_unix(),
             updated_at: now_unix(),
             favorite: false,
+        auto_sent: false,
         });
         g.dirty = true;
     }
@@ -1588,16 +1676,142 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
     );
 }
 
+/// 一次待发出的载荷：排队补发时靠它重建 worker 参数。
+enum SendPayload {
+    File { path: PathBuf, code: String },
+    Text { text: String, code: String },
+}
+
+/// 跑一个发送 worker，并把失败统一收口：
+/// 排队补发时如果对端又掉了（还没真正连上），退回「等待」，等下次上线再试。
+fn run_send_worker(
+    inner: &Arc<Mutex<Inner>>,
+    job_id: &str,
+    peer_id: &str,
+    payload: SendPayload,
+    note: Option<String>,
+    queued: bool,
+) {
+    let is_text = matches!(payload, SendPayload::Text { .. });
+    let result = match &payload {
+        SendPayload::File { path, code } => {
+            send_worker(inner, job_id, peer_id, path, code, note, queued)
+        }
+        SendPayload::Text { text, code } => {
+            send_text_worker(inner, job_id, peer_id, text, code, queued)
+        }
+    };
+    let Err(e) = result else { return };
+
+    let mut g = inner.lock().unwrap();
+    if g.is_canceled(job_id) {
+        return;
+    }
+    let msg = friendly_error(&e);
+    if queued {
+        let offline = g
+            .peers
+            .get(peer_id)
+            .map(|p| now_unix() - p.last_seen > OFFLINE_AFTER_SECS)
+            .unwrap_or(true);
+        if offline {
+            if let Some(j) = g.job_mut(job_id) {
+                j.state = TransferState::WaitingConnection;
+                j.error = Some("等待对方上线".into());
+                j.updated_at = now_unix();
+            }
+            g.dirty = true;
+            g.changed();
+            return;
+        }
+    }
+    let name = g
+        .job_mut(job_id)
+        .map(|j| j.file_name.clone())
+        .unwrap_or_default();
+    g.set_job(job_id, TransferState::Failed, Some(msg.clone()));
+    let body = if is_text {
+        msg.clone()
+    } else {
+        format!("{name}：{msg}")
+    };
+    g.notify("send_failed", "发送失败", &body);
+}
+
+/// 设备上线后，把它名下「等待发送」的消息按顺序补发出去。
+fn flush_waiting(inner: &Arc<Mutex<Inner>>, peer_id: &str) {
+    let mut tasks: Vec<(String, SendPayload, Option<String>)> = Vec::new();
+    let lock: Arc<Mutex<()>>;
+    {
+        let mut g = inner.lock().unwrap();
+        for j in g.jobs.iter_mut() {
+            if j.peer_id != peer_id
+                || j.direction != TransferDirection::Send
+                || j.state != TransferState::WaitingConnection
+            {
+                continue;
+            }
+            let code = match j.queued_code.clone() {
+                Some(c) if !c.trim().is_empty() => c,
+                // 没有口令就没法自动发，留在「等待」里等用户手动重发。
+                _ => continue,
+            };
+            let payload = if j.kind == PayloadKind::Text {
+                match j.text.clone() {
+                    Some(t) => SendPayload::Text { text: t, code },
+                    None => continue,
+                }
+            } else {
+                match j.source_path.clone() {
+                    Some(p) => SendPayload::File {
+                        path: PathBuf::from(p),
+                        code,
+                    },
+                    None => continue,
+                }
+            };
+            j.state = TransferState::Queued;
+            j.error = None;
+            j.updated_at = now_unix();
+            tasks.push((j.id.clone(), payload, j.note.clone()));
+        }
+        if tasks.is_empty() {
+            return;
+        }
+        g.dirty = true;
+        g.changed();
+        lock = g
+            .peer_locks
+            .entry(peer_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+    }
+
+    for (job_id, payload, note) in tasks {
+        let inner = inner.clone();
+        let peer = peer_id.to_string();
+        let serial = lock.clone();
+        thread::spawn(move || {
+            let _serial = serial.lock().unwrap();
+            run_send_worker(&inner, &job_id, &peer, payload, note, true);
+        });
+    }
+}
+
 fn send_text_worker(
     inner: &Arc<Mutex<Inner>>,
     job_id: &str,
     peer_id: &str,
     text: &str,
     code: &str,
+    queued: bool,
 ) -> anyhow::Result<()> {
     let (addr, peer_name) = {
         let mut g = inner.lock().unwrap();
-        g.set_job(job_id, TransferState::WaitingConnection, None);
+        // 排队补发时状态已经是「等待中」，别再退回 waiting 让 flush 重复拾取。
+        if !queued {
+            g.set_job(job_id, TransferState::WaitingConnection, None);
+        }
         let peer = g
             .peers
             .get(peer_id)
@@ -1683,14 +1897,27 @@ fn send_text_worker(
         } else {
             Some("对方未确认".into())
         };
+        if ok {
+            j.queued_code = None;
+            j.source_path = None;
+        }
+        j.auto_sent = ok && queued;
         j.updated_at = now_unix();
     }
     let preview: String = text.chars().take(40).collect();
-    g.notify(
-        if ok { "sent" } else { "send_failed" },
-        if ok { "消息已发送" } else { "发送失败" },
-        &format!("{preview} → {peer_name}"),
-    );
+    if queued {
+        g.notify(
+            if ok { "sent" } else { "send_failed" },
+            if ok { "已发送" } else { "发送失败" },
+            &format!("给 {peer_name}：{preview}"),
+        );
+    } else {
+        g.notify(
+            if ok { "sent" } else { "send_failed" },
+            if ok { "消息已发送" } else { "发送失败" },
+            &format!("{preview} → {peer_name}"),
+        );
+    }
     Ok(())
 }
 
@@ -1701,10 +1928,13 @@ fn send_worker(
     path: &Path,
     code: &str,
     note: Option<String>,
+    queued: bool,
 ) -> anyhow::Result<()> {
     let (addr, peer_name) = {
         let mut g = inner.lock().unwrap();
-        g.set_job(job_id, TransferState::WaitingConnection, None);
+        if !queued {
+            g.set_job(job_id, TransferState::WaitingConnection, None);
+        }
         let peer = g
             .peers
             .get(peer_id)
@@ -1868,14 +2098,26 @@ fn send_worker(
         } else {
             Some("对方校验失败".into())
         };
+        if ok {
+            j.queued_code = None;
+            j.source_path = None;
+        }
+        j.auto_sent = ok && queued;
         j.updated_at = now_unix();
     }
-    let title = if ok { "发送完成" } else { "发送失败" };
-    g.notify(
-        if ok { "sent" } else { "send_failed" },
-        title,
-        &format!("{name} → {peer_name}"),
-    );
+    let title = if queued {
+        if ok { "已发送" } else { "发送失败" }
+    } else if ok {
+        "发送完成"
+    } else {
+        "发送失败"
+    };
+    let body = if queued {
+        format!("给 {peer_name}：{name}")
+    } else {
+        format!("{name} → {peer_name}")
+    };
+    g.notify(if ok { "sent" } else { "send_failed" }, title, &body);
     Ok(())
 }
 
@@ -1979,11 +2221,14 @@ mod tests {
             error: None,
             note: None,
             save_path: save_path.map(|p| p.to_string_lossy().to_string()),
+            source_path: None,
+            queued_code: None,
             kind: PayloadKind::File,
             text: None,
             created_at: ts,
             updated_at: ts,
             favorite: false,
+        auto_sent: false,
         });
         g.dirty = true;
     }

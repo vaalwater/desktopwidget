@@ -165,16 +165,21 @@ final class ResultFilesWindowController: NSWindowController, NSTableViewDataSour
     }
 }
 
-/// PDF 拆分规则面板：每行一段规则，语法见 docs/消息操作与文档处理-方案.md。
+/// 「文档拆分」面板：每行一段页码规则，第一段默认 1-总页数。
+/// 「提取奇数页 / 偶数页」把完整页码写进最后一段，与 iOS 端同一套交互。
 final class SplitRulePanel: NSWindowController, NSWindowDelegate {
     var onConfirm: (([String]) -> Void)?
     var onClose: (() -> Void)?
-    private var rows: [NSTextField] = []
+    private let totalPages: Int
+    private let fileName: String
+    private var rows: [(field: NSTextField, row: NSStackView)] = []
     private var stack: NSStackView!
 
-    init() {
+    init(totalPages: Int, fileName: String) {
+        self.totalPages = max(totalPages, 1)
+        self.fileName = fileName
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 386),
             styleMask: [.titled, .closable], backing: .buffered, defer: false
         )
         window.title = "文档拆分"
@@ -188,8 +193,20 @@ final class SplitRulePanel: NSWindowController, NSWindowDelegate {
 
     private func buildUI() {
         guard let content = window?.contentView else { return }
-        let hint = NSTextField(labelWithString: "每段一行：1,3,5 抽取第 1/3/5 页；2-8 抽取第 2 到 8 页。每段生成一个 PDF。")
-        hint.frame = NSRect(x: 16, y: 282, width: 448, height: 30)
+        let name = NSTextField(labelWithString: fileName)
+        name.frame = NSRect(x: 16, y: 362, width: 448, height: 18)
+        name.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        name.lineBreakMode = .byTruncatingMiddle
+        name.toolTip = fileName
+        content.addSubview(name)
+
+        let pages = NSTextField(labelWithString: "总页数：\(totalPages) 页")
+        pages.frame = NSRect(x: 16, y: 340, width: 448, height: 18)
+        pages.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        content.addSubview(pages)
+
+        let hint = NSTextField(labelWithString: "1,3,5 是提取第 1、3、5 页，1-5 是第 1 到第 5 页。每段生成一个新文档。")
+        hint.frame = NSRect(x: 16, y: 316, width: 448, height: 20)
         hint.font = NSFont.systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
         hint.lineBreakMode = .byWordWrapping
@@ -201,23 +218,36 @@ final class SplitRulePanel: NSWindowController, NSWindowDelegate {
         stack.alignment = .leading
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
-        let scroll = NSScrollView(frame: NSRect(x: 16, y: 96, width: 448, height: 174))
-        scroll.documentView = stack
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 96, width: 448, height: 214))
+        // 用翻转容器当 documentView，否则第一段会被拉到滚动区底部。
+        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: 448, height: 214))
+        doc.addSubview(stack)
+        scroll.documentView = doc
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         content.addSubview(scroll)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor, constant: 4),
-            stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor, constant: 4),
-            stack.widthAnchor.constraint(equalTo: scroll.widthAnchor, constant: -12),
+            stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 4),
+            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 4),
+            stack.widthAnchor.constraint(equalTo: doc.widthAnchor, constant: -12),
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
         ])
-        addRow("1,3,5")
-        addRow("2-8")
+        addRow("1-\(totalPages)")
 
-        let add = NSButton(title: "添加一段", target: self, action: #selector(addRowButton))
+        let add = NSButton(title: "文档分段", target: self, action: #selector(addRowButton))
         add.frame = NSRect(x: 16, y: 56, width: 100, height: 28)
         add.bezelStyle = .rounded
         content.addSubview(add)
+
+        let odd = NSButton(title: "提取奇数页", target: self, action: #selector(fillOdd))
+        odd.frame = NSRect(x: 124, y: 56, width: 96, height: 28)
+        odd.bezelStyle = .rounded
+        content.addSubview(odd)
+
+        let even = NSButton(title: "提取偶数页", target: self, action: #selector(fillEven))
+        even.frame = NSRect(x: 228, y: 56, width: 96, height: 28)
+        even.bezelStyle = .rounded
+        content.addSubview(even)
 
         let cancel = NSButton(title: "取消", target: self, action: #selector(cancel))
         cancel.frame = NSRect(x: 336, y: 16, width: 60, height: 28)
@@ -233,23 +263,62 @@ final class SplitRulePanel: NSWindowController, NSWindowDelegate {
 
     private func addRow(_ value: String = "") {
         let field = NSTextField(string: value)
-        field.placeholderString = "例如 1,3,5 或 2-8"
+        field.placeholderString = "例如 1,3,5 或 1-5"
         field.font = NSFont.systemFont(ofSize: 12)
-        field.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(field)
-        NSLayoutConstraint.activate([
-            field.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -8),
-            field.heightAnchor.constraint(equalToConstant: 24),
-        ])
-        rows.append(field)
+        field.heightAnchor.constraint(equalToConstant: 24).isActive = true
+
+        let row = NSStackView(views: [field])
+        row.orientation = .horizontal
+        row.spacing = 6
+        field.widthAnchor.constraint(equalToConstant: 356).isActive = true
+        stack.addArrangedSubview(row)
+        row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -8).isActive = true
+        rows.append((field, row))
+        refreshDeleteButtons()
+    }
+
+    /// 第一段不能删；后面每段右侧挂一个减号。
+    private func refreshDeleteButtons() {
+        for (index, item) in rows.enumerated() {
+            let existing = item.row.arrangedSubviews.compactMap { $0 as? NSButton }.first
+            if index == 0 {
+                existing?.removeFromSuperview()
+            } else if existing == nil {
+                let remove = NSButton(title: "－", target: self, action: #selector(removeRow(_:)))
+                remove.bezelStyle = .circular
+                remove.tag = index
+                remove.toolTip = "删除这一段"
+                item.row.addArrangedSubview(remove)
+            } else {
+                existing?.tag = index
+            }
+        }
     }
 
     @objc private func addRowButton() { addRow() }
 
+    @objc private func removeRow(_ sender: NSButton) {
+        guard sender.tag > 0, sender.tag < rows.count else { return }
+        let item = rows.remove(at: sender.tag)
+        stack.removeArrangedSubview(item.row)
+        item.row.removeFromSuperview()
+        refreshDeleteButtons()
+    }
+
+    /// 快捷按钮只改最后一段：多段时不会覆盖前面已经填好的规则。
+    private func fill(last pages: [Int]) {
+        guard !pages.isEmpty else { return }
+        let text = pages.map(String.init).joined(separator: ",")
+        (rows.last?.field ?? rows[0].field).stringValue = text
+    }
+
+    @objc private func fillOdd() { fill(last: stride(from: 1, through: totalPages, by: 2).map { $0 }) }
+    @objc private func fillEven() { fill(last: stride(from: 2, through: totalPages, by: 2).map { $0 }) }
+
     @objc private func cancel() { window?.close() }
 
     @objc private func confirm() {
-        let rules = rows.map { $0.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let rules = rows.map { $0.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !rules.isEmpty else {
             let a = NSAlert()
@@ -268,4 +337,9 @@ final class SplitRulePanel: NSWindowController, NSWindowDelegate {
         onClose = nil
         onConfirm = nil
     }
+}
+
+/// NSStackView 放进 NSScrollView 时用得上：让内容从顶部开始排。
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
 }

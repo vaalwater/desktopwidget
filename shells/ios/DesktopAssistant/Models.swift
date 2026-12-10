@@ -55,9 +55,12 @@ struct TransferJob: Decodable, Identifiable {
     var updatedAt: Int64 = 0
     /// 收藏：收藏的消息不会被保留期清理，收藏的文件也不会被物理删除。
     var favorite: Bool = false
+    /// 离线排队、对方上线后自动补发的那条：提醒列表靠它筛选。
+    var autoSent: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id, direction, state, size, transferred, error, note, kind, text, favorite
+        case autoSent = "auto_sent"
         case peerID = "peer_id"
         case peerName = "peer_name"
         case fileName = "file_name"
@@ -91,7 +94,8 @@ struct TransferJob: Decodable, Identifiable {
 
     var statusLabel: String {
         switch state {
-        case "queued", "waiting_connection": return "待发送"
+        case "waiting_connection": return "等待"
+        case "queued": return "待发送"
         case "sending": return "发送中"
         case "receiving": return "接收中"
         case "received": return "已送达"

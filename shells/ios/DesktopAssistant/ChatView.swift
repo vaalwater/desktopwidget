@@ -158,7 +158,7 @@ struct ChatView: View {
             Button("选择文件") { showImporter = true }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("照片可先编辑再发送，最多一次选 9 张。")
+            Text("最多一次选 9 张；选一张会先进编辑，多选则直接加入待发送。")
         }
         .sheet(item: $codeRequest) { request in
             CodePromptView(peer: request.peer) { code in
@@ -232,6 +232,16 @@ struct ChatView: View {
                 store.setCode(code, for: peer.id)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                     _ = store.sendText(text, to: currentPeer, code: code)
+                }
+            } else if env["DA_IOS_PHOTO_EDIT"] == "1" {
+                // 布局回归：造一张测试图直接进编辑页，验证剪裁框和标注笔。
+                didAutoSend = true
+                if let url = try? Self.makeTestPhoto() {
+                    let staged = (try? store.stagePickedFile(url)) ?? url
+                    pendingFiles = [staged]
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        editingPhoto = EditablePhoto(index: 0, url: staged)
+                    }
                 }
             } else if let path = env["DA_IOS_DEMO_FILE"] {
                 didAutoSend = true
@@ -546,8 +556,10 @@ struct ChatView: View {
         if !staged.isEmpty {
             let start = pendingFiles.count
             pendingFiles.append(contentsOf: staged)
-            // 选完照片先进入编辑，确认后再发送。
-            editingPhoto = EditablePhoto(index: start, url: staged[0])
+            // 只有单选才顺带进编辑；多选直接排进待发送，想修哪张再点缩略图。
+            if staged.count == 1 {
+                editingPhoto = EditablePhoto(index: start, url: staged[0])
+            }
         }
     }
 
@@ -562,6 +574,56 @@ struct ChatView: View {
             errorMessage = "保存编辑后的照片失败：\(error.localizedDescription)"
         }
     }
+
+    #if DEBUG
+    /// 编辑页回归用的测试图：斜向渐变 + 九宫格 + 一段文字，方便看剪裁和笔迹对不上。
+    static func makeTestPhoto() throws -> URL {
+        let size = CGSize(width: 1200, height: 900)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let colors = [UIColor.systemTeal.cgColor, UIColor.systemIndigo.cgColor]
+            if let gradient = CGGradient(
+                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colors: colors as CFArray,
+                locations: [0, 1]
+            ) {
+                ctx.cgContext.drawLinearGradient(
+                    gradient,
+                    start: .zero,
+                    end: CGPoint(x: size.width, y: size.height),
+                    options: []
+                )
+            }
+            ctx.cgContext.setStrokeColor(UIColor.white.withAlphaComponent(0.5).cgColor)
+            ctx.cgContext.setLineWidth(2)
+            for i in 1...5 {
+                let x = size.width * CGFloat(i) / 6
+                ctx.cgContext.move(to: CGPoint(x: x, y: 0))
+                ctx.cgContext.addLine(to: CGPoint(x: x, y: size.height))
+                let y = size.height * CGFloat(i) / 6
+                ctx.cgContext.move(to: CGPoint(x: 0, y: y))
+                ctx.cgContext.addLine(to: CGPoint(x: size.width, y: y))
+            }
+            ctx.cgContext.strokePath()
+            let text = "测试图片 1200×900"
+            text.draw(
+                at: CGPoint(x: 60, y: 60),
+                withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 64, weight: .bold),
+                    .foregroundColor: UIColor.white
+                ]
+            )
+        }
+        guard let data = image.jpegData(compressionQuality: 0.92) else {
+            throw NSError(domain: "PhotoEditor", code: 2, userInfo: [NSLocalizedDescriptionKey: "造图失败"])
+        }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photo-edit-test.jpg")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+    #endif
 
     private func writeJPEG(_ image: UIImage) throws -> URL {
         guard let data = image.jpegData(compressionQuality: 0.92) else {

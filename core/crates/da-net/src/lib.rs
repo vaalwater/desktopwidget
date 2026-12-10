@@ -161,4 +161,74 @@ mod tests {
             0
         );
     }
+    /// 对方离线时也要能发：消息进列表停在「等待」，设备上线后自动补发。
+    #[test]
+    fn offline_message_waits_then_flushes() {
+        let ta = TempDir::new("qa");
+        let tb = TempDir::new("qb");
+        let sa = Service::start(Config {
+            name: "A".into(),
+            receive_dir: ta.path().join("recv"),
+            state_dir: ta.path().join("state"),
+            discovery_port: 0,
+        })
+        .unwrap();
+        let sb = Service::start(Config {
+            name: "B".into(),
+            receive_dir: tb.path().join("recv"),
+            state_dir: tb.path().join("state"),
+            discovery_port: 0,
+        })
+        .unwrap();
+
+        let peer = sb.id();
+        sa.add_offline_peer_for_test(&peer, "B", sb.tcp_addr());
+        let job = sa
+            .send_text(&peer, "离线也能发", &sb.code(), None)
+            .expect("离线入列不应报错");
+
+        let snap = sa.snapshot();
+        let queued = snap.jobs.iter().find(|j| j.id == job).expect("job");
+        assert_eq!(queued.state, da_types::TransferState::WaitingConnection);
+        assert_eq!(queued.error.as_deref(), Some("等待对方上线"));
+        assert!(snap.notifications.iter().all(|n| n.kind != "sent"), "还没发出去不该报已发送");
+
+        // 模拟对方上线：补发应把这条「等待」消息真正送到 B。
+        sa.bring_online_for_test(&peer, sb.tcp_addr());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snap = sa.snapshot();
+            let j = snap.jobs.iter().find(|j| j.id == job).unwrap();
+            if j.state == da_types::TransferState::Received {
+                break;
+            }
+            assert!(
+                j.state != da_types::TransferState::Failed,
+                "补发失败：{:?}",
+                j.error
+            );
+            assert!(std::time::Instant::now() < deadline, "补发超时");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let after = sa.snapshot();
+        let done = after.jobs.iter().find(|j| j.id == job).unwrap();
+        assert!(done.auto_sent, "补发成功的消息要打 auto_sent 标记");
+
+        let sent = sa
+            .snapshot()
+            .notifications
+            .into_iter()
+            .find(|n| n.kind == "sent" && n.title == "已发送")
+            .expect("上后补发要留一条「已发送」提醒");
+        assert!(sent.body.contains("给 B"), "提醒文案应为「给 B：…」，实际 {}", sent.body);
+
+        let got = sb
+            .snapshot()
+            .jobs
+            .into_iter()
+            .find(|j| j.kind == da_types::PayloadKind::Text)
+            .expect("receiver job");
+        assert_eq!(got.text.as_deref(), Some("离线也能发"));
+    }
 }

@@ -8,7 +8,7 @@ struct RootView: View {
     @State private var showNameSetup = false
     @State private var showAudioSettings = false
     @State private var showMusicSettings = false
-    // 外部 App 交进来的文件：入库后弹一条提示，可以直接进「文件工具」。
+    // 外部 App 交进来的文件：入库后直接进「助手」会话，失败才提示。
     @State private var externalNotice: ExternalNotice?
     @State private var externalChatPeer: Peer?
     @State private var externalAction: FileActionSheet?
@@ -88,8 +88,8 @@ struct RootView: View {
                 return Alert(
                     title: Text("已收到外部文件"),
                     message: Text("已保存为「\(url.lastPathComponent)」，在文件页可以拆分、解压、打印或转发。"),
-                    primaryButton: .default(Text("文件工具…")) {
-                        externalAction = .tools(FileToolsRequest(url: url))
+                    primaryButton: .default(Text("去文件页")) {
+                        tab = .files
                     },
                     secondaryButton: .cancel(Text("好"))
                 )
@@ -804,6 +804,7 @@ struct NearbyView: View {
     @State private var selectedPeer: Peer?
     @State private var showScanner = false
     @State private var isProbing = false
+    @State private var showSentList = false
 
     /// 手工探活：给记得地址的设备各发一个发现包，等一秒再拉快照。
     private func probePeers() {
@@ -843,6 +844,23 @@ struct NearbyView: View {
                     .font(.system(size: 34, weight: .bold))
                     .foregroundStyle(.white)
                 Spacer()
+                Button { showSentList = true } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: store.sentUnread > 0 ? "bell.badge.fill" : "bell")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(store.sentUnread > 0 ? Color.red : .white)
+                            .frame(width: 40, height: 40)
+                            .background(.ultraThinMaterial, in: Circle())
+                        if store.sentUnread > 0 {
+                            Circle()
+                                .fill(.red)
+                                .frame(width: 8, height: 8)
+                                .offset(x: 2, y: 2)
+                        }
+                    }
+                }
+                .accessibilityLabel("已发送提醒")
+                .padding(.trailing, 8)
                 Button(action: probePeers) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 16, weight: .semibold))
@@ -896,6 +914,9 @@ struct NearbyView: View {
                 ChatView(peer: peer)
             }
         }
+        .sheet(isPresented: $showSentList) {
+            SentNoticesSheet().environmentObject(store)
+        }
         .sheet(isPresented: $showScanner) {
             ScanNearbyView { added in
                 showScanner = false
@@ -923,6 +944,10 @@ struct NearbyView: View {
         if !showScanner,
            ProcessInfo.processInfo.environment["DA_IOS_OPEN_SCAN"] == "1" {
             showScanner = true
+        }
+        if !showSentList,
+           ProcessInfo.processInfo.environment["DA_IOS_SENT_LIST"] == "1" {
+            showSentList = true
         }
         #endif
     }
@@ -1069,6 +1094,69 @@ struct ScanNearbyView: View {
               let peer = candidates.first(where: { $0.name == name }) else { return }
         debugTarget = peer
         #endif
+    }
+}
+
+/// 「已发送」提醒：对方离线时排队的消息，等它上线自动补发之后在这里留一条。
+struct SentNoticesSheet: View {
+    @EnvironmentObject private var store: TransferStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var items: [TransferJob] {
+        Array(store.autoSentJobs.reversed())
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if items.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "tray")
+                            .font(.system(size: 34, weight: .light))
+                            .foregroundStyle(.secondary)
+                        Text("还没有补发成功的消息")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Text("对方离线时发的内容会先排队，等它上线自动发出后记在这里。")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 36)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(items) { job in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(Self.line(job))
+                                .font(.subheadline)
+                            Text(Self.time(job.updatedAt))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .navigationTitle("已发送")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .onAppear { store.markSentSeen() }
+    }
+
+    private static func line(_ job: TransferJob) -> String {
+        let what = job.isText ? (job.text ?? "文本消息") : job.fileName
+        return "给 \(job.peerName)：\(what)"
+    }
+
+    private static func time(_ at: Int64) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "M月d日 HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(at)))
     }
 }
 
@@ -1237,9 +1325,18 @@ struct InboxView: View {
                                 .frame(width: 38, height: 38)
                                 .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(job.fileName)
-                                    .lineLimit(1)
-                                    .foregroundStyle(.white)
+                                HStack(spacing: 4) {
+                                    Text(job.fileName)
+                                        .lineLimit(1)
+                                        .foregroundStyle(.white)
+                                    // 收藏过的文件在列表里就直接带星标，不用左滑才看得到。
+                                    if job.favorite {
+                                        Image(systemName: "star.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.yellow)
+                                            .accessibilityLabel("已收藏")
+                                    }
+                                }
                                 Text("\(job.peerName) · \(job.sizeLabel) · \(job.timeLabel)")
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.55))
@@ -1346,10 +1443,15 @@ struct InboxView: View {
         .onAppear {
             store.markFilesSeen()
             #if DEBUG
-            // 调试钩子：DA_IOS_FILE_TOOLS=/path/to/file 直接打开文件工具面板，
-            // 用来在没有对端设备时回归拆分 / 解压 / 打印面板。
+            // 调试钩子：DA_IOS_FILE_TOOLS=/path/to/file 直接打开对应工具页，
+            // zip 进「解压查看」，其余进「文档拆分」，用来回归拆分 / 解压。
             if let path = ProcessInfo.processInfo.environment["DA_IOS_FILE_TOOLS"], !path.isEmpty {
-                fileAction = .tools(FileToolsRequest(url: URL(fileURLWithPath: path)))
+                let url = URL(fileURLWithPath: path)
+                if DocumentTools.ext(url.lastPathComponent) == "zip" {
+                    fileAction = .unzip(url)
+                } else {
+                    fileAction = .split(url)
+                }
             }
             #endif
         }

@@ -237,6 +237,10 @@ int32_t da_transfer_verify_peer(DaShell *shell, const char *peer_id_hex,
 int32_t da_transfer_announce(DaShell *shell);
 /// 取消未完成任务。
 int32_t da_transfer_cancel(DaShell *shell, const char *job_id_hex);
+/// 删除一条消息（连同接收目录里的文件）。0 成功 / -1 失败。
+int32_t da_transfer_delete_job(DaShell *shell, const char *job_id_hex);
+/// 从「我的设备」移除；附近仍会发现，重新添加需再输口令。
+int32_t da_transfer_forget_peer(DaShell *shell, const char *peer_id_hex);
 /// 清掉已完成 / 失败 / 取消的任务。
 int32_t da_transfer_clear_finished(DaShell *shell);
 /// 自定义接收文件夹：0 成功，-1 参数错，-2 不可写/创建失败。

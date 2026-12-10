@@ -268,6 +268,12 @@ pub struct TransferJob {
     pub error: Option<String>,
     pub note: Option<String>,
     pub save_path: Option<String>,
+    /// 离线排队时的源文件路径：对方上线后靠它自动补发，发完清空。
+    #[serde(default)]
+    pub source_path: Option<String>,
+    /// 离线排队时暂存的连接口令：对方上线后自动补发用，发完清空。
+    #[serde(default)]
+    pub queued_code: Option<String>,
     /// 载荷类型；旧快照缺省按文件处理。
     #[serde(default)]
     pub kind: PayloadKind,
@@ -279,6 +285,9 @@ pub struct TransferJob {
     /// 用户收藏：收藏的消息不会被保留期清理掉，收藏的文件也不会被物理删除。
     #[serde(default)]
     pub favorite: bool,
+    /// 这条是「离线排队、对方上线后自动补发」的：壳子据此在提醒里列一条「已发送」。
+    #[serde(default)]
+    pub auto_sent: bool,
 }
 
 /// 设备列表项（快照 / UI 用，不含密钥材料）。

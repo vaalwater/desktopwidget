@@ -4,7 +4,8 @@
 import SwiftUI
 
 enum FileActionSheet: Identifiable {
-    case tools(FileToolsRequest)
+    case split(URL)
+    case unzip(URL)
     case share(ShareRequest)
     case export(URL)
     case simplePrint(url: URL, tempDir: URL?)
@@ -12,7 +13,8 @@ enum FileActionSheet: Identifiable {
 
     var id: String {
         switch self {
-        case .tools(let request): return "tools-\(request.id)"
+        case .split(let url): return "split-\(url.path)"
+        case .unzip(let url): return "unzip-\(url.path)"
         case .share(let request): return "share-\(request.id)"
         case .export(let url): return "export-\(url.path)"
         case .simplePrint(let url, _): return "simple-\(url.path)"
@@ -100,9 +102,10 @@ enum MessageActionCatalog {
                 PrintEntry.systemPrint(url: url, failure: onFailure)
             })
         }
-        if ext == "pdf" {
+        // 「文档拆分」是独立功能页，PDF 直接拆，docx / txt 等先导出临时 PDF。
+        if DocumentSplitView.supports(url) {
             items.append(MessageActionItem(id: "split", title: "文档拆分…", systemImage: "scissors") {
-                sheet.wrappedValue = .tools(FileToolsRequest(url: url, intent: .split))
+                sheet.wrappedValue = .split(url)
             })
         }
         if ext == "pdf" || ext == "docx" {
@@ -119,7 +122,7 @@ enum MessageActionCatalog {
         }
         if ext == "zip" {
             items.append(MessageActionItem(id: "unzip", title: "解压查看…", systemImage: "archivebox") {
-                sheet.wrappedValue = .tools(FileToolsRequest(url: url, intent: .unzip))
+                sheet.wrappedValue = .unzip(url)
             })
         }
         return items
@@ -186,8 +189,10 @@ struct FileActionSheetHost: ViewModifier {
         content
             .sheet(item: $sheet) { action in
                 switch action {
-                case .tools(let request):
-                    FileToolsSheet(url: request.url, intent: request.intent)
+                case .split(let url):
+                    DocumentSplitView(url: url)
+                case .unzip(let url):
+                    UnzipView(url: url)
                 case .share(let request):
                     ShareSheet(items: request.items) { sheet = nil }
                         .presentationDetents([.medium, .large])

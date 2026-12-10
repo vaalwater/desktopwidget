@@ -119,12 +119,12 @@ struct ForwardSheet: View {
     private func send(to peer: Peer, code: String) {
         if let url = request.fileURL {
             guard store.sendFile(at: url, note: "转发", to: peer, code: code) else {
-                errorMessage = "转发失败，请确认对方在线且口令正确。"
+                errorMessage = "转发失败，请确认口令正确。"
                 return
             }
         } else if let text = request.text {
             guard store.sendText("转发：" + text, to: peer, code: code) else {
-                errorMessage = "转发失败，请确认对方在线或口令正确。"
+                errorMessage = "转发失败，请确认口令正确。"
                 return
             }
         } else {

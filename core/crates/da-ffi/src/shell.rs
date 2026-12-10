@@ -1903,6 +1903,35 @@ pub extern "C" fn da_transfer_cancel(shell: *mut DaShell, job_id_hex: *const c_c
     0
 }
 
+/// 删除一条消息（连同接收目录里的文件）。0 成功 / -1 失败。
+#[no_mangle]
+pub extern "C" fn da_transfer_delete_job(shell: *mut DaShell, job_id_hex: *const c_char) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(job) = (unsafe { ffi_str(job_id_hex) }) else {
+        return -1;
+    };
+    if shell.core.transfer_delete_job(job) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// 从「我的设备」移除；附近仍会发现，重新添加需再输口令。0 成功 / -1 参数错。
+#[no_mangle]
+pub extern "C" fn da_transfer_forget_peer(shell: *mut DaShell, peer_id_hex: *const c_char) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(peer) = (unsafe { ffi_str(peer_id_hex) }) else {
+        return -1;
+    };
+    shell.core.transfer_forget_peer(peer);
+    0
+}
+
 /// 清掉已完成/失败/取消的任务，进行中的保留。
 #[no_mangle]
 pub extern "C" fn da_transfer_clear_finished(shell: *mut DaShell) -> i32 {
@@ -2046,6 +2075,8 @@ mod tests {
         assert_eq!(da_transfer_verify_peer(null, std::ptr::null(), std::ptr::null(), std::ptr::null()), -1);
         assert_eq!(da_transfer_announce(null), -1);
         assert_eq!(da_transfer_cancel(null, std::ptr::null()), -1);
+        assert_eq!(da_transfer_delete_job(null, std::ptr::null()), -1);
+        assert_eq!(da_transfer_forget_peer(null, std::ptr::null()), -1);
         assert_eq!(da_transfer_clear_finished(null), -1);
         assert_eq!(da_transfer_set_receive_dir(null, std::ptr::null()), -1);
         assert_eq!(da_transfer_set_favorite(null, std::ptr::null(), 1), -1);
