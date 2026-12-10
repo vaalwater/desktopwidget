@@ -326,3 +326,22 @@ struct ImagePreviewView: View {
         }
     }
 }
+/// 前台常亮开关：默认开，设置里可以关掉（关掉后按系统时间熄屏）。
+enum KeepAwake {
+    static let key = "daKeepAwake"
+
+    static var enabled: Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? true
+    }
+
+    static func set(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: key)
+        refresh()
+    }
+
+    /// 只在应用可见时接管自动熄屏；后台一律还给系统。
+    static func refresh() {
+        let visible = UIApplication.shared.applicationState != .background
+        UIApplication.shared.isIdleTimerDisabled = visible && enabled
+    }
+}

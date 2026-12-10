@@ -16,6 +16,7 @@ struct SettingsView: View {
     @State private var pruneHint = ""
     @State private var pruneConfirmDays: Int?
     @State private var powerMode = PowerMode.current
+    @State private var keepAwake = KeepAwake.enabled
 
     /// 三档各自的说明，切档时正文跟着变。
     private var powerModeHint: String {
@@ -266,6 +267,16 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     Text(powerModeHint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle("前台保持常亮", isOn: Binding(
+                        get: { keepAwake },
+                        set: { on in
+                            keepAwake = on
+                            KeepAwake.set(on)
+                        }
+                    ))
+                    Text("关闭后按系统时间自动熄屏；网上邻居收发文件需要应用保持在前台。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } header: {

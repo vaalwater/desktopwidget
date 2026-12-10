@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct DesktopAssistantApp: App {
@@ -23,13 +24,23 @@ struct DesktopAssistantApp: App {
                 .onOpenURL { url in
                     ExternalOpenBus.shared.deliver(url)
                 }
+                // 冷启动时 scenePhase 未必会发一次 active，这里兜一手。
+                .onAppear {
+                    KeepAwake.refresh()
+                }
         }
         .onChange(of: scenePhase) { _, phase in
             // 后台/锁屏：场景停刷、轮询停摆；回来再恢复。
             EnvEngine.shared.setAppActive(phase == .active)
+            // 前台常亮：传文件、等对端连接时锁屏会断掉会话；设置里可以关。
+            KeepAwake.refresh()
             if phase == .active {
+                store.appDidBecomeActive()
                 store.announce()
                 store.refresh()
+            } else if phase == .background {
+                // 正在传文件时申请几十秒收尾时间，让当前文件尽量落盘。
+                store.appDidEnterBackground()
             }
         }
     }

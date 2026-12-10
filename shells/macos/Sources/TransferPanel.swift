@@ -191,7 +191,6 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         addButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: "添加")
         addButton.imagePosition = .imageLeading
         addButton.imageScaling = .scaleProportionallyDown
-        addButton.contentInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         addButton.frame = NSRect(x: 98, y: 581, width: 52, height: 22)
         addButton.toolTip = "用口令验证并添加附近设备"
         sidebar.addSubview(addButton)
@@ -204,7 +203,6 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         refreshButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新")
         refreshButton.imagePosition = .imageLeading
         refreshButton.imageScaling = .scaleProportionallyDown
-        refreshButton.contentInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         refreshButton.frame = NSRect(x: 156, y: 581, width: 52, height: 22)
         refreshButton.toolTip = "向上次记录的设备发一轮探活包"
         sidebar.addSubview(refreshButton)
@@ -1616,11 +1614,9 @@ extension TransferPanel {
         add("分享给微信", #selector(shareToWeChat(_:)))
         if !isText(job) {
             add("另存为…", #selector(saveAsMessage(_:)), enabled: file != nil)
+            add("在访达中显示", #selector(revealJobFile(_:)), enabled: file != nil)
         }
         let e = ext(job)
-        if DocumentTools.isDocument(e) {
-            add("打印…", #selector(printDocument(_:)), enabled: file != nil)
-        }
         if DocumentTools.isDocument(e) {
             add("文档拆分…", #selector(splitDocument(_:)), enabled: file != nil)
             add("简单打印…", #selector(simplePrintMessage(_:)), enabled: file != nil)
@@ -1657,19 +1653,15 @@ extension TransferPanel {
             let row = filesTable.clickedRow >= 0 ? filesTable.clickedRow : filesTable.selectedRow
             let list = sortedFiles()
             guard row >= 0, row < list.count else { return }
-            let job = list[row]
-            let reveal = NSMenuItem(
-                title: "在访达中显示", action: #selector(revealJobFile(_:)), keyEquivalent: ""
-            )
-            reveal.target = self
-            reveal.representedObject = job
-            reveal.isEnabled = localURL(for: job) != nil
-            menu.addItem(reveal)
-            menu.addItem(.separator())
-            let del = NSMenuItem(title: "删除消息…", action: #selector(deleteJob(_:)), keyEquivalent: "")
-            del.target = self
-            del.representedObject = job
-            menu.addItem(del)
+            // 右键顺手选中这一行，操作结果在列表里看得见。
+            if filesTable.clickedRow >= 0, filesTable.selectedRow != row {
+                filesTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            // 和会话气泡用同一套菜单，避免两处操作项对不上。
+            let shared = actionMenu(for: list[row])
+            for item in shared.items {
+                menu.addItem(item)
+            }
         }
     }
 
@@ -1824,30 +1816,6 @@ extension TransferPanel {
             try FileManager.default.copyItem(at: url, to: dest)
         } catch {
             alertSheet("另存为失败：\(error.localizedDescription)")
-        }
-    }
-
-    @objc private func printDocument(_ sender: NSMenuItem) {
-        guard let job = sender.representedObject as? [String: Any],
-              let url = localURL(for: job) else { return }
-        do {
-            let result = try DocumentTools.printablePDF(for: url, ext: ext(job))
-            defer {
-                if result.temporary {
-                    DocumentTools.removeTempDir(result.url.deletingLastPathComponent())
-                }
-            }
-            guard let doc = PDFDocument(url: result.url),
-                  let op = doc.printOperation(
-                      for: NSPrintInfo.shared, scalingMode: .pageScaleToFit, autoRotate: true
-                  ) else {
-                alertSheet("无法打开打印面板，这个文件可能不受支持。")
-                return
-            }
-            op.showsPrintPanel = true
-            op.run()
-        } catch {
-            alertSheet("打印失败：\(error.localizedDescription)")
         }
     }
 

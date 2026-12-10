@@ -181,7 +181,9 @@ final class TransferStore: ObservableObject {
     func refresh() {
         // 只挡后台；不能挡 .inactive——冷启动时 Scene 变 active 比 UIApplication
         // 状态早一步，低电量模式下自动轮询又停摆，会被卡成「永远空列表」。
-        guard UIApplication.shared.applicationState != .background else { return }
+        // 例外：攥着后台收尾时间时要照常刷新，否则任务传完也发现不了，白白耗到过期。
+        guard backgroundTask != .invalid || UIApplication.shared.applicationState != .background
+        else { return }
         guard let session else { return }
         var buffer = [CChar](repeating: 0, count: 256 * 1024)
         let rc = buffer.withUnsafeMutableBufferPointer {
@@ -216,6 +218,7 @@ final class TransferStore: ObservableObject {
             if decoded.eventSeq != lastEventSeq {
                 lastEventSeq = decoded.eventSeq
             }
+            syncBackgroundGrace()
         } catch {
             lastError = "状态解析失败：\(error.localizedDescription)"
         }
@@ -225,6 +228,56 @@ final class TransferStore: ObservableObject {
     func markFilesSeen() {
         UserDefaults.standard.set(Double(Date().timeIntervalSince1970), forKey: Self.filesSeenAtKey)
         if unreadFiles != 0 { unreadFiles = 0 }
+    }
+
+    // MARK: - 后台收尾
+
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// 已经用掉这段后台时间：挂起前不要反复申请，否则会被系统判滥用。
+    private var backgroundGraceUsed = false
+
+    private var inFlightCount: Int {
+        snapshot.jobs.filter { $0.isActive }.count
+    }
+
+    /// 切到后台：还有文件在传就申请一小段额外时间，让它尽量落盘。
+    func appDidEnterBackground() {
+        guard !backgroundGraceUsed, backgroundTask == .invalid, inFlightCount > 0 else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "da-transfer-finish") { [weak self] in
+            // 时间到：系统马上要挂起进程，先把在传的标成中断，别让界面卡在「传输中」。
+            Task { @MainActor in self?.handleBackgroundExpiry() }
+        }
+    }
+
+    /// 回到前台：没用完的后台时间立刻还回去。
+    func appDidBecomeActive() {
+        backgroundGraceUsed = false
+        endBackgroundTask()
+    }
+
+    /// 每次刷新后对齐一次：任务都结束了就把后台时间还掉。
+    private func syncBackgroundGrace() {
+        if inFlightCount == 0 {
+            endBackgroundTask()
+        } else if UIApplication.shared.applicationState == .background {
+            appDidEnterBackground()
+        }
+    }
+
+    private func handleBackgroundExpiry() {
+        backgroundGraceUsed = true
+        if let session {
+            for job in snapshot.jobs where job.isActive {
+                _ = job.id.withCString { da_transfer_session_cancel(session, $0) }
+            }
+        }
+        endBackgroundTask()
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     /// core 说「有变化了」。网络线程上可能一秒叫很多次，合并成 80ms 一次快照。
