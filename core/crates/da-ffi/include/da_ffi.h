@@ -281,6 +281,10 @@ int32_t da_transfer_session_verify_peer(DaTransferSession *session, const char *
 int32_t da_transfer_session_forget_peer(DaTransferSession *session, const char *peer_id_hex);
 /// 立即广播一次在线心跳（回到前台时调用）。
 int32_t da_transfer_session_announce(DaTransferSession *session);
+
+/// 告诉发现服务本机聚会（房间）端口：开房后设实际端口，散房设 0（ABI v20）。
+/// 端口会随下一次广播发给同网段设备，客人就不用再猜 47901。
+int32_t da_transfer_session_set_game_port(DaTransferSession *session, uint16_t port);
 uint32_t da_transfer_session_refresh_code(DaTransferSession *session);
 int32_t da_transfer_session_cancel(DaTransferSession *session, const char *job_id_hex);
 int32_t da_transfer_session_clear_finished(DaTransferSession *session);
@@ -290,6 +294,68 @@ int32_t da_transfer_session_set_favorite(DaTransferSession *session, const char 
 int32_t da_transfer_session_set_retention(DaTransferSession *session, uint32_t days);
 int32_t da_transfer_session_prune(DaTransferSession *session, uint32_t days, uint32_t *removed_files);
 int32_t da_transfer_session_set_receive_dir(DaTransferSession *session, const char *path);
+
+
+/* ---- 玩法配置下发（ABI v20）----
+ * 下载由壳子负责（iOS URLSession），这里只判断"能不能信、能不能用"。
+ * 安装失败（哈希不符、校验不过）不会覆盖现有版本，房间继续用旧版或内置版。 */
+
+/// 设置配置缓存根目录。0 成功，-1 参数错。
+int32_t da_game_config_set_root(const char *path);
+/// 安装一份配置。0 成功；-1 参数错；-2 App 太老；-3 已下架；-4 哈希不符；
+/// -5 校验不过；-6 落盘失败；-7 没设缓存目录。
+/// show: 1 上桌 / 0 只装不显示（清单说 `show:false`）/ -1 听正文自己的 show。
+int32_t da_game_config_install(const char *id, const char *sha256, const char *name,
+                               uint16_t min_abi, int32_t show,
+                               const uint8_t *bytes, size_t len);
+/// 回滚到上一份：1 成功，0 没有上一份，-1 失败。
+int32_t da_game_config_rollback(const char *id);
+/// 当前来源写 "cache" 或 "builtin"。
+int32_t da_game_config_source(const char *id, char *out, size_t cap);
+/// 已安装版本前 8 位哈希；没有缓存写空串。
+int32_t da_game_config_sha8(const char *id, char *out, size_t cap);
+
+/* ---- 局域网卡牌游戏（ABI v18）：房主 + 参与者两个句柄，状态全走 JSON 字符串 ---- */
+typedef struct DaGameHost DaGameHost;
+typedef struct DaGameClient DaGameClient;
+
+/// 本机已安装的玩法清单 `[{"id","name","subtitle","min","max","playable","intro":{"one_line","steps","tips"}}]`；
+/// `playable=false` 表示能选、能看说明，但还不能开局。out 不够大时返回所需字节数（负值）。
+int32_t da_game_games(char *out, size_t cap);
+/// 开房：port 传 0 由系统分配，返回 NULL 表示失败。
+DaGameHost *da_game_host_new(const char *name, uint16_t port);
+void da_game_host_free(DaGameHost *host);
+/// 实际监听端口（发现包用）。
+uint16_t da_game_host_port(DaGameHost *host);
+/// 房间总分（credits）；0 = 按玩法默认（stake × 人数 × 3）。大厅阶段设置，开局锁定。
+void da_game_host_set_credits(DaGameHost *host, int64_t total);
+
+/// 按配置目录刷新房主的玩法表（装完/回滚后调）。返回本机玩法数量，-1 参数错。
+int32_t da_game_host_load_games(DaGameHost *host);
+/// 大厅里换玩法（id 来自 da_game_games）。0 成功，-1 参数错；局中或未知玩法会记到 snapshot.errors。
+int32_t da_game_host_select_game(DaGameHost *host, const char *id);
+int32_t da_game_host_code(DaGameHost *host, char *out, size_t cap);
+int32_t da_game_host_ready(DaGameHost *host, bool ready);
+int32_t da_game_host_start(DaGameHost *host);
+/// 结算后回大厅，准备下一局。
+int32_t da_game_host_reset(DaGameHost *host);
+/// 房主自己的动作 JSON，例如 {"act":"seen"}。
+int32_t da_game_host_action(DaGameHost *host, const char *act_json);
+/// 整房快照 `{role,code,port,phase,seats,view,outcome,errors}`。
+int32_t da_game_host_snapshot(DaGameHost *host, char *out, size_t cap);
+
+/// 连房主：addr 形如 "192.168.1.7:47121"。失败返回 NULL。
+DaGameClient *da_game_client_join(const char *addr, const char *code, const char *name);
+/// 同上，握手超时可控（扫网段用 600–900ms）。
+DaGameClient *da_game_client_join_timeout(const char *addr, const char *code,
+                                          const char *name, uint32_t timeout_ms);
+void da_game_client_free(DaGameClient *client);
+int32_t da_game_client_seat(DaGameClient *client);
+/// 房主下发的规则配置原文（客户端本地判定用同一份）。
+int32_t da_game_client_config(DaGameClient *client, char *out, size_t cap);
+/// 0 = 有新视图（写进 out）/ 1 = 暂无 / 2 = 断开 / -1 参数错。
+int32_t da_game_client_poll(DaGameClient *client, char *out, size_t cap);
+int32_t da_game_client_send(DaGameClient *client, const char *act_json);
 
 #ifdef __cplusplus
 }

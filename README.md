@@ -11,6 +11,10 @@
 | [DESIGN.md](DESIGN.md) | 具体怎么实现：数据结构、接口、协议帧、状态机、错误码、测试 | 实现 |
 | [PLAN.md](PLAN.md) | 什么时候做、做到什么算过、风险与止损 | 排期 / 验收 |
 | [docs/消息操作与文档处理-方案.md](docs/消息操作与文档处理-方案.md) | 收到消息的右键菜单、PDF 拆分、DOCX 转 PDF、ZIP 解压与简单打印口径 | 实现 / 验收 |
+| [docs/网上邻居-局域网游戏-交互原型.md](docs/网上邻居-局域网游戏-交互原型.md) | 游戏大厅、环形房间、斗地主 / 谁是卧底 / UNO 的界面与交互口径 | 设计 / 实现 |
+| [docs/网上邻居-局域网游戏-技术方案.md](docs/网上邻居-局域网游戏-技术方案.md) | 星型同步、协议帧、配置驱动的规则引擎、里程碑 | 实现 / 评审 |
+| [docs/谁是卧底-词库说明.md](docs/谁是卧底-词库说明.md) | 146 组词条的来源、筛选标准、难度分层与加词方式 | 设计 / 内容维护 |
+| [docs/卡牌玩法配置-schema-v2.md](docs/卡牌玩法配置-schema-v2.md) | 通用玩法描述格式：cards/zones/deal/phases/actions/patterns/beats/win，三份实例配置与静态校验清单 | 格式规范 / 服务端下发 |
 
 **文档状态约定**：本文与 `DESIGN.md` 描述的是**目标态**；当前实现状态以 [`core/README.md`](core/README.md) 为准（P0：`da-types/da-world/da-app/da-demo` 可用，`da-ffi` 已有 C ABI 且 `shells/macos` 壳已接；P2：`da-audio` 已接 miniaudio 并落地雨/风/水三张程序化环境床，`da-net` 仍为骨架）。凡目标态与当前代码不一致处，以 `core/README.md` 和代码为当前事实来源。
 

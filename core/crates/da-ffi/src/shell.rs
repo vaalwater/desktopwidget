@@ -565,7 +565,7 @@ fn super_sample() -> u32 {
 /// ABI 版本，Swift 侧可断言；改动函数签名时 +1。
 #[no_mangle]
 pub extern "C" fn da_abi_version() -> u32 {
-    17
+    da_game::ABI_VERSION
 }
 
 /// 创建壳。失败返回空指针，并往 stderr 打原因。
@@ -2033,7 +2033,7 @@ mod tests {
 
     #[test]
     fn abi_version_is_current() {
-        assert_eq!(da_abi_version(), 17);
+        assert_eq!(da_abi_version(), 21);
     }
 
     #[test]

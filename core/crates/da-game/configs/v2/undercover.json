@@ -1,0 +1,2296 @@
+{
+ "schema": 2,
+ "id": "undercover",
+ "name": "谁是卧底",
+ "show": true,
+  "subtitle": "3–8 人 · 描述 · 投票",
+ "intro": {
+  "one_line": "大部分人拿到同一个词，一个人拿到相近的另一个词，靠描述把卧底找出来。",
+  "steps": [
+   "开局每人看到自己的词，只有自己能看到，不要直接念出来。",
+   "按顺序各说一句话描述自己的词，不能说出词本身。",
+   "一轮说完全体投票，票最多的人出局；平票就这几个人再投一次。",
+   "卧底全部出局则平民赢；卧底活到只剩两人则卧底赢。"
+  ],
+  "tips": [
+   "描述太准会被卧底顺着学，太模糊又会被当成卧底，分寸自己把握。",
+   "出局后不再发言，也不要说自己的词。"
+  ]
+ },
+ "version": "2.0.0",
+ "engine": {
+  "min": "2.0.0"
+ },
+ "players": {
+  "min": 3,
+  "max": 8,
+  "default": 5
+ },
+ "cards": {
+  "shape": "variants",
+  "attributes": [
+   "word",
+   "tier",
+   "cat"
+  ],
+  "pool": [
+   {
+    "id": "p1",
+    "tier": "easy",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "牛奶"
+     },
+     {
+      "word": "豆浆"
+     }
+    ]
+   },
+   {
+    "id": "p2",
+    "tier": "easy",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "面包"
+     },
+     {
+      "word": "蛋糕"
+     }
+    ]
+   },
+   {
+    "id": "p3",
+    "tier": "easy",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "饼干"
+     },
+     {
+      "word": "薯片"
+     }
+    ]
+   },
+   {
+    "id": "p4",
+    "tier": "easy",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "油条"
+     },
+     {
+      "word": "麻花"
+     }
+    ]
+   },
+   {
+    "id": "p5",
+    "tier": "easy",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "白菜"
+     },
+     {
+      "word": "生菜"
+     }
+    ]
+   },
+   {
+    "id": "p6",
+    "tier": "easy",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "西瓜"
+     },
+     {
+      "word": "哈密瓜"
+     }
+    ]
+   },
+   {
+    "id": "p7",
+    "tier": "easy",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "橙子"
+     },
+     {
+      "word": "橘子"
+     }
+    ]
+   },
+   {
+    "id": "p8",
+    "tier": "easy",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "葡萄"
+     },
+     {
+      "word": "提子"
+     }
+    ]
+   },
+   {
+    "id": "p9",
+    "tier": "easy",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "鸡蛋"
+     },
+     {
+      "word": "鸭蛋"
+     }
+    ]
+   },
+   {
+    "id": "p10",
+    "tier": "easy",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "蜂蜜"
+     },
+     {
+      "word": "糖浆"
+     }
+    ]
+   },
+   {
+    "id": "p11",
+    "tier": "easy",
+    "cat": "饮品",
+    "faces": [
+     {
+      "word": "可乐"
+     },
+     {
+      "word": "雪碧"
+     }
+    ]
+   },
+   {
+    "id": "p12",
+    "tier": "easy",
+    "cat": "饮品",
+    "faces": [
+     {
+      "word": "咖啡"
+     },
+     {
+      "word": "奶茶"
+     }
+    ]
+   },
+   {
+    "id": "p13",
+    "tier": "easy",
+    "cat": "调味",
+    "faces": [
+     {
+      "word": "辣椒"
+     },
+     {
+      "word": "芥末"
+     }
+    ]
+   },
+   {
+    "id": "p14",
+    "tier": "easy",
+    "cat": "自然",
+    "faces": [
+     {
+      "word": "玫瑰"
+     },
+     {
+      "word": "月季"
+     }
+    ]
+   },
+   {
+    "id": "p15",
+    "tier": "easy",
+    "cat": "自然",
+    "faces": [
+     {
+      "word": "薰衣草"
+     },
+     {
+      "word": "满天星"
+     }
+    ]
+   },
+   {
+    "id": "p16",
+    "tier": "easy",
+    "cat": "自然",
+    "faces": [
+     {
+      "word": "太阳"
+     },
+     {
+      "word": "月亮"
+     }
+    ]
+   },
+   {
+    "id": "p17",
+    "tier": "easy",
+    "cat": "自然",
+    "faces": [
+     {
+      "word": "星星"
+     },
+     {
+      "word": "萤火虫"
+     }
+    ]
+   },
+   {
+    "id": "p18",
+    "tier": "easy",
+    "cat": "动物",
+    "faces": [
+     {
+      "word": "蝴蝶"
+     },
+     {
+      "word": "蜜蜂"
+     }
+    ]
+   },
+   {
+    "id": "p19",
+    "tier": "easy",
+    "cat": "动物",
+    "faces": [
+     {
+      "word": "麻雀"
+     },
+     {
+      "word": "乌鸦"
+     }
+    ]
+   },
+   {
+    "id": "p20",
+    "tier": "easy",
+    "cat": "动物",
+    "faces": [
+     {
+      "word": "猫"
+     },
+     {
+      "word": "老虎"
+     }
+    ]
+   },
+   {
+    "id": "p21",
+    "tier": "easy",
+    "cat": "动物",
+    "faces": [
+     {
+      "word": "企鹅"
+     },
+     {
+      "word": "北极熊"
+     }
+    ]
+   },
+   {
+    "id": "p22",
+    "tier": "easy",
+    "cat": "动物",
+    "faces": [
+     {
+      "word": "海豚"
+     },
+     {
+      "word": "海狮"
+     }
+    ]
+   },
+   {
+    "id": "p23",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "手机"
+     },
+     {
+      "word": "座机"
+     }
+    ]
+   },
+   {
+    "id": "p24",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "书本"
+     },
+     {
+      "word": "杂志"
+     }
+    ]
+   },
+   {
+    "id": "p25",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "纸巾"
+     },
+     {
+      "word": "手帕"
+     }
+    ]
+   },
+   {
+    "id": "p26",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "纸巾"
+     },
+     {
+      "word": "湿巾"
+     }
+    ]
+   },
+   {
+    "id": "p27",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "玻璃"
+     },
+     {
+      "word": "镜子"
+     }
+    ]
+   },
+   {
+    "id": "p28",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "枕头"
+     },
+     {
+      "word": "抱枕"
+     }
+    ]
+   },
+   {
+    "id": "p29",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "被子"
+     },
+     {
+      "word": "床单"
+     }
+    ]
+   },
+   {
+    "id": "p30",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "脸盆"
+     },
+     {
+      "word": "水桶"
+     }
+    ]
+   },
+   {
+    "id": "p31",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "麦克风"
+     },
+     {
+      "word": "扩音器"
+     }
+    ]
+   },
+   {
+    "id": "p32",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "口罩"
+     },
+     {
+      "word": "面具"
+     }
+    ]
+   },
+   {
+    "id": "p33",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "梯子"
+     },
+     {
+      "word": "楼梯"
+     }
+    ]
+   },
+   {
+    "id": "p34",
+    "tier": "easy",
+    "cat": "建筑",
+    "faces": [
+     {
+      "word": "灯塔"
+     },
+     {
+      "word": "风车"
+     }
+    ]
+   },
+   {
+    "id": "p35",
+    "tier": "easy",
+    "cat": "家电",
+    "faces": [
+     {
+      "word": "风扇"
+     },
+     {
+      "word": "空调"
+     }
+    ]
+   },
+   {
+    "id": "p36",
+    "tier": "easy",
+    "cat": "家电",
+    "faces": [
+     {
+      "word": "冰箱"
+     },
+     {
+      "word": "空调"
+     }
+    ]
+   },
+   {
+    "id": "p37",
+    "tier": "easy",
+    "cat": "文具",
+    "faces": [
+     {
+      "word": "铅笔"
+     },
+     {
+      "word": "钢笔"
+     }
+    ]
+   },
+   {
+    "id": "p38",
+    "tier": "easy",
+    "cat": "文具",
+    "faces": [
+     {
+      "word": "钢笔"
+     },
+     {
+      "word": "中性笔"
+     }
+    ]
+   },
+   {
+    "id": "p39",
+    "tier": "easy",
+    "cat": "穿戴",
+    "faces": [
+     {
+      "word": "拖鞋"
+     },
+     {
+      "word": "凉鞋"
+     }
+    ]
+   },
+   {
+    "id": "p40",
+    "tier": "easy",
+    "cat": "穿戴",
+    "faces": [
+     {
+      "word": "高跟鞋"
+     },
+     {
+      "word": "增高鞋"
+     }
+    ]
+   },
+   {
+    "id": "p41",
+    "tier": "easy",
+    "cat": "穿戴",
+    "faces": [
+     {
+      "word": "鸭舌帽"
+     },
+     {
+      "word": "遮阳帽"
+     }
+    ]
+   },
+   {
+    "id": "p42",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "眼镜"
+     },
+     {
+      "word": "隐形眼镜"
+     }
+    ]
+   },
+   {
+    "id": "p43",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "牙刷"
+     },
+     {
+      "word": "牙线"
+     }
+    ]
+   },
+   {
+    "id": "p44",
+    "tier": "easy",
+    "cat": "交通",
+    "faces": [
+     {
+      "word": "自行车"
+     },
+     {
+      "word": "摩托车"
+     }
+    ]
+   },
+   {
+    "id": "p45",
+    "tier": "easy",
+    "cat": "交通",
+    "faces": [
+     {
+      "word": "公交"
+     },
+     {
+      "word": "地铁"
+     }
+    ]
+   },
+   {
+    "id": "p46",
+    "tier": "easy",
+    "cat": "交通",
+    "faces": [
+     {
+      "word": "飞机"
+     },
+     {
+      "word": "直升机"
+     }
+    ]
+   },
+   {
+    "id": "p47",
+    "tier": "easy",
+    "cat": "运动",
+    "faces": [
+     {
+      "word": "篮球"
+     },
+     {
+      "word": "排球"
+     }
+    ]
+   },
+   {
+    "id": "p48",
+    "tier": "easy",
+    "cat": "运动",
+    "faces": [
+     {
+      "word": "羽毛球"
+     },
+     {
+      "word": "网球"
+     }
+    ]
+   },
+   {
+    "id": "p49",
+    "tier": "easy",
+    "cat": "乐器",
+    "faces": [
+     {
+      "word": "钢琴"
+     },
+     {
+      "word": "吉他"
+     }
+    ]
+   },
+   {
+    "id": "p50",
+    "tier": "easy",
+    "cat": "乐器",
+    "faces": [
+     {
+      "word": "吉他"
+     },
+     {
+      "word": "琵琶"
+     }
+    ]
+   },
+   {
+    "id": "p51",
+    "tier": "easy",
+    "cat": "乐器",
+    "faces": [
+     {
+      "word": "小提琴"
+     },
+     {
+      "word": "大提琴"
+     }
+    ]
+   },
+   {
+    "id": "p52",
+    "tier": "easy",
+    "cat": "娱乐",
+    "faces": [
+     {
+      "word": "过山车"
+     },
+     {
+      "word": "碰碰车"
+     }
+    ]
+   },
+   {
+    "id": "p53",
+    "tier": "easy",
+    "cat": "娱乐",
+    "faces": [
+     {
+      "word": "芭蕾舞"
+     },
+     {
+      "word": "拉丁舞"
+     }
+    ]
+   },
+   {
+    "id": "p54",
+    "tier": "easy",
+    "cat": "地点",
+    "faces": [
+     {
+      "word": "长城"
+     },
+     {
+      "word": "故宫"
+     }
+    ]
+   },
+   {
+    "id": "p55",
+    "tier": "easy",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "钻石"
+     },
+     {
+      "word": "红宝石"
+     }
+    ]
+   },
+   {
+    "id": "p56",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "小笼包"
+     },
+     {
+      "word": "灌汤包"
+     }
+    ]
+   },
+   {
+    "id": "p57",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "酸菜鱼"
+     },
+     {
+      "word": "水煮鱼"
+     }
+    ]
+   },
+   {
+    "id": "p58",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "土豆粉"
+     },
+     {
+      "word": "酸辣粉"
+     }
+    ]
+   },
+   {
+    "id": "p59",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "螺蛳粉"
+     },
+     {
+      "word": "臭豆腐"
+     }
+    ]
+   },
+   {
+    "id": "p60",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "麻婆豆腐"
+     },
+     {
+      "word": "皮蛋豆腐"
+     }
+    ]
+   },
+   {
+    "id": "p61",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "烤肉"
+     },
+     {
+      "word": "涮肉"
+     }
+    ]
+   },
+   {
+    "id": "p62",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "汉堡包"
+     },
+     {
+      "word": "肉夹馍"
+     }
+    ]
+   },
+   {
+    "id": "p63",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "披萨"
+     },
+     {
+      "word": "意大利面"
+     }
+    ]
+   },
+   {
+    "id": "p64",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "寿司"
+     },
+     {
+      "word": "泡菜"
+     }
+    ]
+   },
+   {
+    "id": "p65",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "口香糖"
+     },
+     {
+      "word": "木糖醇"
+     }
+    ]
+   },
+   {
+    "id": "p66",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "泡泡糖"
+     },
+     {
+      "word": "棒棒糖"
+     }
+    ]
+   },
+   {
+    "id": "p67",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "牛肉干"
+     },
+     {
+      "word": "猪肉脯"
+     }
+    ]
+   },
+   {
+    "id": "p68",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "火锅"
+     },
+     {
+      "word": "冒菜"
+     }
+    ]
+   },
+   {
+    "id": "p69",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "盐酥鸡"
+     },
+     {
+      "word": "鸡排"
+     }
+    ]
+   },
+   {
+    "id": "p70",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "豆花"
+     },
+     {
+      "word": "仙草"
+     }
+    ]
+   },
+   {
+    "id": "p71",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "卤肉饭"
+     },
+     {
+      "word": "肉燥饭"
+     }
+    ]
+   },
+   {
+    "id": "p72",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "凤梨酥"
+     },
+     {
+      "word": "太阳饼"
+     }
+    ]
+   },
+   {
+    "id": "p73",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "芒果冰"
+     },
+     {
+      "word": "雪花冰"
+     }
+    ]
+   },
+   {
+    "id": "p74",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "卤味"
+     },
+     {
+      "word": "关东煮"
+     }
+    ]
+   },
+   {
+    "id": "p75",
+    "tier": "medium",
+    "cat": "食物",
+    "faces": [
+     {
+      "word": "便当"
+     },
+     {
+      "word": "自助餐"
+     }
+    ]
+   },
+   {
+    "id": "p76",
+    "tier": "medium",
+    "cat": "饮品",
+    "faces": [
+     {
+      "word": "铁观音"
+     },
+     {
+      "word": "碧螺春"
+     }
+    ]
+   },
+   {
+    "id": "p77",
+    "tier": "medium",
+    "cat": "饮品",
+    "faces": [
+     {
+      "word": "珍珠奶茶"
+     },
+     {
+      "word": "椰果奶茶"
+     }
+    ]
+   },
+   {
+    "id": "p78",
+    "tier": "medium",
+    "cat": "职业",
+    "faces": [
+     {
+      "word": "医生"
+     },
+     {
+      "word": "护士"
+     }
+    ]
+   },
+   {
+    "id": "p79",
+    "tier": "medium",
+    "cat": "职业",
+    "faces": [
+     {
+      "word": "消防员"
+     },
+     {
+      "word": "警察"
+     }
+    ]
+   },
+   {
+    "id": "p80",
+    "tier": "medium",
+    "cat": "职业",
+    "faces": [
+     {
+      "word": "飞行员"
+     },
+     {
+      "word": "空乘"
+     }
+    ]
+   },
+   {
+    "id": "p81",
+    "tier": "medium",
+    "cat": "职业",
+    "faces": [
+     {
+      "word": "老师"
+     },
+     {
+      "word": "家教"
+     }
+    ]
+   },
+   {
+    "id": "p82",
+    "tier": "medium",
+    "cat": "职业",
+    "faces": [
+     {
+      "word": "作家"
+     },
+     {
+      "word": "编剧"
+     }
+    ]
+   },
+   {
+    "id": "p83",
+    "tier": "medium",
+    "cat": "地点",
+    "faces": [
+     {
+      "word": "图书馆"
+     },
+     {
+      "word": "书店"
+     }
+    ]
+   },
+   {
+    "id": "p84",
+    "tier": "medium",
+    "cat": "地点",
+    "faces": [
+     {
+      "word": "电影院"
+     },
+     {
+      "word": "KTV"
+     }
+    ]
+   },
+   {
+    "id": "p85",
+    "tier": "medium",
+    "cat": "地点",
+    "faces": [
+     {
+      "word": "动物园"
+     },
+     {
+      "word": "水族馆"
+     }
+    ]
+   },
+   {
+    "id": "p86",
+    "tier": "medium",
+    "cat": "地点",
+    "faces": [
+     {
+      "word": "医院"
+     },
+     {
+      "word": "诊所"
+     }
+    ]
+   },
+   {
+    "id": "p87",
+    "tier": "medium",
+    "cat": "地点",
+    "faces": [
+     {
+      "word": "游泳池"
+     },
+     {
+      "word": "海边"
+     }
+    ]
+   },
+   {
+    "id": "p88",
+    "tier": "medium",
+    "cat": "地点",
+    "faces": [
+     {
+      "word": "杭州"
+     },
+     {
+      "word": "苏州"
+     }
+    ]
+   },
+   {
+    "id": "p89",
+    "tier": "medium",
+    "cat": "地点",
+    "faces": [
+     {
+      "word": "便利店"
+     },
+     {
+      "word": "超市"
+     }
+    ]
+   },
+   {
+    "id": "p90",
+    "tier": "medium",
+    "cat": "地点",
+    "faces": [
+     {
+      "word": "夜市"
+     },
+     {
+      "word": "菜市场"
+     }
+    ]
+   },
+   {
+    "id": "p91",
+    "tier": "medium",
+    "cat": "运动",
+    "faces": [
+     {
+      "word": "游泳"
+     },
+     {
+      "word": "潜水"
+     }
+    ]
+   },
+   {
+    "id": "p92",
+    "tier": "medium",
+    "cat": "运动",
+    "faces": [
+     {
+      "word": "慢跑"
+     },
+     {
+      "word": "健走"
+     }
+    ]
+   },
+   {
+    "id": "p93",
+    "tier": "medium",
+    "cat": "乐器",
+    "faces": [
+     {
+      "word": "钢琴"
+     },
+     {
+      "word": "电子琴"
+     }
+    ]
+   },
+   {
+    "id": "p94",
+    "tier": "medium",
+    "cat": "乐器",
+    "faces": [
+     {
+      "word": "二胡"
+     },
+     {
+      "word": "小提琴"
+     }
+    ]
+   },
+   {
+    "id": "p95",
+    "tier": "medium",
+    "cat": "自然",
+    "faces": [
+     {
+      "word": "瀑布"
+     },
+     {
+      "word": "温泉"
+     }
+    ]
+   },
+   {
+    "id": "p96",
+    "tier": "medium",
+    "cat": "自然",
+    "faces": [
+     {
+      "word": "彩虹"
+     },
+     {
+      "word": "极光"
+     }
+    ]
+   },
+   {
+    "id": "p97",
+    "tier": "medium",
+    "cat": "活动",
+    "faces": [
+     {
+      "word": "婚礼"
+     },
+     {
+      "word": "毕业典礼"
+     }
+    ]
+   },
+   {
+    "id": "p98",
+    "tier": "medium",
+    "cat": "活动",
+    "faces": [
+     {
+      "word": "生日派对"
+     },
+     {
+      "word": "同学会"
+     }
+    ]
+   },
+   {
+    "id": "p99",
+    "tier": "medium",
+    "cat": "活动",
+    "faces": [
+     {
+      "word": "演唱会"
+     },
+     {
+      "word": "音乐节"
+     }
+    ]
+   },
+   {
+    "id": "p100",
+    "tier": "medium",
+    "cat": "活动",
+    "faces": [
+     {
+      "word": "密室逃脱"
+     },
+     {
+      "word": "鬼屋"
+     }
+    ]
+   },
+   {
+    "id": "p101",
+    "tier": "medium",
+    "cat": "数码",
+    "faces": [
+     {
+      "word": "平板"
+     },
+     {
+      "word": "笔记本"
+     }
+    ]
+   },
+   {
+    "id": "p102",
+    "tier": "medium",
+    "cat": "数码",
+    "faces": [
+     {
+      "word": "耳机"
+     },
+     {
+      "word": "音箱"
+     }
+    ]
+   },
+   {
+    "id": "p103",
+    "tier": "medium",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "行李箱"
+     },
+     {
+      "word": "双肩包"
+     }
+    ]
+   },
+   {
+    "id": "p104",
+    "tier": "medium",
+    "cat": "物件",
+    "faces": [
+     {
+      "word": "蜡烛"
+     },
+     {
+      "word": "手电筒"
+     }
+    ]
+   },
+   {
+    "id": "p105",
+    "tier": "medium",
+    "cat": "日用",
+    "faces": [
+     {
+      "word": "洗发露"
+     },
+     {
+      "word": "护发素"
+     }
+    ]
+   },
+   {
+    "id": "p106",
+    "tier": "medium",
+    "cat": "日用",
+    "faces": [
+     {
+      "word": "洗衣粉"
+     },
+     {
+      "word": "皂粉"
+     }
+    ]
+   },
+   {
+    "id": "p107",
+    "tier": "medium",
+    "cat": "人物",
+    "faces": [
+     {
+      "word": "双胞胎"
+     },
+     {
+      "word": "龙凤胎"
+     }
+    ]
+   },
+   {
+    "id": "p108",
+    "tier": "medium",
+    "cat": "人物",
+    "faces": [
+     {
+      "word": "同学"
+     },
+     {
+      "word": "同桌"
+     }
+    ]
+   },
+   {
+    "id": "p109",
+    "tier": "medium",
+    "cat": "人物",
+    "faces": [
+     {
+      "word": "网红"
+     },
+     {
+      "word": "明星"
+     }
+    ]
+   },
+   {
+    "id": "p110",
+    "tier": "medium",
+    "cat": "节日",
+    "faces": [
+     {
+      "word": "新年"
+     },
+     {
+      "word": "跨年"
+     }
+    ]
+   },
+   {
+    "id": "p111",
+    "tier": "medium",
+    "cat": "节日",
+    "faces": [
+     {
+      "word": "春节"
+     },
+     {
+      "word": "元旦"
+     }
+    ]
+   },
+   {
+    "id": "p112",
+    "tier": "medium",
+    "cat": "节日",
+    "faces": [
+     {
+      "word": "圣诞节"
+     },
+     {
+      "word": "平安夜"
+     }
+    ]
+   },
+   {
+    "id": "p113",
+    "tier": "medium",
+    "cat": "节日",
+    "faces": [
+     {
+      "word": "端午节"
+     },
+     {
+      "word": "中秋节"
+     }
+    ]
+   },
+   {
+    "id": "p114",
+    "tier": "medium",
+    "cat": "节日",
+    "faces": [
+     {
+      "word": "重阳节"
+     },
+     {
+      "word": "中秋节"
+     }
+    ]
+   },
+   {
+    "id": "p115",
+    "tier": "medium",
+    "cat": "节日",
+    "faces": [
+     {
+      "word": "情人节"
+     },
+     {
+      "word": "光棍节"
+     }
+    ]
+   },
+   {
+    "id": "p116",
+    "tier": "medium",
+    "cat": "节日",
+    "faces": [
+     {
+      "word": "情人节"
+     },
+     {
+      "word": "七夕"
+     }
+    ]
+   },
+   {
+    "id": "p117",
+    "tier": "medium",
+    "cat": "交通",
+    "faces": [
+     {
+      "word": "高铁"
+     },
+     {
+      "word": "火车"
+     }
+    ]
+   },
+   {
+    "id": "p118",
+    "tier": "hard",
+    "cat": "情绪",
+    "faces": [
+     {
+      "word": "暗恋"
+     },
+     {
+      "word": "单恋"
+     }
+    ]
+   },
+   {
+    "id": "p119",
+    "tier": "hard",
+    "cat": "情绪",
+    "faces": [
+     {
+      "word": "暧昧"
+     },
+     {
+      "word": "交往"
+     }
+    ]
+   },
+   {
+    "id": "p120",
+    "tier": "hard",
+    "cat": "情绪",
+    "faces": [
+     {
+      "word": "怀念"
+     },
+     {
+      "word": "后悔"
+     }
+    ]
+   },
+   {
+    "id": "p121",
+    "tier": "hard",
+    "cat": "抽象",
+    "faces": [
+     {
+      "word": "谎言"
+     },
+     {
+      "word": "秘密"
+     }
+    ]
+   },
+   {
+    "id": "p122",
+    "tier": "hard",
+    "cat": "抽象",
+    "faces": [
+     {
+      "word": "运气"
+     },
+     {
+      "word": "缘分"
+     }
+    ]
+   },
+   {
+    "id": "p123",
+    "tier": "hard",
+    "cat": "抽象",
+    "faces": [
+     {
+      "word": "梦想"
+     },
+     {
+      "word": "目标"
+     }
+    ]
+   },
+   {
+    "id": "p124",
+    "tier": "hard",
+    "cat": "抽象",
+    "faces": [
+     {
+      "word": "耐心"
+     },
+     {
+      "word": "毅力"
+     }
+    ]
+   },
+   {
+    "id": "p125",
+    "tier": "hard",
+    "cat": "生活",
+    "faces": [
+     {
+      "word": "失眠"
+     },
+     {
+      "word": "熬夜"
+     }
+    ]
+   },
+   {
+    "id": "p126",
+    "tier": "hard",
+    "cat": "生活",
+    "faces": [
+     {
+      "word": "减肥"
+     },
+     {
+      "word": "健身"
+     }
+    ]
+   },
+   {
+    "id": "p127",
+    "tier": "hard",
+    "cat": "生活",
+    "faces": [
+     {
+      "word": "加班"
+     },
+     {
+      "word": "补课"
+     }
+    ]
+   },
+   {
+    "id": "p128",
+    "tier": "hard",
+    "cat": "生活",
+    "faces": [
+     {
+      "word": "面试"
+     },
+     {
+      "word": "考试"
+     }
+    ]
+   },
+   {
+    "id": "p129",
+    "tier": "hard",
+    "cat": "生活",
+    "faces": [
+     {
+      "word": "请假"
+     },
+     {
+      "word": "翘课"
+     }
+    ]
+   },
+   {
+    "id": "p130",
+    "tier": "hard",
+    "cat": "生活",
+    "faces": [
+     {
+      "word": "结婚"
+     },
+     {
+      "word": "订婚"
+     }
+    ]
+   },
+   {
+    "id": "p131",
+    "tier": "hard",
+    "cat": "生活",
+    "faces": [
+     {
+      "word": "裸婚"
+     },
+     {
+      "word": "闪婚"
+     }
+    ]
+   },
+   {
+    "id": "p132",
+    "tier": "hard",
+    "cat": "网络",
+    "faces": [
+     {
+      "word": "已读不回"
+     },
+     {
+      "word": "拉黑"
+     }
+    ]
+   },
+   {
+    "id": "p133",
+    "tier": "hard",
+    "cat": "游戏",
+    "faces": [
+     {
+      "word": "王者荣耀"
+     },
+     {
+      "word": "英雄联盟"
+     }
+    ]
+   },
+   {
+    "id": "p134",
+    "tier": "hard",
+    "cat": "游戏",
+    "faces": [
+     {
+      "word": "魔兽争霸"
+     },
+     {
+      "word": "魔兽世界"
+     }
+    ]
+   },
+   {
+    "id": "p135",
+    "tier": "hard",
+    "cat": "游戏",
+    "faces": [
+     {
+      "word": "宝可梦"
+     },
+     {
+      "word": "数码宝贝"
+     }
+    ]
+   },
+   {
+    "id": "p136",
+    "tier": "hard",
+    "cat": "游戏",
+    "faces": [
+     {
+      "word": "魂斗罗"
+     },
+     {
+      "word": "马里奥"
+     }
+    ]
+   },
+   {
+    "id": "p137",
+    "tier": "hard",
+    "cat": "游戏",
+    "faces": [
+     {
+      "word": "仙剑奇侠传"
+     },
+     {
+      "word": "古剑奇谭"
+     }
+    ]
+   },
+   {
+    "id": "p138",
+    "tier": "hard",
+    "cat": "影视",
+    "faces": [
+     {
+      "word": "甄嬛传"
+     },
+     {
+      "word": "芈月传"
+     }
+    ]
+   },
+   {
+    "id": "p139",
+    "tier": "hard",
+    "cat": "影视",
+    "faces": [
+     {
+      "word": "老友记"
+     },
+     {
+      "word": "武林外传"
+     }
+    ]
+   },
+   {
+    "id": "p140",
+    "tier": "hard",
+    "cat": "影视",
+    "faces": [
+     {
+      "word": "家有儿女"
+     },
+     {
+      "word": "我爱我家"
+     }
+    ]
+   },
+   {
+    "id": "p141",
+    "tier": "hard",
+    "cat": "影视",
+    "faces": [
+     {
+      "word": "一代宗师"
+     },
+     {
+      "word": "卧虎藏龙"
+     }
+    ]
+   },
+   {
+    "id": "p142",
+    "tier": "hard",
+    "cat": "影视",
+    "faces": [
+     {
+      "word": "狮子王"
+     },
+     {
+      "word": "功夫熊猫"
+     }
+    ]
+   },
+   {
+    "id": "p143",
+    "tier": "hard",
+    "cat": "成语",
+    "faces": [
+     {
+      "word": "十面埋伏"
+     },
+     {
+      "word": "四面楚歌"
+     }
+    ]
+   },
+   {
+    "id": "p144",
+    "tier": "hard",
+    "cat": "成语",
+    "faces": [
+     {
+      "word": "鼠目寸光"
+     },
+     {
+      "word": "井底之蛙"
+     }
+    ]
+   },
+   {
+    "id": "p145",
+    "tier": "hard",
+    "cat": "成语",
+    "faces": [
+     {
+      "word": "语无伦次"
+     },
+     {
+      "word": "词不达意"
+     }
+    ]
+   },
+   {
+    "id": "p146",
+    "tier": "hard",
+    "cat": "科学",
+    "faces": [
+     {
+      "word": "量子力学"
+     },
+     {
+      "word": "相对论"
+     }
+    ]
+   }
+  ]
+ },
+ "zones": [
+  {
+   "id": "deck",
+   "label": "牌堆",
+   "owner": "table",
+   "visibility": "hidden",
+   "order": "shuffle"
+  },
+  {
+   "id": "hand",
+   "label": "词卡",
+   "owner": "seat",
+   "visibility": "self",
+   "order": "none"
+  },
+  {
+   "id": "center",
+   "label": "桌面",
+   "owner": "table",
+   "visibility": "public",
+   "order": "insert"
+  }
+ ],
+ "deal": [
+  {
+   "op": "shuffle",
+   "zone": "deck"
+  },
+  {
+   "op": "draw",
+   "from": "deck",
+   "to": "hand",
+   "count": 1,
+   "per_seat": true
+  },
+  {
+   "op": "assign_face",
+   "to": "hand",
+   "by_role": {
+    "undercover": 1,
+    "civilian": 0,
+    "blank": "none"
+   }
+  }
+ ],
+ "phases": [
+  {
+   "id": "reveal",
+   "kind": "reveal",
+   "label": "看词",
+   "sec": 8,
+   "open": [
+    "peek"
+   ],
+   "advance": "next_after_sec",
+   "timeout": "advance"
+  },
+  {
+   "id": "speak",
+   "kind": "speak",
+   "label": "描述",
+   "sec": 45,
+   "open": [
+    "speak_turn"
+   ],
+   "advance": "all_open_consumed",
+   "timeout": "advance",
+   "repeat": {
+    "over": "alive",
+    "order": "clockwise_from_speaker",
+    "max_rounds": 6
+   }
+  },
+  {
+   "id": "vote",
+   "kind": "vote",
+   "label": "投票",
+   "sec": 30,
+   "open": [
+    "vote"
+   ],
+   "advance": "all_open_consumed",
+   "timeout": "auto",
+   "tie": "revote_once"
+  },
+  {
+   "id": "revote",
+   "kind": "vote",
+   "label": "平票重投",
+   "sec": 30,
+   "open": [
+    "vote"
+   ],
+   "advance": "all_open_consumed",
+   "timeout": "auto",
+   "only_if": {
+    "tie": true
+   },
+   "tie": "revote_once"
+  },
+  {
+   "id": "tally",
+   "kind": "score",
+   "label": "结算本票",
+   "sec": 0,
+   "open": [],
+   "advance": "pred",
+   "timeout": "advance"
+  },
+  {
+   "id": "end",
+   "kind": "end",
+   "label": "揭晓",
+   "sec": 0,
+   "open": [],
+   "advance": "host",
+   "timeout": "advance"
+  }
+ ],
+ "actions": [
+  {
+   "id": "peek",
+   "label": "看牌",
+   "phase": "reveal",
+   "who": "self",
+   "target": "none",
+   "check": [
+    {
+     "phase": "reveal"
+    }
+   ],
+   "effects": [
+    {
+     "op": "peek",
+     "seat": "self",
+     "zone": "hand",
+     "count": 1
+    }
+   ]
+  },
+  {
+   "id": "speak_turn",
+   "label": "描述",
+   "phase": "speak",
+   "who": "current",
+   "target": "none",
+   "check": [
+    {
+     "phase": "speak"
+    },
+    {
+     "turn": "self"
+    }
+   ],
+   "effects": [
+    {
+     "op": "set",
+     "path": "field.spoken",
+     "value": "self"
+    }
+   ]
+  },
+  {
+   "id": "vote",
+   "label": "投票",
+   "phase": "vote",
+   "who": "any_alive",
+   "target": "seat",
+   "check": [
+    {
+     "all": [
+      {
+       "phase": "vote"
+      },
+      {
+       "alive": "target"
+      },
+      {
+       "neq": [
+        "target",
+        "self"
+       ]
+      }
+     ]
+    }
+   ],
+   "once": true,
+   "effects": [
+    {
+     "op": "incr",
+     "path": "field.tally",
+     "by": 1,
+     "at": "target"
+    },
+    {
+     "op": "eliminate",
+     "seat": "argmax",
+     "when": {
+      "all_open_consumed": true
+     }
+    },
+    {
+     "op": "reveal",
+     "seat": "eliminated",
+     "what": "word"
+    }
+   ]
+  }
+ ],
+ "patterns": [],
+ "beats": {},
+ "visibility": {
+  "self": "full",
+  "others": {
+   "count": true,
+   "attrs": [
+    "word"
+   ],
+   "reveal_when": "eliminated"
+  },
+  "table": {
+   "tally": true,
+   "phase": true
+  }
+ },
+ "win": [
+  {
+   "id": "undercover_out",
+   "when": {
+    "alive_side": {
+     "side": "undercover",
+     "count": 0
+    }
+   },
+   "winner": "civilian"
+  },
+  {
+   "id": "parity",
+   "when": {
+    "side_parity": true
+   },
+   "winner": "undercover"
+  },
+  {
+   "id": "rounds_out",
+   "when": {
+    "rounds": {
+     "gte": 6
+    }
+   },
+   "winner": "civilian"
+  }
+ ],
+ "meta": {
+  "rules": "每人一张词卡，卧底拿到相似但不同的词；轮流用一句话描述，再投票淘汰最可疑的人。",
+  "source": "docs/谁是卧底-词库说明.md",
+  "tiers": [
+   "easy",
+   "medium",
+   "hard"
+  ]
+ },
+ "presets": [
+  {
+   "id": "standard",
+   "name": "标准",
+   "overrides": {}
+  },
+  {
+   "id": "fast",
+   "name": "快节奏",
+   "overrides": {
+    "phases.1.sec": 30,
+    "phases.2.sec": 20,
+    "phases.2.timeout": "auto"
+   }
+  },
+  {
+   "id": "hardcore",
+   "name": "烧脑局",
+   "overrides": {
+    "phases.1.sec": 60,
+    "phases.3.sec": 30
+   }
+  }
+ ],
+ "ui": {
+  "hand": "word_card",
+  "seat_layout": "ring",
+  "table": "deduction"
+ },
+ "roles": {
+  "undercover": {
+   "by_players": {
+    "3": 1,
+    "4": 1,
+    "5": 1,
+    "6": 2,
+    "7": 2,
+    "8": 2
+   }
+  },
+  "blank": {
+   "by_players": {
+    "3": 0,
+    "4": 0,
+    "5": 0,
+    "6": 0,
+    "7": 0,
+    "8": 0
+   }
+  },
+  "civilian": {
+   "derived": true
+  }
+ },
+ "scoring": {
+  "wallet": {
+   "scope": "match",
+   "init": {
+    "from": "room.credits",
+    "split": "even",
+    "remainder": "host"
+   }
+  },
+  "stake": 10,
+  "settle": [
+   {
+    "on_win": "undercover",
+    "pay": {
+     "from": "losing_side",
+     "to": "winning_side",
+     "amount": "stake",
+     "divide": "even",
+     "remainder": "first"
+    }
+   },
+   {
+    "on_win": "civilian",
+    "pay": {
+     "from": "losing_side",
+     "to": "winning_side",
+     "amount": "stake",
+     "divide": "even",
+     "remainder": "first"
+    }
+   },
+   {
+    "on_tie": "refund"
+   }
+  ],
+  "clamp": {
+   "min": 0
+  },
+  "lifecycle": {
+   "lobby_return": "keep",
+   "room_close": "clear"
+  }
+ }
+}

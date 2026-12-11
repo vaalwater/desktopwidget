@@ -36,6 +36,9 @@ pub struct DiscoveryPacket {
     /// 单播应答包，收到后不再回，避免两端无限对刷。
     #[serde(default)]
     pub reply: bool,
+    /// 对端聚会（房间）端口；0 = 没开。老版本不认这个字段，正好当 0。
+    #[serde(default)]
+    pub game_port: u16,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -5,6 +5,7 @@ import CoreLocation
 struct SettingsView: View {
     @EnvironmentObject private var store: TransferStore
     @ObservedObject private var env = EnvEngine.shared
+    @ObservedObject private var configUpdater = ConfigUpdater.shared
     var onDone: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @State private var locationStatus = CLLocationManager.authorizationStatus()
@@ -285,6 +286,30 @@ struct SettingsView: View {
                     Text("流畅：始终高画质；自动：手机上开低电量模式就跟着省电，关掉自动恢复；省电：不管手机状态一律省电（关宠物、15fps、暂停后台同步）。")
                 }
                 .id("power")
+
+                Section {
+                    LabeledContent("最近更新", value: configUpdater.lastCheckLine)
+                    LabeledContent("版本", value: configUpdater.versionLine)
+                    Button {
+                        Task { await configUpdater.check() }
+                    } label: {
+                        HStack {
+                            Label(configUpdater.busy ? "正在更新…" : "检查更新", systemImage: "arrow.down.circle")
+                            Spacer()
+                            if configUpdater.busy { ProgressView() }
+                        }
+                    }
+                    .disabled(configUpdater.busy)
+                    if !configUpdater.message.isEmpty {
+                        Text(configUpdater.message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("玩法配置")
+                } footer: {
+                    Text("聚会玩法以配置形式下发，App 只带引擎。拉过一次就缓存在本机，之后只有点上面的按钮才会联网；装不上时继续用已缓存的那份，不影响开局。")
+                }
 
                 Section {
                     LabeledContent("传输状态", value: store.snapshot.running ? "运行中" : "未启动")

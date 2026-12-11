@@ -1,0 +1,890 @@
+{
+ "schema": 2,
+ "id": "uno",
+ "name": "UNO",
+ "show": false,
+  "subtitle": "2–10 人 · 跟色跟数",
+ "intro": {
+  "one_line": "接颜色或数字出牌，手上剩最后一张时要喊 UNO。",
+  "steps": [
+   "每人发七张，翻开一张当起始牌。",
+   "出牌要和上一张同色或同数字，没有就摸一张。",
+   "功能牌会改变方向、跳过下家或让人摸牌。",
+   "先出完手牌的人赢，按剩余牌面算分。"
+  ],
+  "tips": [
+   "剩一张没喊 UNO，被抓到要摸两张。",
+   "+4 只有在没有同色牌时才能出，别乱甩。"
+  ]
+ },
+ "version": "2.0.0",
+ "engine": {
+  "min": "2.0.0"
+ },
+ "players": {
+  "min": 2,
+  "max": 10,
+  "default": 4
+ },
+ "cards": {
+  "shape": "pool",
+  "attributes": [
+   "color",
+   "value"
+  ],
+  "pool": [
+   {
+    "id": "r0",
+    "color": "red",
+    "value": 0
+   },
+   {
+    "id": "r1a",
+    "color": "red",
+    "value": 1
+   },
+   {
+    "id": "r1b",
+    "color": "red",
+    "value": 1
+   },
+   {
+    "id": "r2a",
+    "color": "red",
+    "value": 2
+   },
+   {
+    "id": "r2b",
+    "color": "red",
+    "value": 2
+   },
+   {
+    "id": "r3a",
+    "color": "red",
+    "value": 3
+   },
+   {
+    "id": "r3b",
+    "color": "red",
+    "value": 3
+   },
+   {
+    "id": "r4a",
+    "color": "red",
+    "value": 4
+   },
+   {
+    "id": "r4b",
+    "color": "red",
+    "value": 4
+   },
+   {
+    "id": "r5a",
+    "color": "red",
+    "value": 5
+   },
+   {
+    "id": "r5b",
+    "color": "red",
+    "value": 5
+   },
+   {
+    "id": "r6a",
+    "color": "red",
+    "value": 6
+   },
+   {
+    "id": "r6b",
+    "color": "red",
+    "value": 6
+   },
+   {
+    "id": "r7a",
+    "color": "red",
+    "value": 7
+   },
+   {
+    "id": "r7b",
+    "color": "red",
+    "value": 7
+   },
+   {
+    "id": "r8a",
+    "color": "red",
+    "value": 8
+   },
+   {
+    "id": "r8b",
+    "color": "red",
+    "value": 8
+   },
+   {
+    "id": "r9a",
+    "color": "red",
+    "value": 9
+   },
+   {
+    "id": "r9b",
+    "color": "red",
+    "value": 9
+   },
+   {
+    "id": "rskipa",
+    "color": "red",
+    "value": "skip"
+   },
+   {
+    "id": "rskipb",
+    "color": "red",
+    "value": "skip"
+   },
+   {
+    "id": "rreversea",
+    "color": "red",
+    "value": "reverse"
+   },
+   {
+    "id": "rreverseb",
+    "color": "red",
+    "value": "reverse"
+   },
+   {
+    "id": "rdraw2a",
+    "color": "red",
+    "value": "draw2"
+   },
+   {
+    "id": "rdraw2b",
+    "color": "red",
+    "value": "draw2"
+   },
+   {
+    "id": "y0",
+    "color": "yellow",
+    "value": 0
+   },
+   {
+    "id": "y1a",
+    "color": "yellow",
+    "value": 1
+   },
+   {
+    "id": "y1b",
+    "color": "yellow",
+    "value": 1
+   },
+   {
+    "id": "y2a",
+    "color": "yellow",
+    "value": 2
+   },
+   {
+    "id": "y2b",
+    "color": "yellow",
+    "value": 2
+   },
+   {
+    "id": "y3a",
+    "color": "yellow",
+    "value": 3
+   },
+   {
+    "id": "y3b",
+    "color": "yellow",
+    "value": 3
+   },
+   {
+    "id": "y4a",
+    "color": "yellow",
+    "value": 4
+   },
+   {
+    "id": "y4b",
+    "color": "yellow",
+    "value": 4
+   },
+   {
+    "id": "y5a",
+    "color": "yellow",
+    "value": 5
+   },
+   {
+    "id": "y5b",
+    "color": "yellow",
+    "value": 5
+   },
+   {
+    "id": "y6a",
+    "color": "yellow",
+    "value": 6
+   },
+   {
+    "id": "y6b",
+    "color": "yellow",
+    "value": 6
+   },
+   {
+    "id": "y7a",
+    "color": "yellow",
+    "value": 7
+   },
+   {
+    "id": "y7b",
+    "color": "yellow",
+    "value": 7
+   },
+   {
+    "id": "y8a",
+    "color": "yellow",
+    "value": 8
+   },
+   {
+    "id": "y8b",
+    "color": "yellow",
+    "value": 8
+   },
+   {
+    "id": "y9a",
+    "color": "yellow",
+    "value": 9
+   },
+   {
+    "id": "y9b",
+    "color": "yellow",
+    "value": 9
+   },
+   {
+    "id": "yskipa",
+    "color": "yellow",
+    "value": "skip"
+   },
+   {
+    "id": "yskipb",
+    "color": "yellow",
+    "value": "skip"
+   },
+   {
+    "id": "yreversea",
+    "color": "yellow",
+    "value": "reverse"
+   },
+   {
+    "id": "yreverseb",
+    "color": "yellow",
+    "value": "reverse"
+   },
+   {
+    "id": "ydraw2a",
+    "color": "yellow",
+    "value": "draw2"
+   },
+   {
+    "id": "ydraw2b",
+    "color": "yellow",
+    "value": "draw2"
+   },
+   {
+    "id": "g0",
+    "color": "green",
+    "value": 0
+   },
+   {
+    "id": "g1a",
+    "color": "green",
+    "value": 1
+   },
+   {
+    "id": "g1b",
+    "color": "green",
+    "value": 1
+   },
+   {
+    "id": "g2a",
+    "color": "green",
+    "value": 2
+   },
+   {
+    "id": "g2b",
+    "color": "green",
+    "value": 2
+   },
+   {
+    "id": "g3a",
+    "color": "green",
+    "value": 3
+   },
+   {
+    "id": "g3b",
+    "color": "green",
+    "value": 3
+   },
+   {
+    "id": "g4a",
+    "color": "green",
+    "value": 4
+   },
+   {
+    "id": "g4b",
+    "color": "green",
+    "value": 4
+   },
+   {
+    "id": "g5a",
+    "color": "green",
+    "value": 5
+   },
+   {
+    "id": "g5b",
+    "color": "green",
+    "value": 5
+   },
+   {
+    "id": "g6a",
+    "color": "green",
+    "value": 6
+   },
+   {
+    "id": "g6b",
+    "color": "green",
+    "value": 6
+   },
+   {
+    "id": "g7a",
+    "color": "green",
+    "value": 7
+   },
+   {
+    "id": "g7b",
+    "color": "green",
+    "value": 7
+   },
+   {
+    "id": "g8a",
+    "color": "green",
+    "value": 8
+   },
+   {
+    "id": "g8b",
+    "color": "green",
+    "value": 8
+   },
+   {
+    "id": "g9a",
+    "color": "green",
+    "value": 9
+   },
+   {
+    "id": "g9b",
+    "color": "green",
+    "value": 9
+   },
+   {
+    "id": "gskipa",
+    "color": "green",
+    "value": "skip"
+   },
+   {
+    "id": "gskipb",
+    "color": "green",
+    "value": "skip"
+   },
+   {
+    "id": "greversea",
+    "color": "green",
+    "value": "reverse"
+   },
+   {
+    "id": "greverseb",
+    "color": "green",
+    "value": "reverse"
+   },
+   {
+    "id": "gdraw2a",
+    "color": "green",
+    "value": "draw2"
+   },
+   {
+    "id": "gdraw2b",
+    "color": "green",
+    "value": "draw2"
+   },
+   {
+    "id": "b0",
+    "color": "blue",
+    "value": 0
+   },
+   {
+    "id": "b1a",
+    "color": "blue",
+    "value": 1
+   },
+   {
+    "id": "b1b",
+    "color": "blue",
+    "value": 1
+   },
+   {
+    "id": "b2a",
+    "color": "blue",
+    "value": 2
+   },
+   {
+    "id": "b2b",
+    "color": "blue",
+    "value": 2
+   },
+   {
+    "id": "b3a",
+    "color": "blue",
+    "value": 3
+   },
+   {
+    "id": "b3b",
+    "color": "blue",
+    "value": 3
+   },
+   {
+    "id": "b4a",
+    "color": "blue",
+    "value": 4
+   },
+   {
+    "id": "b4b",
+    "color": "blue",
+    "value": 4
+   },
+   {
+    "id": "b5a",
+    "color": "blue",
+    "value": 5
+   },
+   {
+    "id": "b5b",
+    "color": "blue",
+    "value": 5
+   },
+   {
+    "id": "b6a",
+    "color": "blue",
+    "value": 6
+   },
+   {
+    "id": "b6b",
+    "color": "blue",
+    "value": 6
+   },
+   {
+    "id": "b7a",
+    "color": "blue",
+    "value": 7
+   },
+   {
+    "id": "b7b",
+    "color": "blue",
+    "value": 7
+   },
+   {
+    "id": "b8a",
+    "color": "blue",
+    "value": 8
+   },
+   {
+    "id": "b8b",
+    "color": "blue",
+    "value": 8
+   },
+   {
+    "id": "b9a",
+    "color": "blue",
+    "value": 9
+   },
+   {
+    "id": "b9b",
+    "color": "blue",
+    "value": 9
+   },
+   {
+    "id": "bskipa",
+    "color": "blue",
+    "value": "skip"
+   },
+   {
+    "id": "bskipb",
+    "color": "blue",
+    "value": "skip"
+   },
+   {
+    "id": "breversea",
+    "color": "blue",
+    "value": "reverse"
+   },
+   {
+    "id": "breverseb",
+    "color": "blue",
+    "value": "reverse"
+   },
+   {
+    "id": "bdraw2a",
+    "color": "blue",
+    "value": "draw2"
+   },
+   {
+    "id": "bdraw2b",
+    "color": "blue",
+    "value": "draw2"
+   },
+   {
+    "id": "wilda",
+    "color": "wild",
+    "value": "wild"
+   },
+   {
+    "id": "wild4a",
+    "color": "wild",
+    "value": "draw4"
+   },
+   {
+    "id": "wildb",
+    "color": "wild",
+    "value": "wild"
+   },
+   {
+    "id": "wild4b",
+    "color": "wild",
+    "value": "draw4"
+   },
+   {
+    "id": "wildc",
+    "color": "wild",
+    "value": "wild"
+   },
+   {
+    "id": "wild4c",
+    "color": "wild",
+    "value": "draw4"
+   },
+   {
+    "id": "wildd",
+    "color": "wild",
+    "value": "wild"
+   },
+   {
+    "id": "wild4d",
+    "color": "wild",
+    "value": "draw4"
+   }
+  ],
+  "replicate": 1
+ },
+ "zones": [
+  {
+   "id": "deck",
+   "label": "牌堆",
+   "owner": "table",
+   "visibility": "hidden",
+   "order": "shuffle"
+  },
+  {
+   "id": "hand",
+   "label": "手牌",
+   "owner": "seat",
+   "visibility": "self",
+   "order": "sorted"
+  },
+  {
+   "id": "discard",
+   "label": "弃牌堆",
+   "owner": "table",
+   "visibility": "public",
+   "order": "insert"
+  }
+ ],
+ "deal": [
+  {
+   "op": "shuffle",
+   "zone": "deck"
+  },
+  {
+   "op": "draw",
+   "from": "deck",
+   "to": "hand",
+   "count": 7,
+   "per_seat": true
+  },
+  {
+   "op": "draw",
+   "from": "deck",
+   "to": "discard",
+   "count": 1,
+   "per_seat": false
+  }
+ ],
+ "phases": [
+  {
+   "id": "play",
+   "kind": "play",
+   "label": "出牌",
+   "sec": 30,
+   "open": [
+    "play_card",
+    "draw_one",
+    "call_uno"
+   ],
+   "advance": "all_open_consumed",
+   "timeout": "auto",
+   "repeat": {
+    "over": "seat",
+    "order": "clockwise",
+    "max_turns": 300
+   }
+  },
+  {
+   "id": "settle",
+   "kind": "score",
+   "label": "结算",
+   "sec": 0,
+   "open": [],
+   "advance": "host",
+   "timeout": "advance"
+  },
+  {
+   "id": "end",
+   "kind": "end",
+   "label": "结束",
+   "sec": 0,
+   "open": [],
+   "advance": "host",
+   "timeout": "advance"
+  }
+ ],
+ "actions": [
+  {
+   "id": "play_card",
+   "label": "出牌",
+   "phase": "play",
+   "who": "current",
+   "target": "card",
+   "check": [
+    {
+     "all": [
+      {
+       "phase": "play"
+      },
+      {
+       "turn": "self"
+      },
+      {
+       "match_color_or_value": {
+        "top": "discard",
+        "field": "current_suit"
+       }
+      }
+     ]
+    }
+   ],
+   "effects": [
+    {
+     "op": "move",
+     "from": "hand",
+     "to": "discard",
+     "count": 1,
+     "select": "chosen"
+    },
+    {
+     "op": "end",
+     "winner": "empty_hand",
+     "when": {
+      "hand.count": 0
+     }
+    },
+    {
+     "op": "set",
+     "path": "field.current_suit",
+     "value": "played.color",
+     "when": {
+      "played.value": "wild"
+     }
+    },
+    {
+     "op": "draw",
+     "seat": "next",
+     "count": 2,
+     "when": {
+      "played.value": "draw2"
+     }
+    },
+    {
+     "op": "skip",
+     "seat": "next",
+     "when": {
+      "played.value": "skip"
+     }
+    },
+    {
+     "op": "reverse",
+     "when": {
+      "played.value": "reverse"
+     }
+    }
+   ]
+  },
+  {
+   "id": "draw_one",
+   "label": "摸一张",
+   "phase": "play",
+   "who": "current",
+   "target": "none",
+   "check": [
+    {
+     "all": [
+      {
+       "phase": "play"
+      },
+      {
+       "turn": "self"
+      },
+      {
+       "not": {
+        "match_color_or_value": {
+         "top": "discard",
+         "field": "current_suit"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "effects": [
+    {
+     "op": "draw",
+     "seat": "self",
+     "count": 1
+    }
+   ]
+  },
+  {
+   "id": "call_uno",
+   "label": "喊 UNO",
+   "phase": "play",
+   "who": "any_alive",
+   "target": "seat",
+   "check": [
+    {
+     "eq": [
+      "hand.count@target",
+      1
+     ]
+    }
+   ],
+   "limits": {
+    "per_phase": 1
+   },
+   "effects": [
+    {
+     "op": "set",
+     "path": "field.called",
+     "value": "target"
+    }
+   ]
+  }
+ ],
+ "patterns": [
+  {
+   "id": "single",
+   "match": {
+    "same": 1
+   }
+  }
+ ],
+ "beats": {
+  "follow": "match_color_or_value",
+  "cross": "none",
+  "first": "any",
+  "pass": {
+   "allowed": false
+  }
+ },
+ "visibility": {
+  "self": "full",
+  "others": {
+   "count": true,
+   "attrs": [
+    "color"
+   ]
+  },
+  "table": {
+   "top_discard": true
+  }
+ },
+ "win": [
+  {
+   "id": "empty_hand",
+   "when": {
+    "hand.count": 0
+   },
+   "winner": "self"
+  },
+  {
+   "id": "deck_exhausted",
+   "when": {
+    "zone_empty": "deck"
+   },
+   "winner": "lowest_hand"
+  }
+ ],
+ "meta": {
+  "rules": "每人 7 张，出与弃牌堆顶同色或同数的牌；wild 可指定颜色；+2/+4 罚摸；先出完手牌者胜。"
+ },
+ "presets": [
+  {
+   "id": "standard",
+   "name": "标准",
+   "overrides": {}
+  },
+  {
+   "id": "fast",
+   "name": "快节奏",
+   "overrides": {
+    "phases.0.sec": 15
+   }
+  }
+ ],
+ "ui": {
+  "hand": "fan_cards",
+  "seat_layout": "ring",
+  "table": "shedding"
+ },
+ "scoring": {
+  "wallet": {
+   "scope": "match",
+   "init": {
+    "from": "room.credits",
+    "split": "even",
+    "remainder": "host"
+   }
+  },
+  "stake": 5,
+  "settle": [
+   {
+    "on_win": "first_out",
+    "pay": {
+     "from": "losing_side",
+     "to": "winning_side",
+     "amount": "stake*hand_points",
+     "divide": "even",
+     "remainder": "first"
+    }
+   },
+   {
+    "on_tie": "refund"
+   }
+  ],
+  "clamp": {
+   "min": 0
+  },
+  "lifecycle": {
+   "lobby_return": "keep",
+   "room_close": "clear"
+  }
+ }
+}

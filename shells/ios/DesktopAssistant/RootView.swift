@@ -115,6 +115,8 @@ struct RootView: View {
             .environmentObject(store)
         }
         .onAppear {
+            // 早一步把玩法配置目录告诉内核：聚会页读列表时根目录必须已经设好。
+            _ = ConfigUpdater.shared
             env.setTabActive(tab == .environment)
             // 冷启动时 openURL 可能早于 .onReceive 订阅，补取一次。
             if let urls = ExternalOpenBus.shared.take() {
@@ -803,8 +805,11 @@ struct NearbyView: View {
 
     @State private var selectedPeer: Peer?
     @State private var showScanner = false
+    @State private var showGame = false
     @State private var isProbing = false
     @State private var showSentList = false
+    /// 侧滑删除设备前的确认：会连这台设备的消息一起删，得说清楚。
+    @State private var deletingPeer: Peer?
 
     /// 手工探活：给记得地址的设备各发一个发现包，等一秒再拉快照。
     private func probePeers() {
@@ -820,6 +825,57 @@ struct NearbyView: View {
                 isProbing = false
             }
         }
+    }
+
+
+    @ViewBuilder
+    private var headerButtons: some View {
+        Button { showSentList = true } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: store.sentUnread > 0 ? "bell.badge.fill" : "bell")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(store.sentUnread > 0 ? Color.red : .white)
+                    .frame(width: 40, height: 40)
+                    .background(.ultraThinMaterial, in: Circle())
+                if store.sentUnread > 0 {
+                    Circle()
+                        .fill(.red)
+                        .frame(width: 8, height: 8)
+                        .offset(x: 2, y: 2)
+                }
+            }
+        }
+        .accessibilityLabel("已发送提醒")
+        .padding(.trailing, 8)
+        Button(action: probePeers) {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(.ultraThinMaterial, in: Circle())
+                .rotationEffect(.degrees(isProbing ? 360 : 0))
+                .animation(isProbing ? .linear(duration: 0.7).repeatForever(autoreverses: false) : .default,
+                           value: isProbing)
+        }
+        .accessibilityLabel("刷新在线状态")
+        .padding(.trailing, 8)
+        Button { showGame = true } label: {
+            Image(systemName: "person.3.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("局域网聚会")
+        .padding(.trailing, 8)
+        Button { showScanner = true } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(.ultraThinMaterial, in: Circle())
+        }
+        .accessibilityLabel("添加设备")
     }
 
     private var addedPeers: [Peer] {
@@ -844,43 +900,7 @@ struct NearbyView: View {
                     .font(.system(size: 34, weight: .bold))
                     .foregroundStyle(.white)
                 Spacer()
-                Button { showSentList = true } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: store.sentUnread > 0 ? "bell.badge.fill" : "bell")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(store.sentUnread > 0 ? Color.red : .white)
-                            .frame(width: 40, height: 40)
-                            .background(.ultraThinMaterial, in: Circle())
-                        if store.sentUnread > 0 {
-                            Circle()
-                                .fill(.red)
-                                .frame(width: 8, height: 8)
-                                .offset(x: 2, y: 2)
-                        }
-                    }
-                }
-                .accessibilityLabel("已发送提醒")
-                .padding(.trailing, 8)
-                Button(action: probePeers) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .rotationEffect(.degrees(isProbing ? 360 : 0))
-                        .animation(isProbing ? .linear(duration: 0.7).repeatForever(autoreverses: false) : .default,
-                                   value: isProbing)
-                }
-                .accessibilityLabel("刷新在线状态")
-                .padding(.trailing, 8)
-                Button { showScanner = true } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .background(.ultraThinMaterial, in: Circle())
-                }
-                .accessibilityLabel("添加设备")
+                headerButtons
             }
             .padding(.horizontal, 20)
             .padding(.top, 8)
@@ -914,6 +934,9 @@ struct NearbyView: View {
                 ChatView(peer: peer)
             }
         }
+        .fullScreenCover(isPresented: $showGame) {
+            GameRoomView().environmentObject(store)
+        }
         .sheet(isPresented: $showSentList) {
             SentNoticesSheet().environmentObject(store)
         }
@@ -930,6 +953,21 @@ struct NearbyView: View {
         }
         .onChange(of: store.snapshot.peers) {
             maybeOpenDebug()
+        }
+        .alert("删除设备？", isPresented: Binding(
+            get: { deletingPeer != nil },
+            set: { if !$0 { deletingPeer = nil } }
+        )) {
+            Button("删除", role: .destructive) {
+                if let peer = deletingPeer {
+                    store.forget(peer)
+                    if selectedPeer?.id == peer.id { selectedPeer = nil }
+                }
+                deletingPeer = nil
+            }
+            Button("取消", role: .cancel) { deletingPeer = nil }
+        } message: {
+            Text("「\(deletingPeer?.name ?? "")」的消息记录会一起删除，已收藏的不受影响；原件在接收目录里的也会删掉。")
         }
         .onAppear { maybeOpenDebug() }
     }
@@ -966,7 +1004,7 @@ struct NearbyView: View {
         .buttonStyle(.plain)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
-                store.forget(peer)
+                deletingPeer = peer
             } label: {
                 Label("删除", systemImage: "trash")
             }

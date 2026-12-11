@@ -303,6 +303,12 @@ final class TransferStore: ObservableObject {
         _ = da_transfer_session_announce(session)
     }
 
+    /// 开房/散房时把聚会端口写进广播包，客人就不用再猜 47901。0 = 没开房。
+    func setGamePort(_ port: UInt16) {
+        guard let session else { return }
+        _ = da_transfer_session_set_game_port(session, port)
+    }
+
     /// 回到前台时立即广播，别等下一个 3 秒心跳。
     func announce() {
         guard let session else { return }

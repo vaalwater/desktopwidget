@@ -14,6 +14,7 @@ Rust workspace。详细设计见 [../DESIGN.md](../DESIGN.md)，排期见 [../PL
 | `da-app` | ✅ 可用 | 门面 `Core` + `PlatformHost` / `CoreEvent` 定义 |
 | `da-ffi` | ✅ C ABI v6 | 手写 C ABI（macOS 壳已接，含 Jamendo 控制/状态/署名字段）；uniffi 待 P0-5 |
 | `da-demo` | ✅ 可跑 | macOS 透明置顶窗 + 实时球体（P0-2 验收） |
+| `da-game` | 🟡 谁是卧底可跑 | 配置驱动内核 + 房间 + 局域网传输：`config.rs` 校验/哈希、`rng.rs` ChaCha20、`deduction.rs` 阶段机、`room.rs` 座位/心跳/托管、`net.rs` 房主 Host + 客户端 Client（帧 0x20–0x26）。24 个测试含 3 条真 socket 对局。`cargo test -p da-game` |
 
 ## 跑起来
 

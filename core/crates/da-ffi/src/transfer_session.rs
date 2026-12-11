@@ -310,6 +310,19 @@ pub extern "C" fn da_transfer_session_announce(session: *mut DaTransferSession) 
     0
 }
 
+/// 告诉发现服务本机聚会端口（开房后设实际端口，散房设 0）。0 成功，-1 参数错。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_set_game_port(
+    session: *mut DaTransferSession,
+    port: u16,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    session.core.set_game_port(port);
+    0
+}
+
 /// 刷新本机口令，返回 1..10000；0 失败。
 #[no_mangle]
 pub extern "C" fn da_transfer_session_refresh_code(session: *mut DaTransferSession) -> u32 {

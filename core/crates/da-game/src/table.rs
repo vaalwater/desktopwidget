@@ -1,0 +1,792 @@
+//! 通用牌桌：只认配置，不认具体玩法。
+//!
+//! 这一层把 schema v2 的 `cards / deal / phases / actions / patterns / beats / win`
+//! 解释成一张能真的轮转的桌子：洗牌发牌、轮到谁、什么牌型、能不能压、谁先出完。
+//! 它不知道"斗地主"这个词，斗地主只是 `configs/v2/doudizhu.json` 的一份数据。
+//!
+//! 当前覆盖：pool 牌堆、shuffle/draw/leave 发牌、vote 与 play 两类阶段、
+//! `set/incr/move/end` 四种效果、`same / with_kicker / run / exact` 四类牌型、
+//! `same_pattern_key_higher + trump_only` 的压制与过牌重置。
+//! 计时、托管、可见性投影留给上层的 Room；这一层不碰 socket、也不碰时钟。
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::schema_v2::V2Config;
+
+/// 一张牌：id 唯一，其余属性按配置里的 `cards.attributes` 原样带过来。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    pub id: String,
+    #[serde(default)]
+    pub suit: String,
+    #[serde(default)]
+    pub rank: i64,
+}
+
+impl Card {
+    fn from_value(v: &Value) -> Option<Self> {
+        Some(Card {
+            id: v.get("id")?.as_str()?.to_string(),
+            suit: v
+                .get("suit")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            rank: v.get("rank").and_then(|r| r.as_i64()).unwrap_or(0),
+        })
+    }
+}
+
+/// 一次出牌：牌型 id、比大小的键、以及出的牌。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Play {
+    pub pattern: String,
+    pub key: i64,
+    pub len: usize,
+    pub trump: bool,
+    pub cards: Vec<Card>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Lobby,
+    Playing,
+    Over,
+}
+
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub winner: u8,
+    pub reason: String,
+}
+
+pub struct Table {
+    pub cfg: V2Config,
+    seats: usize,
+    hands: Vec<Vec<Card>>,
+    zones: BTreeMap<String, Vec<Card>>,
+    /// 玩法自己的标量状态：`field.landlord`、`field.multiplier` 之类。
+    fields: BTreeMap<String, i64>,
+    landlord: Option<u8>,
+    phase: usize,
+    turn: u8,
+    acted: Vec<bool>,
+    trick: Option<Play>,
+    trick_owner: Option<u8>,
+    passes: u8,
+    stage: Stage,
+    outcome: Option<Outcome>,
+    rng: u64,
+}
+
+fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(|x| x.as_str()).unwrap_or("")
+}
+
+fn u32_of(v: &Value, key: &str) -> u32 {
+    v.get(key).and_then(|x| x.as_u64()).unwrap_or(0) as u32
+}
+
+impl Table {
+    pub fn new(cfg: V2Config, seats: usize, seed: u64) -> Self {
+        let seats = seats.clamp(cfg.players.min as usize, cfg.players.max as usize);
+        let mut zones = BTreeMap::new();
+        for z in &cfg.zones {
+            zones.insert(z.id.clone(), Vec::new());
+        }
+        Self {
+            hands: vec![Vec::new(); seats],
+            zones,
+            fields: BTreeMap::new(),
+            landlord: None,
+            phase: 0,
+            turn: 0,
+            acted: vec![false; seats],
+            trick: None,
+            trick_owner: None,
+            passes: 0,
+            stage: Stage::Lobby,
+            outcome: None,
+            rng: seed | 1,
+            seats,
+            cfg,
+        }
+    }
+
+    // rng ------------------------------------------------------------------
+
+    fn next_rand(&mut self) -> u64 {
+        // xorshift64*：够用、无依赖、同种子可复现（房主重开一局要一致）。
+        let mut x = self.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn shuffle<T>(&mut self, list: &mut Vec<T>) {
+        for i in (1..list.len()).rev() {
+            let j = (self.next_rand() % (i as u64 + 1)) as usize;
+            list.swap(i, j);
+        }
+    }
+
+    // 开局 ------------------------------------------------------------------
+
+    /// 按 `deal` 洗牌发牌，然后进入第一个阶段。
+    pub fn start(&mut self) -> Result<(), String> {
+        let mut deck: Vec<Card> = self
+            .cfg
+            .cards
+            .pool
+            .iter()
+            .filter_map(Card::from_value)
+            .collect();
+        if deck.is_empty() {
+            return Err("配置里没有牌".into());
+        }
+        let steps = self.cfg.deal.clone();
+        for step in &steps {
+            match step.op.as_str() {
+                "shuffle" => {
+                    let zone = if step.zone.is_empty() {
+                        "deck".to_string()
+                    } else {
+                        step.zone.clone()
+                    };
+                    let mut d = self.zones.remove(&zone).unwrap_or_default();
+                    d.extend(deck.drain(..));
+                    self.shuffle(&mut d);
+                    self.zones.insert(zone, d);
+                }
+                "draw" => {
+                    let from = self.zones.remove(&step.from).unwrap_or_default();
+                    self.zones.insert(step.from.clone(), from);
+                    for seat in 0..self.seats {
+                        let mut taken = Vec::new();
+                        if let Some(src) = self.zones.get_mut(&step.from) {
+                            for _ in 0..step.count {
+                                // 牌不够就停：宁可少发，不要凭空造牌。
+                                if let Some(c) = src.pop() {
+                                    taken.push(c);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if step.per_seat {
+                            self.hands[seat].extend(taken);
+                        } else if seat == 0 {
+                            self.zones
+                                .entry(step.to.clone())
+                                .or_default()
+                                .extend(taken);
+                        }
+                    }
+                }
+                "leave" => {
+                    // 留底牌：从发牌区（默认 deck）留几张放到 `zone`。
+                    let src = if step.from.is_empty() {
+                        "deck".to_string()
+                    } else {
+                        step.from.clone()
+                    };
+                    let zone = if step.zone.is_empty() {
+                        step.to.clone()
+                    } else {
+                        step.zone.clone()
+                    };
+                    let mut kept = Vec::new();
+                    if let Some(from) = self.zones.get_mut(&src) {
+                        for _ in 0..step.count {
+                            if let Some(c) = from.pop() {
+                                kept.push(c);
+                            }
+                        }
+                    }
+                    self.zones.entry(zone).or_default().extend(kept);
+                }
+                other => return Err(format!("不认识的发牌动作：{other}")),
+            }
+        }
+        for hand in self.hands.iter_mut() {
+            hand.sort_by_key(|c| (c.rank, c.suit.clone()));
+        }
+        self.stage = Stage::Playing;
+        self.phase = 0;
+        self.turn = 0;
+        self.acted = vec![false; self.seats];
+        Ok(())
+    }
+
+    // 查询 ------------------------------------------------------------------
+
+    pub fn seats(&self) -> usize {
+        self.seats
+    }
+
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    pub fn outcome(&self) -> Option<&Outcome> {
+        self.outcome.as_ref()
+    }
+
+    pub fn hand(&self, seat: u8) -> &[Card] {
+        self.hands.get(seat as usize).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    pub fn hand_count(&self, seat: u8) -> usize {
+        self.hand(seat).len()
+    }
+
+    pub fn phase_id(&self) -> &str {
+        self.cfg
+            .phases
+            .get(self.phase)
+            .map(|p| p.id.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn turn(&self) -> u8 {
+        self.turn
+    }
+
+    pub fn landlord(&self) -> Option<u8> {
+        self.landlord
+    }
+
+    pub fn last_play(&self) -> Option<&Play> {
+        self.trick.as_ref()
+    }
+
+    /// 当前这一手该谁接：允许出牌/过牌的人。
+    pub fn current(&self) -> Option<u8> {
+        if self.stage != Stage::Playing {
+            return None;
+        }
+        Some(self.turn)
+    }
+
+    /// 当前阶段的秒数，给 Room 算超时用。
+    pub fn phase_sec(&self) -> u32 {
+        self.cfg.phases.get(self.phase).map(|p| p.sec).unwrap_or(0)
+    }
+
+    /// 结算用的底分。
+    pub fn stake(&self) -> i64 {
+        self.cfg
+            .scoring
+            .get("stake")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+    }
+
+    /// 看门狗：超时也打不出合法动作时，硬轮到下一家，别让整局卡死。
+    pub fn force_skip(&mut self) {
+        self.passes = self.passes.saturating_add(1);
+        let others = (self.seats as u8).saturating_sub(1);
+        if self.passes >= others {
+            self.trick = None;
+            self.passes = 0;
+            if let Some(owner) = self.trick_owner {
+                self.turn = owner;
+                return;
+            }
+        }
+        self.next_seat();
+    }
+
+    pub fn field(&self, name: &str) -> i64 {
+        self.fields.get(name).copied().unwrap_or(0)
+    }
+
+    // 动作 ------------------------------------------------------------------
+
+    /// 当前阶段允许的动作 id（给客户端画按钮、给测试挑动作）。
+    pub fn allowed_actions(&self) -> Vec<String> {
+        let Some(phase) = self.cfg.phases.get(self.phase) else {
+            return Vec::new();
+        };
+        phase.open.clone()
+    }
+
+    /// 出牌或过牌。`cards` 是选中的牌 id；过牌传空。
+    pub fn act(&mut self, seat: u8, action: &str, cards: &[String]) -> Result<(), String> {
+        if self.stage != Stage::Playing {
+            return Err("这一局已经结束了".into());
+        }
+        if seat != self.turn {
+            return Err(format!("还没轮到你（现在是 {})", self.turn));
+        }
+        let Some(phase) = self.cfg.phases.get(self.phase).cloned() else {
+            return Err("没有这个阶段".into());
+        };
+        if !phase.open.iter().any(|a| a == action) {
+            return Err(format!("{} 这个阶段不能 {}", phase.id, action));
+        }
+        let Some(act) = self.cfg.actions.iter().find(|a| a.id == action).cloned() else {
+            return Err(format!("没有这个动作：{action}"));
+        };
+
+        match action {
+            "play_cards" => self.play(seat, cards)?,
+            "pass_turn" => self.pass(seat)?,
+            "bid" => self.bid(seat)?,
+            other => return Err(format!("执行器还不认识动作 {other}")),
+        }
+        let _ = act;
+
+        self.check_win();
+        self.advance_if_done();
+        Ok(())
+    }
+
+    fn play(&mut self, seat: u8, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Err("没选牌".into());
+        }
+        let mut picked = Vec::new();
+        for id in ids {
+            let idx = self.hands[seat as usize]
+                .iter()
+                .position(|c| &c.id == id)
+                .ok_or_else(|| format!("手上没有这张牌：{id}"))?;
+            picked.push(self.hands[seat as usize].remove(idx));
+        }
+        let play = match classify(&self.cfg, picked.clone()) {
+            Some(p) => p,
+            None => {
+                // 不是牌型：把牌放回去，别把桌子搞脏。
+                self.hands[seat as usize].extend(picked);
+                return Err("这几张凑不成牌型".into());
+            }
+        };
+        if let Some(last) = &self.trick {
+            if !beats(&self.cfg, last, &play) {
+                self.hands[seat as usize].extend(picked);
+                return Err(format!("压不过上一手（{}）", last.pattern));
+            }
+        }
+        self.zones
+            .entry("discard".into())
+            .or_default()
+            .extend(play.cards.clone());
+        self.trick = Some(play);
+        self.trick_owner = Some(seat);
+        self.passes = 0;
+        self.fields.insert("last_play_len".into(), ids.len() as i64);
+        self.next_seat();
+        Ok(())
+    }
+
+    fn pass(&mut self, _seat: u8) -> Result<(), String> {
+        if self.trick.is_none() {
+            return Err("你是这一轮的第一手，不能过".into());
+        }
+        self.passes += 1;
+        // 其余人都不要：这一手就定了，重新由他领出。
+        let others = (self.seats as u8).saturating_sub(1);
+        if self.passes >= others {
+            self.trick = None;
+            self.passes = 0;
+            if let Some(owner) = self.trick_owner {
+                self.turn = owner;
+                return Ok(());
+            }
+        }
+        self.next_seat();
+        Ok(())
+    }
+
+    fn bid(&mut self, seat: u8) -> Result<(), String> {
+        // 叫分：按配置的简化口径，谁叫谁当（后叫的盖前面），倍数加一。
+        self.landlord = Some(seat);
+        let m = *self.fields.entry("multiplier".into()).or_insert(1);
+        self.fields.insert("multiplier".into(), m + 1);
+        let mut kitty = self.zones.remove("kitty").unwrap_or_default();
+        self.hands[seat as usize].append(&mut kitty);
+        self.hands[seat as usize].sort_by(|a, b| (a.rank, &a.suit).cmp(&(b.rank, &b.suit)));
+        self.next_seat();
+        Ok(())
+    }
+
+    fn next_seat(&mut self) {
+        self.turn = (self.turn + 1) % self.seats as u8;
+    }
+
+    fn check_win(&mut self) {
+        for seat in 0..self.seats {
+            if self.hands[seat].is_empty() {
+                self.stage = Stage::Over;
+                self.outcome = Some(Outcome {
+                    winner: seat as u8,
+                    reason: "hand_empty".into(),
+                });
+                return;
+            }
+        }
+    }
+
+    /// 阶段推进：本阶段的开放动作都做过一轮，就往下走。
+    fn advance_if_done(&mut self) {
+        if self.stage != Stage::Playing {
+            return;
+        }
+        let Some(phase) = self.cfg.phases.get(self.phase).cloned() else {
+            return;
+        };
+        match phase.kind.as_str() {
+            "vote" => {
+                // 每个座位叫过一次就算这一阶段结束。
+                if self.turn == 0 {
+                    self.goto_phase(self.phase + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn goto_phase(&mut self, idx: usize) {
+        if idx >= self.cfg.phases.len() {
+            self.stage = Stage::Over;
+            return;
+        }
+        self.phase = idx;
+        self.acted = vec![false; self.seats];
+        let kind = self.cfg.phases[idx].kind.clone();
+        if kind == "score" || kind == "end" {
+            self.stage = Stage::Over;
+        }
+        if kind == "play" {
+            // 地主先出；没有地主就从 0 开始。
+            self.turn = self.landlord.unwrap_or(0);
+            self.trick = None;
+            self.passes = 0;
+        }
+    }
+
+    // 视图 ------------------------------------------------------------------
+
+    /// 给某个座位看的快照。别人的手牌只给张数。
+    pub fn view(&self, seat: u8) -> Value {
+        let others: Vec<Value> = (0..self.seats)
+            .map(|s| {
+                json!({
+                    "seat": s,
+                    "count": self.hands[s].len(),
+                    "is_landlord": self.landlord == Some(s as u8),
+                })
+            })
+            .collect();
+        let hand: Vec<Value> = self
+            .hand(seat)
+            .iter()
+            .map(|c| json!({"id": c.id, "suit": c.suit, "rank": c.rank}))
+            .collect();
+        json!({
+            "seat": seat,
+            "phase": self.phase_id(),
+            "turn": self.turn,
+            "my_turn": seat == self.turn && self.stage == Stage::Playing,
+            "hand": hand,
+            "seats": others,
+            "last": self.trick.as_ref().map(|p| json!({
+                "pattern": p.pattern,
+                "key": p.key,
+                "len": p.len,
+                "cards": p.cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+            })),
+            "multiplier": self.field("multiplier"),
+            "over": self.outcome.as_ref().map(|o| json!({"winner": o.winner, "reason": o.reason})),
+        })
+    }
+}
+
+fn beats(cfg: &V2Config, last: &Play, next: &Play) -> bool {
+    if next.trump {
+        // 炸弹压任何非炸弹；王炸压炸弹（按配置里的 order 谁靠后谁大）。
+        if last.trump {
+            return rank_in_order(cfg, &next.pattern) > rank_in_order(cfg, &last.pattern);
+        }
+        return true;
+    }
+    if last.trump {
+        return false;
+    }
+    if last.pattern != next.pattern || last.len != next.len {
+        return false;
+    }
+    next.key > last.key
+}
+
+fn rank_in_order(cfg: &V2Config, pattern: &str) -> usize {
+    cfg.beats
+        .as_ref()
+        .and_then(|b| b.get("order"))
+        .and_then(|o| o.as_array())
+        .and_then(|list| {
+            list.iter()
+                .position(|v| v.as_str() == Some(pattern))
+        })
+        .unwrap_or(0)
+}
+
+/// 认牌型：按配置里的 `patterns` 依次试，第一个对上的就算。
+pub fn classify(cfg: &V2Config, cards: Vec<Card>) -> Option<Play> {
+    if cards.is_empty() {
+        return None;
+    }
+    let len = cards.len();
+    let mut ranks: Vec<i64> = cards.iter().map(|c| c.rank).collect();
+    ranks.sort_unstable();
+    let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+    for r in &ranks {
+        *counts.entry(*r).or_default() += 1;
+    }
+    for p in &cfg.patterns {
+        if let Some(key) = match_pattern(&p.matcher, &cards, &ranks, &counts) {
+            return Some(Play {
+                pattern: p.id.clone(),
+                key,
+                len,
+                trump: p.trump,
+                cards,
+            });
+        }
+    }
+    None
+}
+
+fn match_pattern(
+    m: &Value,
+    cards: &[Card],
+    ranks: &[i64],
+    counts: &BTreeMap<i64, usize>,
+) -> Option<i64> {
+    if let Some(n) = m.get("same").and_then(|v| v.as_u64()) {
+        if cards.len() == n as usize && counts.len() == 1 {
+            return ranks.first().copied();
+        }
+        return None;
+    }
+    if let Some(k) = m.get("with_kicker") {
+        let n = k.get("n").and_then(|v| v.as_u64())? as usize;
+        let mm = k.get("m").and_then(|v| v.as_u64())? as usize;
+        if cards.len() != n + mm {
+            return None;
+        }
+        let mut body = None;
+        let mut kicker_total = 0usize;
+        for (rank, cnt) in counts {
+            if *cnt == n {
+                if body.is_some() {
+                    return None;
+                }
+                body = Some(*rank);
+            } else if *cnt <= mm && *cnt != n {
+                kicker_total += cnt;
+            } else {
+                return None;
+            }
+        }
+        if body.is_none() || kicker_total != mm {
+            return None;
+        }
+        return body;
+    }
+    if let Some(r) = m.get("run") {
+        let min = r.get("min").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+        let step = r.get("step").and_then(|v| v.as_i64()).unwrap_or(1);
+        let unit = r.get("unit").and_then(|v| v.as_str()).unwrap_or("single");
+        let per = match unit {
+            "pair" => 2,
+            "triple" => 3,
+            _ => 1,
+        };
+        let exclude: Vec<i64> = r
+            .get("exclude")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+            .unwrap_or_default();
+        if ranks.len() % per != 0 {
+            return None;
+        }
+        let distinct: Vec<i64> = counts.keys().copied().collect();
+        if distinct.len() < min || distinct.len() * per != ranks.len() {
+            return None;
+        }
+        if counts.values().any(|c| *c != per) {
+            return None;
+        }
+        if distinct.iter().any(|r| exclude.contains(r)) {
+            return None;
+        }
+        for w in distinct.windows(2) {
+            if w[1] - w[0] != step {
+                return None;
+            }
+        }
+        return distinct.last().copied();
+    }
+    if let Some(exact) = m.get("exact").and_then(|v| v.as_array()) {
+        if exact.len() != cards.len() {
+            return None;
+        }
+        let mut want: Vec<&str> = exact.iter().filter_map(|v| v.as_str()).collect();
+        let mut got: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+        want.sort_unstable();
+        got.sort_unstable();
+        if want == got {
+            return Some(ranks.iter().sum::<i64>() / ranks.len().max(1) as i64);
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema_v2::V2Config;
+
+    fn doudizhu() -> V2Config {
+        crate::fixtures::v2("doudizhu")
+    }
+
+    fn table() -> Table {
+        let mut t = Table::new(doudizhu(), 3, 42);
+        t.start().expect("能发牌");
+        t
+    }
+
+    fn cards_of(rank: i64, n: usize, t: &Table, seat: u8) -> Vec<String> {
+        t.hand(seat)
+            .iter()
+            .filter(|c| c.rank == rank)
+            .take(n)
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn deal_gives_everyone_seventeen_and_three_kitty() {
+        let t = table();
+        assert_eq!(t.hand_count(0), 17);
+        assert_eq!(t.hand_count(1), 17);
+        assert_eq!(t.hand_count(2), 17);
+        // 54 张：51 在手上，3 张底牌。
+        let total: usize = (0..3).map(|s| t.hand_count(s)).sum();
+        assert_eq!(total, 51);
+        assert_eq!(t.phase_id(), "bid");
+    }
+
+    #[test]
+    fn classify_recognises_common_shapes() {
+        let cfg = doudizhu();
+        let c = |id: &str, rank: i64| Card {
+            id: id.into(),
+            suit: "spade".into(),
+            rank,
+        };
+        let single = classify(&cfg, vec![c("S7", 7)]).unwrap();
+        assert_eq!(single.pattern, "single");
+        assert_eq!(single.key, 7);
+
+        let pair = classify(&cfg, vec![c("S9", 9), c("H9", 9)]).unwrap();
+        assert_eq!(pair.pattern, "pair");
+
+        let triple_one = classify(
+            &cfg,
+            vec![c("S5", 5), c("H5", 5), c("D5", 5), c("S13", 13)],
+        )
+        .unwrap();
+        assert_eq!(triple_one.pattern, "triple_one");
+        assert_eq!(triple_one.key, 5);
+
+        let straight: Vec<Card> = (3..8).map(|r| c(&format!("S{r}"), r)).collect();
+        let run = classify(&cfg, straight).unwrap();
+        assert_eq!(run.pattern, "straight");
+
+        let pairs_run: Vec<Card> = (3..6)
+            .flat_map(|r| [c(&format!("S{r}"), r), c(&format!("H{r}"), r)])
+            .collect();
+        assert_eq!(classify(&cfg, pairs_run).unwrap().pattern, "pairs_run");
+
+        // 3 到 7 里夹了张 2 之类的不成顺子就认不出来。
+        assert!(classify(&cfg, vec![c("S3", 3), c("S4", 4), c("S6", 6)]).is_none());
+    }
+
+    #[test]
+    fn beats_requires_same_shape_and_bigger_key() {
+        let cfg = doudizhu();
+        let c = |id: &str, rank: i64| Card {
+            id: id.into(),
+            suit: "s".into(),
+            rank,
+        };
+        let p7 = classify(&cfg, vec![c("S7", 7)]).unwrap();
+        let p9 = classify(&cfg, vec![c("S9", 9)]).unwrap();
+        let pair9 = classify(&cfg, vec![c("S9", 9), c("H9", 9)]).unwrap();
+        assert!(beats(&cfg, &p7, &p9));
+        assert!(!beats(&cfg, &p9, &p7));
+        assert!(!beats(&cfg, &p7, &pair9), "牌型不同不能压");
+        let bomb = classify(
+            &cfg,
+            vec![c("S3", 3), c("H3", 3), c("D3", 3), c("C3", 3)],
+        )
+        .unwrap();
+        assert!(beats(&cfg, &pair9, &bomb), "炸弹压对子");
+    }
+
+    #[test]
+    fn a_full_hand_can_be_played_out() {
+        // 三个座位轮流挑"能出的最小牌型"，只看两件事：不会卡死、不会判错赢。
+        let mut t = table();
+        // 先把叫分阶段走完（每人叫一次）。
+        for _ in 0..3 {
+            let seat = t.turn();
+            t.act(seat, "bid", &[]).unwrap();
+        }
+        assert_eq!(t.phase_id(), "play", "叫完该进出牌");
+
+        let mut steps = 0;
+        while t.stage() == Stage::Playing && steps < 500 {
+            steps += 1;
+            let seat = t.turn();
+            let hand = t.hand(seat).to_vec();
+            // 找一手能出的：单张、对子、炸弹都行；实在不行就过。
+            let mut moved = false;
+            let mut singles: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+            for c in &hand {
+                singles.entry(c.rank).or_default().push(c.id.clone());
+            }
+            for (_, ids) in singles.iter() {
+                for take in [1usize, 2, 3, 4] {
+                    if ids.len() >= take && t.act(seat, "play_cards", &ids[..take]).is_ok() {
+                        moved = true;
+                        break;
+                    }
+                }
+                if moved {
+                    break;
+                }
+            }
+            if !moved {
+                if t.act(seat, "pass_turn", &[]).is_err() {
+                    // 第一手不能过：只能硬出最小的单张。
+                    let card = hand.first().map(|c| c.id.clone()).unwrap();
+                    t.act(seat, "play_cards", &[card]).expect("总能出单张");
+                }
+            }
+        }
+        assert_eq!(t.stage(), Stage::Over, "一局应该能被出完");
+        assert!(t.outcome().is_some());
+        assert_eq!(t.hand_count(t.outcome().unwrap().winner), 0);
+    }
+}

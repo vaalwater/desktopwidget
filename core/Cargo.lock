@@ -609,12 +609,22 @@ dependencies = [
  "da-app",
  "da-audio",
  "da-env",
+ "da-game",
  "da-types",
  "da-world",
  "log",
  "pollster",
  "serde_json",
  "wgpu",
+]
+
+[[package]]
+name = "da-game"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -718,7 +718,9 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
         for j in jobs {
             guard let pid = j["peer_id"] as? String else { continue }
-            guard !forgottenPeers.contains(pid) else { continue }
+            // 设备被删掉后只留收藏的消息，这些要能在列表里继续看到。
+            let isFavorite = j["favorite"] as? Bool ?? false
+            if forgottenPeers.contains(pid) && !isFavorite { continue }
             let at = (j["updated_at"] as? NSNumber)?.intValue ?? 0
             var c = map[pid] ?? Conversation(
                 id: pid,
@@ -1736,7 +1738,7 @@ extension TransferPanel {
               let shell = shellProvider() else { return }
         let alert = NSAlert()
         alert.messageText = "删除设备「\(conv.name)」？"
-        alert.informativeText = "会从「我的设备」里移除，附近的设备仍会被发现；重新添加需要再输入对方的口令。消息记录仍保留在「文件」页。"
+        alert.informativeText = "会从「我的设备」里移除，附近的设备仍会被发现；重新添加需要再输入对方的口令。与这台设备的消息记录会一起删除（已收藏的保留，接收目录里的原件一并删掉）。"
         alert.alertStyle = .warning
         alert.addButton(withTitle: "删除")
         alert.addButton(withTitle: "取消")

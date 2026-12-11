@@ -109,6 +109,8 @@ struct PeerRec {
     last_seen: i64,
     trusted: bool,
     busy: bool,
+    /// 对端广播里带的聚会端口，0 = 没开。
+    game_port: u16,
 }
 
 struct Inner {
@@ -135,6 +137,8 @@ struct Inner {
     discovery_socket: Option<UdpSocket>,
     /// 状态有任何变化时叫一声，壳子据此拉一次快照（替代 1 秒轮询）。
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 本机聚会端口，随广播发出去，省得客人猜 47901。
+    game_port: u16,
 }
 
 impl Inner {
@@ -324,6 +328,7 @@ impl Service {
             error: None,
             discovery_socket: None,
             on_change: None,
+            game_port: 0,
         }));
         {
             // 记住过地址的信任设备先塞进 peers：即使广播被拦，下面的单播也能问到「你在不在」。
@@ -351,6 +356,7 @@ impl Service {
                     last_seen: 0,
                     trusted: true,
                     busy: false,
+                    game_port: 0,
                 });
             }
         }
@@ -500,7 +506,33 @@ impl Service {
         if let Some(p) = g.peers.get_mut(peer_id) {
             p.trusted = false;
         }
+        // 一并清掉这台设备留下的消息记录（收藏的留着）；接收目录里它收来的原件跟着删。
+        // 设备列表里「删除设备」就是这个语义，桌面端和手机一致。
+        let receive_dir = g.receive_dir.clone();
+        // 还在传的先标取消，让工作线程尽快收手，再连记录一起删。
+        for j in g.jobs.iter_mut().filter(|j| j.peer_id == peer_id && !j.state.is_finished()) {
+            j.state = TransferState::Canceled;
+            j.updated_at = now_unix();
+        }
+        let mut removed = 0usize;
+        g.jobs.retain(|j| {
+            if j.peer_id != peer_id || j.favorite {
+                return true;
+            }
+            if let Some(path) = j.save_path.as_ref() {
+                let p = Path::new(path);
+                if p.parent() == Some(receive_dir.as_path()) {
+                    let _ = fs::remove_file(p);
+                }
+            }
+            removed += 1;
+            false
+        });
+        if removed > 0 {
+            g.dirty = true;
+        }
         g.save_trusted();
+        g.changed();
     }
 
     /// 立即广播一次，用于 App 回到前台时刷新在线状态。
@@ -544,6 +576,19 @@ impl Service {
         }
     }
 
+    /// 本机聚会（房间）端口：开房后设成实际端口，散房设回 0，会随下一次广播发出去。
+    pub fn set_game_port(&self, port: u16) {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if g.game_port == port {
+            return;
+        }
+        g.game_port = port;
+        g.changed();
+    }
+
     /// 注册状态变化回调（壳子用来代替轮询）。传 None 取消。
     pub fn set_on_change(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.inner.lock().unwrap().on_change = cb;
@@ -572,6 +617,7 @@ impl Service {
                     last_seen: p.last_seen,
                     address: Some(format!("{}:{}", p.addr, p.port)),
                     caps: p.caps.clone(),
+                    game_port: p.game_port,
                     group: g
                         .trusted
                         .get(&p.id)
@@ -594,6 +640,7 @@ impl Service {
                 address: None,
                 caps: Caps::all().to_wire(),
                 group: t.group.clone(),
+                game_port: 0,
             });
         }
         // 外部文件（微信 / 文件 App 打开）归到「助手」这一档会话里。
@@ -608,6 +655,7 @@ impl Service {
                 address: None,
                 caps: Vec::new(),
                 group: "本机".into(),
+                game_port: 0,
             });
         }
         peers.sort_by(|a, b| {
@@ -968,6 +1016,7 @@ impl Service {
                 last_seen: now_unix(),
                 trusted: false,
                 busy: false,
+                game_port: 0,
             },
         );
     }
@@ -989,6 +1038,7 @@ impl Service {
                 last_seen: now_unix() - OFFLINE_AFTER_SECS - 5,
                 trusted: false,
                 busy: false,
+                game_port: 0,
             },
         );
     }
@@ -1232,6 +1282,7 @@ fn discovery_packet(g: &Inner) -> DiscoveryPacket {
         code: true,
         busy,
         reply: false,
+        game_port: g.game_port,
     }
 }
 
@@ -1268,6 +1319,7 @@ fn process_discovery(inner: &Arc<Mutex<Inner>>, pkt: DiscoveryPacket, src: Socke
             last_seen: now,
             trusted: is_trusted,
             busy: pkt.busy,
+            game_port: pkt.game_port,
         },
     );
     if is_trusted {
@@ -2271,6 +2323,39 @@ mod tests {
     }
 
     #[test]
+    fn forget_peer_drops_its_messages_but_keeps_favorites() {
+        let svc = tmp_service("forget");
+        let recv = svc.receive_dir();
+        fs::create_dir_all(&recv).unwrap();
+        let plain = recv.join("plain.bin");
+        let fav = recv.join("fav.bin");
+        let other = recv.join("other.bin");
+        fs::write(&plain, b"x").unwrap();
+        fs::write(&fav, b"y").unwrap();
+        fs::write(&other, b"z").unwrap();
+        push_old_job(&svc, "plain", 1, Some(plain.clone()));
+        push_old_job(&svc, "fav", 1, Some(fav.clone()));
+        push_old_job(&svc, "other", 1, Some(other.clone()));
+        {
+            let mut g = svc.inner.lock().unwrap();
+            // 三条分别属于两台设备：前两条是 peer，第三条是别人的。
+            g.jobs.iter_mut().for_each(|j| j.peer_id = "peer".into());
+            g.jobs.iter_mut().find(|j| j.id == "other").unwrap().peer_id = "another".into();
+        }
+        assert!(svc.set_favorite("fav", true));
+
+        svc.forget_peer("peer");
+
+        let snap = svc.snapshot();
+        assert!(!snap.jobs.iter().any(|j| j.id == "plain"), "该设备的消息应删掉");
+        assert!(snap.jobs.iter().any(|j| j.id == "fav"), "收藏的消息要留着");
+        assert!(snap.jobs.iter().any(|j| j.id == "other"), "别的设备不受影响");
+        assert!(!plain.exists(), "对应的原件一起删");
+        assert!(fav.exists(), "收藏的原件保留");
+        assert!(other.exists());
+    }
+
+    #[test]
     fn retention_and_messages_survive_restart() {
         let dir = std::env::temp_dir().join(format!("da-net-persist-{}-{}", std::process::id(), now_unix()));
         let _ = fs::create_dir_all(&dir);
@@ -2313,6 +2398,7 @@ mod tests {
             code: true,
             busy: false,
             reply: false,
+            game_port: 47901,
         };
         process_discovery(
             &svc.inner,
@@ -2324,6 +2410,8 @@ mod tests {
         assert_eq!(snap.peers[0].name, "Rong 的 MacBook");
         assert_eq!(snap.peers[0].status, PeerStatus::Online);
         assert_eq!(snap.peers[0].platform, "macos");
+        // 广播里带的聚会端口要原样透出，客人靠它连房，不该再靠 47901 猜。
+        assert_eq!(snap.peers[0].game_port, 47901);
         assert_eq!(snap.notifications.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2352,6 +2440,7 @@ mod tests {
             code: true,
             busy: true,
             reply: false,
+            game_port: 0,
         };
         let bytes = serde_json::to_vec(&pkt).unwrap();
         sock.send_to(&bytes, ("127.0.0.1", port)).unwrap();

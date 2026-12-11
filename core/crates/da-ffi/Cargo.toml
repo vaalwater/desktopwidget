@@ -19,6 +19,7 @@ audio = ["dep:da-audio"]
 da-app = { path = "../da-app" }
 da-audio = { path = "../da-audio", optional = true }
 da-env = { path = "../da-env" }
+da-game = { path = "../da-game" }
 da-types = { path = "../da-types" }
 anyhow = { workspace = true }
 log = { workspace = true }

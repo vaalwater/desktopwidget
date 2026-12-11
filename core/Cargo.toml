@@ -6,6 +6,7 @@ members = [
     "crates/da-world",
     "crates/da-audio",
     "crates/da-net",
+    "crates/da-game",
     "crates/da-app",
     "crates/da-ffi",
     "crates/da-demo",

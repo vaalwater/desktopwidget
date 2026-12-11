@@ -10,6 +10,9 @@ mod shell;
 /// iOS / 无渲染壳：只持有 Core 的传输会话。
 mod transfer_session;
 
+/// 局域网卡牌游戏（iOS 壳接入；纯 Rust，无渲染依赖）。
+mod game_session;
+
 // miniaudio 关闭运行时链接后，CoreAudio 后端直接引用这些系统 framework。
 // swiftc 侧也必须在 build.sh 里链接同一组 framework。
 #[cfg(all(feature = "audio", target_os = "macos"))]

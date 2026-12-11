@@ -13,10 +13,13 @@ struct Peer: Decodable, Identifiable, Hashable {
     var lastSeen: Int64 = 0
     var address: String?
     var caps: [String] = []
+    /// 对端聚会（房间）端口；0 = 对端没开房。
+    var gamePort: UInt16 = 0
 
     enum CodingKeys: String, CodingKey {
         case id, name, platform, status, trusted, address, caps, group
         case lastSeen = "last_seen"
+        case gamePort = "game_port"
     }
 
     var isOnline: Bool { status == "online" || status == "busy" }

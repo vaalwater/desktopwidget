@@ -27,6 +27,8 @@ xcodebuild -project shells/ios/DesktopAssistant.xcodeproj \
 | `DesktopAssistant/RootView.swift` | 「附近 / 收件箱」两个 Tab、设备列表、收件箱 |
 | `DesktopAssistant/ChatView.swift` | 会话页：文本 / 文件气泡、状态方块、选择文件 + 发送 |
 | `DesktopAssistant/SettingsView.swift` | 本机口令、设备名、接收目录、诊断 |
+| `DesktopAssistant/GameStore.swift` | 局域网游戏桥：房主 `da_game_host_*` / 客人 `da_game_client_*`，100ms 轮询，视图 JSON → Swift 模型 |
+| `DesktopAssistant/GameView.swift` | 游戏页：入口（开房 / 加入）、大厅环形座位、牌桌（看词 / 描述 / 投票）、结算 |
 | `DesktopAssistant/FileActions/DocumentTools.swift` | PDF 拆分、docx/doc/rtf/txt → A4 PDF、ZIP 解包 |
 | `DesktopAssistant/FileActions/ZipArchive.swift` | 只读 ZIP 解包（stored / deflate，拒绝路径穿越与符号链接） |
 | `DesktopAssistant/FileActions/DocumentSplitView.swift` | 「文档拆分」独立页：任意文档先导临时 PDF，多段规则各出一个新 PDF |

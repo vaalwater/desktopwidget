@@ -1,0 +1,11 @@
+[package]
+name = "da-game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "局域网卡牌回合游戏内核：配置驱动、双端同源判定。一期含谁是卧底。"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

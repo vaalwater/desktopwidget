@@ -396,6 +396,15 @@ impl Core {
         }
     }
 
+    /// 开房/散房时告诉发现服务本机聚会端口（0 = 没开），随广播发出去。
+    pub fn set_game_port(&self, port: u16) {
+        if let Some(svc) = self.transfer.as_ref() {
+            svc.set_game_port(port);
+            // 立刻广播一次，别等下一个心跳周期。
+            svc.announce();
+        }
+    }
+
     pub fn transfer_cancel(&self, job_id: &str) {
         if let Some(svc) = self.transfer.as_ref() {
             svc.cancel(job_id);
