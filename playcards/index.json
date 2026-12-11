@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "rev": 2,
+  "items": [
+    {
+      "id": "undercover",
+      "name": "谁是卧底",
+      "sha256": "fdc693f72b5f8e8c94cbe090e405724ac61915717fd85e52a75676eaa1a3f3aa",
+      "url": "undercover.json",
+      "min_abi": 20,
+      "revoked": false,
+      "show": true
+    },
+    {
+      "id": "doudizhu",
+      "name": "斗地主",
+      "sha256": "0e855f60ae41a90cb807502930e2a4444e1c64f52f1e6ffda8b480fd29bcd5fc",
+      "url": "doudizhu.json",
+      "min_abi": 20,
+      "revoked": false,
+      "show": false
+    },
+    {
+      "id": "uno",
+      "name": "UNO",
+      "sha256": "50ab54d112356332b642e76be05aa4ae9b4769550552a8cd2bffacdb046cbf46",
+      "url": "uno.json",
+      "min_abi": 20,
+      "revoked": false,
+      "show": false
+    },
+    {
+      "id": "holdem",
+      "name": "德州扑克",
+      "sha256": "9d29df7bd4556b33406ce02a3850f9900c1dc5bf02f9dfe726cb19b775a7ee62",
+      "url": "holdem.json",
+      "min_abi": 20,
+      "revoked": false,
+      "show": false
+    }
+  ]
+}

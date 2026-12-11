@@ -1,5 +1,5 @@
 //! 线上清单和仓库里的配置正文必须对得上：哈希一变装不上，而这一步没人会在本地手动验。
-//! 改了 `configs/v2/*.json` 之后重新生成清单，否则这条测试会直接红。
+//! 改了 `playcards/*.json` 之后重新生成清单，否则这条测试会直接红。
 
 use std::path::PathBuf;
 
@@ -7,7 +7,7 @@ use da_game::config_store::{sha256_hex, ConfigStore, Manifest};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../..")
+        .join("../../..")
         .canonicalize()
         .unwrap()
 }

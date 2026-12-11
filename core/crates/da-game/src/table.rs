@@ -2,7 +2,7 @@
 //!
 //! 这一层把 schema v2 的 `cards / deal / phases / actions / patterns / beats / win`
 //! 解释成一张能真的轮转的桌子：洗牌发牌、轮到谁、什么牌型、能不能压、谁先出完。
-//! 它不知道"斗地主"这个词，斗地主只是 `configs/v2/doudizhu.json` 的一份数据。
+//! 它不知道"斗地主"这个词，斗地主只是 `playcards/doudizhu.json` 的一份数据。
 //!
 //! 当前覆盖：pool 牌堆、shuffle/draw/leave 发牌、vote 与 play 两类阶段、
 //! `set/incr/move/end` 四种效果、`same / with_kicker / run / exact` 四类牌型、

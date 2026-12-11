@@ -1092,7 +1092,7 @@ fn check_pred(path: &str, p: &Value, push: &mut impl FnMut(&str, String)) {
 
 /// 从仓库/磁盘读一份配置（测试与示例用，应用运行时不走这里）。
 pub fn read_from_dir(id: &str) -> Option<V2Config> {
-    let path = format!("{}/configs/v2/{id}.json", env!("CARGO_MANIFEST_DIR"));
+    let path = format!("{}/../../../playcards/{id}.json", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(path)
         .ok()
         .and_then(|t| V2Config::parse(&t).ok())

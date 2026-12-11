@@ -6,7 +6,8 @@ use crate::schema_v2::V2Config;
 
 /// 读一份仓库里的 v2 配置正文。
 pub fn read_v2(id: &str) -> String {
-    let path = format!("{}/configs/v2/{id}.json", env!("CARGO_MANIFEST_DIR"));
+    // 唯一发布源就在仓库根的 `playcards/`，不再有第二份副本。
+    let path = format!("{}/../../../playcards/{id}.json", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读不到 {path}: {e}"))
 }
 

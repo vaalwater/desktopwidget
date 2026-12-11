@@ -2,7 +2,7 @@
 
 > 目标：App 里只有一个**通用引擎**，服务端下发的 JSON 描述"这款牌怎么玩"。谁是卧底、斗地主、UNO 都是同一套格式的实例，新增玩法不改 App。
 >
-> 状态：格式已定稿（schema 2），实例配置见 `core/crates/da-game/configs/v2/`。卧底已按本格式重写待接引擎；斗地主 / UNO 的配置只做**可表达性验证**（能通过静态校验，玩法内核后续实现）。
+> 状态：格式已定稿（schema 2），实例配置见仓库根的 `playcards/`。卧底已按本格式重写待接引擎；斗地主 / UNO 的配置只做**可表达性验证**（能通过静态校验，玩法内核后续实现）。
 
 ## 1. 边界
 
@@ -271,7 +271,7 @@ UNO 不填 `beats`，改用 `follow: "match_color_or_value"`（跟色或跟数�
 
 1. 把 `phases/actions/effects` 的解释器接上，让阶段流转本身也由配置生成（届时 `Phase` 枚举退化成 `phase_id` 字符串，视图加一层映射保持 JSON 不变）。
 2. 出牌类引擎：`patterns` 识别 + `beats` 偏序 + 效果栈（斗地主/UNO 的配置已经能通过静态校验，就差执行）。
-3. 远端下发：`configs/v2/` 打包成静态文件，客户端按 `ETag` 拉取 + sha256 校验 + 本地缓存 + 版本回滚。
+3. 远端下发：`playcards/` 打包成静态文件，客户端按 `ETag` 拉取 + sha256 校验 + 本地缓存 + 版本回滚。
 
 ## 17. 修订：发牌是统一的，"出牌"只是动作之一
 
@@ -297,7 +297,7 @@ UNO 不填 `beats`，改用 `follow: "match_color_or_value"`（跟色或跟数�
 
 德扑的 `beats.follow = "none"`：它不比"能否压上家"，只在自己打完后比牌——这跟斗地主的 `same_pattern_key_higher` 是同一字段的两个取值，引擎按取值分派。
 
-进配置内置表后，`configs/v2/` 现在是四份实例：卧底（隐藏信息 + 投票）、斗地主（出牌 + 比大小）、UNO（出牌 + 跟色跟数）、德扑（不发牌出去 + 比牌）。四份都能通过静态校验，共 44 条测试全绿。
+配置移到服务端后，`playcards/` 现在是四份实例：卧底（隐藏信息 + 投票）、斗地主（出牌 + 比大小）、UNO（出牌 + 跟色跟数）、德扑（不发牌出去 + 比牌）。四份都能通过静态校验，共 44 条测试全绿。
 
 ## 18. 积分的合规边界
 
@@ -501,7 +501,7 @@ FFI 的 `da_game_config_install` 多了一个 `show` 参数（1 / 0 / -1 表示�
 - `Room::new` 不再用 `sample_games()` 兜底，玩法表只由 `ConfigStore` 的 `list()` 灌进来；
 - `Room` 的"房主配置"不在包里，而是**从已下载的 v2 卧底配置派生**：`GameConfig::from_v2()` 把 `cards.pool` 的两个 face 变成词对、`roles.*.by_players` 变成卧底/白板人数、`phases` 变成阶段秒数、`RuleBook` 变成 `deduction_rules`；
 - 一款都没装时 `da_game_host_new` 用 `GameConfig::stub()` 开一个空房（只有 id/人数区间，没有词表），大厅显示「还没有下载任何玩法」，开局被挡住；
-- 仓库里的 v1 正文 `configs/undercover.json` 已删除；`configs/v2/*.json` 保留为**测试夹具**，用 `da_game::fixtures` 从磁盘读，不参与编译。
+- 仓库里的 v1 正文 `configs/undercover.json` 已删除；四份 v2 正文与 `index.json` 一起放在仓库根的 `playcards/`（唯一发布源），测试用 `da_game::fixtures` 现读磁盘，不参与编译。
 
 副作用：房间 hash（`hash8`）从"v1 正文哈希"变成"派生后的 v1 哈希"，客户端不校验这个值，只有测试断言长度，无协议影响。
 
