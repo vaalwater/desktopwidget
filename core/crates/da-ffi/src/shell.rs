@@ -1716,6 +1716,19 @@ pub extern "C" fn da_transfer_start(shell: *mut DaShell) -> i32 {
     }
 }
 
+/// 修改本机对外广播的设备名。0 成功，-1 参数错误。
+#[no_mangle]
+pub extern "C" fn da_transfer_set_name(shell: *mut DaShell, name: *const c_char) -> i32 {
+    let (Some(shell), Some(name)) = (unsafe { shell.as_mut() }, unsafe { ffi_str(name) }) else {
+        return -1;
+    };
+    if name.trim().is_empty() {
+        return -1;
+    }
+    shell.core.set_transfer_name(name);
+    0
+}
+
 /// 当前设备 / 任务 / 通知的 JSON 快照。0 成功，-1 参数错误。
 #[no_mangle]
 pub extern "C" fn da_transfer_snapshot(

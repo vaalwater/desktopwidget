@@ -1,11 +1,18 @@
-// 设置面板：时间锁（固定本地时刻）。
+// 设置面板：右键菜单「设置…」打开。
 //
 // 设计要点（DESIGN §9.1「壳只做系统集成，不写业务逻辑」的延伸）：
 // - 日月轨迹、日出日落都来自 da-ffi，壳不自己算天文。
 // - 壳只负责控件、UserDefaults 持久化，并把时间锁推给 core。
 // - 面板是 NSPanel（utility 风格），accessory 策略下要主动 activate 才能拿到键盘焦点。
+//
+// 布局（2026-12 整理）：浅色磨砂底 + 分组卡片，自上而下
+//   时间 → 天气 → 场景更换 → 通用 → 性能
+// 每张卡片：小标题（图标 + 文字）+ 设置行（左标题、右控件、下行说明）。
+// 开关统一用 TourSwitch，按钮统一用 SoftButton，避免复选框 / 圆角按钮混排。
+// 内容超高时进滚动视图，不靠算总高度硬撑窗口。
 
 import AppKit
+import ServiceManagement
 
 private func hourString(_ hour: Double) -> String {
     let h = max(0, min(24, hour))
@@ -30,23 +37,299 @@ enum PerfMode {
     }
 }
 
+// MARK: - 视觉常量
+
+private enum SettingsStyle {
+    static let accent = NSColor.controlAccentColor
+
+    static var cardFill: NSColor {
+        dynamic(light: NSColor.white.withAlphaComponent(0.82),
+                dark: NSColor.white.withAlphaComponent(0.07))
+    }
+
+    static var cardStroke: NSColor {
+        dynamic(light: NSColor.black.withAlphaComponent(0.06),
+                dark: NSColor.white.withAlphaComponent(0.09))
+    }
+
+    static var fieldFill: NSColor {
+        dynamic(light: NSColor.black.withAlphaComponent(0.04),
+                dark: NSColor.white.withAlphaComponent(0.08))
+    }
+
+    static var hairline: NSColor {
+        dynamic(light: NSColor.black.withAlphaComponent(0.09),
+                dark: NSColor.white.withAlphaComponent(0.12))
+    }
+
+    static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+        }
+    }
+}
+
+/// 圆角卡片，浅色磨砂底上的一层“纸”。外观切换时重新取动态色。
+private final class SettingsCardView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 14
+        layer?.cornerCurve = .continuous
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.backgroundColor = SettingsStyle.cardFill.cgColor
+        layer?.borderWidth = 1
+        layer?.borderColor = SettingsStyle.cardStroke.cgColor
+    }
+}
+
+/// 滚动视图的文档容器：翻转让内容从顶部往下排。
+private final class FlippedContainerView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// 卡片内部的竖向列：加入的每一行都自动撑满列宽，
+/// 免得只靠 NSStackView 的 alignment 在宽度未落定时把控件挤到中间。
+private final class CardColumnStack: NSStackView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 12
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func addArrangedSubview(_ view: NSView) {
+        super.addArrangedSubview(view)
+        view.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
+    }
+}
+
+/// 设置面板里的轻量胶囊按钮：不用系统圆角按钮，免得和自绘开关打架。
+private final class SoftButton: NSButton {
+    enum Style { case quiet, primary, link }
+
+    private let style: Style
+    private var hovering = false {
+        didSet { applyStyle() }
+    }
+
+    init(title: String, style: Style, target: AnyObject?, action: Selector?) {
+        self.style = style
+        super.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
+        focusRingType = .none
+        font = .systemFont(ofSize: 11.5, weight: .medium)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 26).isActive = true
+        applyStyle()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize {
+        var size = super.intrinsicContentSize
+        size.width += style == .link ? 10 : 22
+        size.height = 26
+        return size
+    }
+
+    override var isEnabled: Bool {
+        didSet { alphaValue = isEnabled ? 1 : 0.45 }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyStyle()
+    }
+
+    private func applyStyle() {
+        switch style {
+        case .primary:
+            let base = hovering
+                ? (SettingsStyle.accent.blended(withFraction: 0.12, of: .white) ?? SettingsStyle.accent)
+                : SettingsStyle.accent
+            layer?.backgroundColor = base.cgColor
+            contentTintColor = .white
+            layer?.borderWidth = 0
+        case .quiet:
+            layer?.backgroundColor = (hovering ? SettingsStyle.hairline : SettingsStyle.fieldFill).cgColor
+            contentTintColor = .labelColor
+            layer?.borderWidth = 1
+            layer?.borderColor = SettingsStyle.cardStroke.cgColor
+        case .link:
+            layer?.backgroundColor = (hovering ? SettingsStyle.fieldFill : NSColor.clear).cgColor
+            contentTintColor = hovering ? .labelColor : .secondaryLabelColor
+            layer?.borderWidth = 0
+        }
+    }
+}
+
+/// 场景选择块：图标在上、名字在下，整块内容居中，选中时描边 + 淡强调色底。
+/// 用 NSControl 自绘而不是 NSButton 的 imageAbove：后者算出的内容矩形略偏左，
+/// 图标看着不在正中。
+private final class SceneTileButton: NSControl {
+    var isChosen = false {
+        didSet { applyStyle() }
+    }
+
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private var hovering = false {
+        didSet { applyStyle() }
+    }
+
+    init(title: String, symbol: String, tag: Int, target: AnyObject?, action: Selector?) {
+        super.init(frame: .zero)
+        self.tag = tag
+        self.target = target
+        self.action = action
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.cornerCurve = .continuous
+        translatesAutoresizingMaskIntoConstraints = false
+
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.stringValue = title
+        titleLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        titleLabel.alignment = .center
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView(views: [iconView, titleLabel])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 20),
+            iconView.heightAnchor.constraint(equalToConstant: 18),
+        ])
+        applyStyle()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways],
+            owner: self,
+            userInfo: nil
+        ))
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        sendAction(action, to: target)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyStyle()
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { titleLabel.stringValue }
+
+    private func applyStyle() {
+        if isChosen {
+            layer?.backgroundColor = SettingsStyle.accent.withAlphaComponent(0.16).cgColor
+            layer?.borderWidth = 1
+            layer?.borderColor = SettingsStyle.accent.withAlphaComponent(0.55).cgColor
+            iconView.contentTintColor = SettingsStyle.accent
+            titleLabel.textColor = SettingsStyle.accent
+        } else {
+            let fill = hovering
+                ? SettingsStyle.hairline
+                : SettingsStyle.fieldFill
+            layer?.backgroundColor = fill.cgColor
+            layer?.borderWidth = 1
+            layer?.borderColor = SettingsStyle.cardStroke.cgColor
+            iconView.contentTintColor = .labelColor
+            titleLabel.textColor = .labelColor
+        }
+    }
+}
+
+// MARK: - 面板
+
 final class SettingsPanel: NSObject, NSWindowDelegate {
     static let hourKey = "da.lockHour"         // -1 = 跟随系统时间
 
+    private static let panelWidth: CGFloat = 480
+
     private let shellProvider: () -> OpaquePointer?
+    private let onSceneChanged: (Int) -> Void
+    private let onOpenShortcuts: () -> Void
+    private let onResetOnboarding: () -> Void
 
     private var panel: NSPanel!
-    private var lockCheck: NSButton!
+    private var lockCheck: TourSwitch!
     private var hourSlider: NSSlider!
     private var hourLabel: NSTextField!
     private var statusLabel: NSTextField!
-    private var quickButtons: [NSButton] = []
+    private var quickButtons: [SoftButton] = []
     private var statusTimer: Timer?
     private var mapSwitch: TourSwitch!
-    private var perfCheck: NSButton!
+    private var perfCheck: TourSwitch!
+    private var sceneButtons: [SceneTileButton] = []
+    private var autoStartCheck: TourSwitch!
 
-    init(shellProvider: @escaping () -> OpaquePointer?) {
+    init(
+        shellProvider: @escaping () -> OpaquePointer?,
+        onSceneChanged: @escaping (Int) -> Void,
+        onOpenShortcuts: @escaping () -> Void,
+        onResetOnboarding: @escaping () -> Void
+    ) {
         self.shellProvider = shellProvider
+        self.onSceneChanged = onSceneChanged
+        self.onOpenShortcuts = onOpenShortcuts
+        self.onResetOnboarding = onResetOnboarding
         super.init()
     }
 
@@ -92,9 +375,11 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         startStatusTimer()
     }
 
+    // MARK: - 构建
+
     private func build() {
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 260),
+            contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 560),
             styleMask: [.titled, .closable, .utilityWindow],
             backing: .buffered,
             defer: false
@@ -104,139 +389,328 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         panel.level = .floating
         panel.delegate = self
         panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = true
 
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        // 浅色磨砂底，与引导页 / 天气面板同一套语言。
+        let backdrop = NSVisualEffectView()
+        backdrop.material = .popover
+        backdrop.blendingMode = .behindWindow
+        backdrop.state = .active
+        panel.contentView = backdrop
 
-        // ---- 时间 ----
-        stack.addArrangedSubview(sectionTitle("时间"))
+        let cards = NSStackView()
+        cards.orientation = .vertical
+        cards.alignment = .leading
+        cards.spacing = 14
+        cards.edgeInsets = NSEdgeInsets(top: 18, left: 22, bottom: 18, right: 22)
+        cards.translatesAutoresizingMaskIntoConstraints = false
 
-        lockCheck = NSButton(
-            checkboxWithTitle: "固定时间（不跟随系统时钟）",
-            target: self,
-            action: #selector(lockToggled)
-        )
-        lockCheck.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(lockCheck)
+        // 五张卡片同宽：都钉到内容区宽度（stack 宽度减去左右边距）。
+        for card in [makeTimeCard(), makeWeatherCard(), makeSceneCard(), makeGeneralCard(), makePerfCard()] {
+            cards.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: cards.widthAnchor, constant: -44).isActive = true
+        }
 
-        hourLabel = monoLabel("07:30", size: 13, weight: .medium)
+        let doc = FlippedContainerView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(cards)
+        NSLayoutConstraint.activate([
+            cards.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+            cards.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
+            cards.topAnchor.constraint(equalTo: doc.topAnchor),
+            cards.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+        ])
+
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.verticalScrollElasticity = .allowed
+        scroll.documentView = doc
+        backdrop.addSubview(scroll)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: backdrop.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor),
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+        ])
+
+        // 宽度落定后再量高度，避免换行标签算小。
+        cards.layoutSubtreeIfNeeded()
+        doc.layoutSubtreeIfNeeded()
+        let needed = cards.fittingSize.height
+        let maxHeight = (NSScreen.main?.visibleFrame.height ?? 900) * 0.84
+        let height = min(max(needed, 380), maxHeight)
+        panel.setContentSize(NSSize(width: Self.panelWidth, height: height))
+        panel.minSize = NSSize(width: Self.panelWidth, height: 380)
+    }
+
+    // MARK: - 卡片
+
+    private func makeTimeCard() -> NSView {
+        let column = cardColumn()
+
+        column.addArrangedSubview(sectionHeader("时间", symbol: "clock"))
+
+        lockCheck = TourSwitch()
+        lockCheck.controlSize = .small
+        lockCheck.target = self
+        lockCheck.action = #selector(lockToggled)
+        column.addArrangedSubview(settingRow(
+            title: "固定时间",
+            detail: "关闭时跟随电脑时钟；打开后可以把天色停在一天中的任意时刻。",
+            control: lockCheck
+        ))
+
+        // 时刻滑杆：去掉了 25 个刻度线，只留轨道和当前值。
+        hourLabel = NSTextField(labelWithString: "07:30")
+        hourLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+        hourLabel.textColor = SettingsStyle.accent
+        hourLabel.alignment = .right
+        hourLabel.translatesAutoresizingMaskIntoConstraints = false
+        hourLabel.widthAnchor.constraint(equalToConstant: 56).isActive = true
+
         hourSlider = NSSlider(value: 12, minValue: 0, maxValue: 24, target: self, action: #selector(hourSlid))
         hourSlider.isContinuous = true
-        hourSlider.numberOfTickMarks = 25
+        hourSlider.numberOfTickMarks = 0
         hourSlider.allowsTickMarkValuesOnly = false
+        hourSlider.controlSize = .small
         hourSlider.translatesAutoresizingMaskIntoConstraints = false
+
         let sliderRow = NSStackView(views: [hourSlider, hourLabel])
         sliderRow.orientation = .horizontal
-        sliderRow.spacing = 12
         sliderRow.alignment = .centerY
-        hourLabel.widthAnchor.constraint(equalToConstant: 52).isActive = true
-        hourSlider.widthAnchor.constraint(equalToConstant: 260).isActive = true
-        stack.addArrangedSubview(sliderRow)
+        sliderRow.spacing = 12
+        sliderRow.translatesAutoresizingMaskIntoConstraints = false
+        column.addArrangedSubview(sliderRow)
 
+        // 快捷时刻：等宽五格，点了就锁到该时刻。
         let quickTitles = ["日出", "上午", "正午", "傍晚", "夜"]
-        var quickRow = [NSView]()
-        for (i, title) in quickTitles.enumerated() {
-            let button = NSButton(title: title, target: self, action: #selector(quickPicked(_:)))
-            button.tag = i
-            button.bezelStyle = .rounded
-            button.controlSize = .small
-            button.font = .systemFont(ofSize: 11)
-            button.translatesAutoresizingMaskIntoConstraints = false
-            quickButtons.append(button)
-            quickRow.append(button)
-        }
-        let quickStack = NSStackView(views: quickRow)
+        let quickStack = NSStackView()
         quickStack.orientation = .horizontal
+        quickStack.distribution = .fillEqually
         quickStack.spacing = 6
-        stack.addArrangedSubview(quickStack)
+        quickStack.translatesAutoresizingMaskIntoConstraints = false
+        for (i, title) in quickTitles.enumerated() {
+            let button = SoftButton(title: title, style: .quiet, target: self, action: #selector(quickPicked(_:)))
+            button.tag = i
+            button.font = .systemFont(ofSize: 10.5, weight: .medium)
+            quickButtons.append(button)
+            quickStack.addArrangedSubview(button)
+        }
+        column.addArrangedSubview(quickStack)
 
-        statusLabel = monoLabel("", size: 11)
-        stack.addArrangedSubview(statusLabel)
+        statusLabel = NSTextField(labelWithString: "")
+        statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        stack.addArrangedSubview(spacer(4))
-        let reset = NSButton(title: "跟随真实时间", target: self, action: #selector(resetToLive))
-        reset.bezelStyle = .rounded
-        reset.controlSize = .small
-        reset.font = .systemFont(ofSize: 11)
-        stack.addArrangedSubview(reset)
+        let reset = SoftButton(title: "跟随真实时间", style: .link, target: self, action: #selector(resetToLive))
+        let statusRow = NSStackView(views: [statusLabel, reset])
+        statusRow.orientation = .horizontal
+        statusRow.alignment = .centerY
+        statusRow.distribution = .fill
+        statusRow.spacing = 12
+        statusRow.translatesAutoresizingMaskIntoConstraints = false
+        column.addArrangedSubview(statusRow)
 
-        // ---- 天气 ----
-        stack.addArrangedSubview(spacer(8))
-        stack.addArrangedSubview(sectionTitle("天气"))
+        return card(containing: column)
+    }
 
-        let mapLabel = NSTextField(labelWithString: "天气云图")
-        mapLabel.font = .systemFont(ofSize: 12.5)
-        mapLabel.textColor = .labelColor
-        mapLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    private func makeWeatherCard() -> NSView {
+        let column = cardColumn()
+        column.addArrangedSubview(sectionHeader("天气", symbol: "cloud.sun"))
 
         mapSwitch = TourSwitch()
+        mapSwitch.controlSize = .small
         mapSwitch.target = self
         mapSwitch.action = #selector(mapToggled)
         mapSwitch.toolTip = "天气详情里的云层地图：雷达回波来自 RainViewer，云图来自风云卫星"
+        column.addArrangedSubview(settingRow(
+            title: "天气云图",
+            detail: "关闭后天气详情只保留预报与趋势，不显示地图、时间轴与视野选择。",
+            control: mapSwitch
+        ))
 
-        let mapRow = NSStackView(views: [mapLabel, mapSwitch])
-        mapRow.orientation = .horizontal
-        mapRow.alignment = .centerY
-        mapRow.distribution = .fill
-        mapRow.spacing = 12
-        mapRow.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(mapRow)
-        mapRow.widthAnchor.constraint(
-            equalTo: stack.widthAnchor,
-            constant: -(stack.edgeInsets.left + stack.edgeInsets.right)
-        ).isActive = true
+        return card(containing: column)
+    }
 
-        let mapNote = NSTextField(wrappingLabelWithString:
-            "关闭后天气详情只保留预报与趋势，不显示地图、时间轴与视野选择。"
-        )
-        mapNote.font = .systemFont(ofSize: 11)
-        mapNote.textColor = .secondaryLabelColor
-        mapNote.preferredMaxLayoutWidth = 340
-        stack.addArrangedSubview(mapNote)
-        mapNote.widthAnchor.constraint(equalTo: mapRow.widthAnchor).isActive = true
+    private func makeSceneCard() -> NSView {
+        let column = cardColumn()
+        column.addArrangedSubview(sectionHeader("场景更换", symbol: "square.grid.2x2"))
 
-        // ---- 性能 ----
-        stack.addArrangedSubview(spacer(8))
-        stack.addArrangedSubview(sectionTitle("性能"))
+        let sceneNames = ["山地湖", "沙漠", "海洋", "小岛", "乡村", "城市"]
+        let sceneIcons = [
+            "mountain.2.fill", "sun.max.fill", "water.waves",
+            "leaf.fill", "house.fill", "building.2.fill",
+        ]
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.distribution = .fillEqually
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        sceneButtons = sceneNames.enumerated().map { index, title in
+            let tile = SceneTileButton(
+                title: title,
+                symbol: sceneIcons[index],
+                tag: index,
+                target: self,
+                action: #selector(scenePicked(_:))
+            )
+            tile.heightAnchor.constraint(equalToConstant: 62).isActive = true
+            row.addArrangedSubview(tile)
+            return tile
+        }
+        column.addArrangedSubview(row)
 
-        perfCheck = NSButton(
-            checkboxWithTitle: "性能优先",
-            target: self,
-            action: #selector(perfToggled)
-        )
-        perfCheck.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(perfCheck)
+        column.addArrangedSubview(noteLabel("点选后立即切换；球内左右箭头仍可逐景翻。"))
+        return card(containing: column)
+    }
 
-        let perfNote = NSTextField(wrappingLabelWithString:
-            "关闭桌面宠物，渲染降到 15fps，云层走省电档。"
-        )
-        perfNote.font = .systemFont(ofSize: 11)
-        perfNote.textColor = .secondaryLabelColor
-        perfNote.preferredMaxLayoutWidth = 340
-        stack.addArrangedSubview(perfNote)
-        perfNote.widthAnchor.constraint(equalTo: mapRow.widthAnchor).isActive = true
+    private func makeGeneralCard() -> NSView {
+        let column = cardColumn()
+        column.addArrangedSubview(sectionHeader("通用", symbol: "gearshape"))
 
-        panel.contentView = NSView()
-        panel.contentView?.addSubview(stack)
+        autoStartCheck = TourSwitch()
+        autoStartCheck.controlSize = .small
+        autoStartCheck.target = self
+        autoStartCheck.action = #selector(autoStartToggled)
+        column.addArrangedSubview(settingRow(
+            title: "开机自启动",
+            detail: "登录后自动把悬浮球放回桌面。",
+            control: autoStartCheck
+        ))
+
+        let shortcuts = SoftButton(title: "快捷键设置…", style: .quiet, target: self, action: #selector(openShortcuts))
+        column.addArrangedSubview(leadingRow(shortcuts))
+
+        let reset = SoftButton(title: "重新进入引导设置", style: .quiet, target: self, action: #selector(resetOnboarding))
+        column.addArrangedSubview(leadingRow(reset))
+        column.addArrangedSubview(noteLabel("重新走一遍昵称、权限和偏好设置。"))
+
+        return card(containing: column)
+    }
+
+    /// 按钮靠左、右边留白的一行；放在卡片列里不会被拉成整行宽。
+    private func leadingRow(_ view: NSView) -> NSView {
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let row = NSStackView(views: [view, spacer])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        row.translatesAutoresizingMaskIntoConstraints = false
+        return row
+    }
+
+    private func makePerfCard() -> NSView {
+        let column = cardColumn()
+        column.addArrangedSubview(sectionHeader("性能", symbol: "bolt"))
+
+        perfCheck = TourSwitch()
+        perfCheck.controlSize = .small
+        perfCheck.target = self
+        perfCheck.action = #selector(perfToggled)
+        column.addArrangedSubview(settingRow(
+            title: "性能优先",
+            detail: "关闭桌面宠物，渲染降到 15fps，云层走省电档。",
+            control: perfCheck
+        ))
+
+        return card(containing: column)
+    }
+
+    // MARK: - 小部件
+
+    private func cardColumn() -> NSStackView {
+        CardColumnStack(frame: .zero)
+    }
+
+    private func card(containing content: NSView) -> NSView {
+        let card = SettingsCardView()
+        card.addSubview(content)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: panel.contentView!.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: panel.contentView!.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: panel.contentView!.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: panel.contentView!.bottomAnchor),
+            content.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            content.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            content.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            content.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -16),
         ])
-        // 内容分两段（时间 + 天气），固定高度比 fittingSize 可靠：后者在宽度未落定时会少算。
-        stack.layoutSubtreeIfNeeded()
-        panel.contentView?.layoutSubtreeIfNeeded()
-        let needed = stack.arrangedSubviews.reduce(CGFloat(0)) { $0 + $1.fittingSize.height }
-            + CGFloat(max(0, stack.arrangedSubviews.count - 1)) * stack.spacing
-            + stack.edgeInsets.top + stack.edgeInsets.bottom
-        // 多留 24pt：换行标签在宽度落定前算出的高度偏小，避免底边被裁。
-        panel.setContentSize(NSSize(width: 380, height: max(260, needed + 24)))
-        panel.minSize = NSSize(width: 380, height: 260)
+        return card
+    }
+
+    private func sectionHeader(_ text: String, symbol: String) -> NSView {
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        icon.contentTintColor = .tertiaryLabelColor
+        icon.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: 11, weight: .semibold)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentHuggingPriority(.required, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [icon, label, spacer])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.distribution = .fill
+        row.translatesAutoresizingMaskIntoConstraints = false
+        return row
+    }
+
+    /// 一行设置：标题在左、控件在右，说明另起一行。
+    private func settingRow(title: String, detail: String?, control: NSView) -> NSView {
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = .systemFont(ofSize: 12.5)
+        titleLabel.textColor = .labelColor
+        titleLabel.alignment = .left
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        control.setContentHuggingPriority(.required, for: .horizontal)
+
+        let header = NSStackView(views: [titleLabel, control])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.distribution = .fill
+        header.spacing = 12
+        header.translatesAutoresizingMaskIntoConstraints = false
+
+        let column = NSStackView()
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 3
+        column.translatesAutoresizingMaskIntoConstraints = false
+        column.addArrangedSubview(header)
+        header.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+
+        if let detail {
+            let note = noteLabel(detail)
+            column.setCustomSpacing(3, after: header)
+            column.addArrangedSubview(note)
+            note.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        }
+        return column
+    }
+
+    private func noteLabel(_ text: String) -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = .systemFont(ofSize: 11)
+        label.textColor = .secondaryLabelColor
+        label.preferredMaxLayoutWidth = 380
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
     }
 
     // MARK: - 数据 <-> 控件
@@ -256,6 +730,23 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         updateStatus()
         mapSwitch.state = WeatherMapPanel.isCloudMapEnabled ? .on : .off
         perfCheck.state = PerfMode.isOn ? .on : .off
+        updateSceneButtons()
+        refreshAutoStart()
+    }
+
+    private func updateSceneButtons() {
+        let current = max(0, UserDefaults.standard.integer(forKey: "da.sceneIndex"))
+        for tile in sceneButtons {
+            tile.isChosen = tile.tag == current
+        }
+    }
+
+    private func refreshAutoStart() {
+        if #available(macOS 13.0, *) {
+            autoStartCheck.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        } else {
+            autoStartCheck.state = .off
+        }
     }
 
     private func currentLocalHour() -> Double {
@@ -376,6 +867,36 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         updateStatus()
     }
 
+    @objc private func scenePicked(_ sender: NSControl) {
+        let index = min(max(sender.tag, 0), sceneButtons.count - 1)
+        onSceneChanged(index)
+        updateSceneButtons()
+    }
+
+    @objc private func openShortcuts() {
+        onOpenShortcuts()
+    }
+
+    @objc private func resetOnboarding() {
+        panel.close()
+        onResetOnboarding()
+    }
+
+    @objc private func autoStartToggled() {
+        guard #available(macOS 13.0, *) else { return }
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            NSLog("DesktopAssistant: 开机自启设置失败: \(error)")
+            NSSound.beep()
+        }
+        refreshAutoStart()
+    }
+
     private func applyHour(_ hour: Double?, shell: OpaquePointer) {
         if let hour {
             da_shell_set_hour(shell, Float(hour))
@@ -389,28 +910,4 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         stopStatusTimer()
     }
-
-    // MARK: - 控件工厂
-
-    private func sectionTitle(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
-        label.textColor = .labelColor
-        return label
-    }
-
-    private func monoLabel(_ text: String, size: CGFloat = 11, weight: NSFont.Weight = .regular) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.font = .monospacedDigitSystemFont(ofSize: size, weight: weight)
-        label.textColor = .secondaryLabelColor
-        return label
-    }
-
-    private func spacer(_ height: CGFloat) -> NSView {
-        let view = NSView()
-        view.translatesAutoresizingMaskIntoConstraints = false
-        view.heightAnchor.constraint(equalToConstant: height).isActive = true
-        return view
-    }
-
 }

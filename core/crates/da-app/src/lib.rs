@@ -282,11 +282,14 @@ impl Core {
         }
     }
 
-    /// 设置对外广播的设备名（幂等；服务未启动时生效于下次启动）。
+    /// 设置对外广播的设备名（幂等；服务已启动时下一次广播即生效）。
     pub fn set_transfer_name(&mut self, name: &str) {
         let name = name.trim();
         if !name.is_empty() {
             self.transfer_name = Some(name.to_string());
+            if let Some(service) = self.transfer.as_ref() {
+                service.set_name(name);
+            }
         }
     }
 

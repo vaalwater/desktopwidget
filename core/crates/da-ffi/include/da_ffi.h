@@ -217,6 +217,8 @@ int32_t da_transfer_session_set_event_callback(
     DaTransferEventCallback cb);
 /// 幂等启动 UDP 发现 + TCP 接收。
 int32_t da_transfer_start(DaShell *shell);
+/// 修改本机对外广播的设备名。0 成功 / -1 参数错。
+int32_t da_transfer_set_name(DaShell *shell, const char *name);
 /// {"self_id","self_name","code","running","receive_dir","peers","jobs","notifications","event_seq","error"}
 int32_t da_transfer_snapshot(DaShell *shell, char *out, size_t cap);
 /// 入队发送：peer_id_hex 来自快照，code 是对方屏幕上的 4 位口令，note 可为 NULL。

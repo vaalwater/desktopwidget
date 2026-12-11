@@ -358,7 +358,7 @@ v1 不做定位权限。
 切换入口：球内左右两颗圆润的白色箭头（`chevronMask` 直接画在 shader 里，胶囊笔画、带圆角），
 平时 alpha=0.06 几乎看不见，指针进到球内抬到 0.32，指到箭头抬到 0.70（`da_shell_set_hover`，abi=5）；
 点击热区在 Swift 侧按同一组归一化坐标算（`|q.y| < 0.30` 且 `|q.x| > 0.60`），
-另有菜单「下一个景色 ⌘S」与 `DA_SCENE` 调试钩子；选择存 `da.sceneIndex`。
+另有设置面板「场景更换」横划图标选择器与 `DA_SCENE` 调试钩子；选择存 `da.sceneIndex`。右键菜单不再放切景按钮。
 
 ![六种景色](shells/macos/docs/scenes.png)
 
@@ -770,7 +770,7 @@ macOS 壳新增右键菜单「文件传输…」，打开 IM 形态的 `NSPanel`
 - 右侧消息流：文件与纯文本共用一条会话流，发送方靠右、接收方靠左；文件气泡显示文件名、大小、进度、状态与时间，文本气泡按内容撑高、短消息贴合内容宽度。
 - 每条消息左侧有一个 8pt 状态小方块：灰=未连接/已取消，橙=发送中/接收中，绿=已送达，红=失败。
 - 底部输入区：「选择文件」+ 消息输入框 +「发送」；选中的文件先挂在输入框里，点「发送」时才真正发出，输入框内容作为 `Envelope.note` 随文件走；未选文件时「发送」直接发纯文本消息（`Envelope.kind=text`，文本随信封传，不落盘）。
-- 左下角「通用设置」菜单：本机 4 位口令与刷新、接收文件夹、更改接收文件夹、在访达中打开；macOS 启动即开启互传服务，不依赖打开传输面板。
+- 左下角「通用设置」菜单：更改设备名称（本机对外广播名，在口令之上）、本机 4 位口令与刷新、接收文件夹、更改接收文件夹、在访达中打开；macOS 启动即开启互传服务，不依赖打开传输面板。
 - 接收文件夹可自定义；`da-app` 会创建目录、写探针校验可写，再持久化到 `~/Library/Application Support/DesktopAssistant/receive_dir.txt`，下次启动沿用。
 - 设备离线时「选择文件」与「发送」禁用；首次向某设备发送时弹窗输入对方口令，之后由 iOS 端 Keychain 记住，不再重复输入；对方改口令导致失败时自动重新询问。
 
@@ -792,9 +792,9 @@ w.ignoresMouseEvents = true   // 由 120ms 轮询 NSEvent.mouseLocation 决定�
 |---|---|
 | 点击穿透 ↔ 交互 | 120ms 轮询指针是否在球包围盒内；进入→`ignoresMouseEvents=false`，离开→`true`；拖拽进行中锁死为可交互 |
 | 拖放 | `registerForDraggedTypes([.fileURL, .png, .tiff, .string])`；`.string` 走 text 载荷 |
-| 菜单栏 | `NSStatusItem` + `NSMenu`：设备列表、静音、设置、退出（**与球完全对等**） |
-| 设置面板 | `NSPanel(styleMask: [.titled, .closable, .utilityWindow])`，浮层 + 不随 App 失焦隐藏；城市下拉 / 时间锁 / 状态行，写回 core |
-| 开机自启 | `SMAppService.mainApp.register()` |
+| 菜单栏 | `NSStatusItem` + `NSMenu`：查看天气、网上邻居、快捷键、截屏/录屏、静音、环境音、音乐、设置、退出（设置在退出之上；**与球完全对等**） |
+| 设置面板 | `NSPanel(styleMask: [.titled, .closable, .utilityWindow])`，浮层 + 不随 App 失焦隐藏；时间锁 / 天气云图 / 场景更换横划图标 / 快捷键与重新设置入口 / 开机自启动 / 性能优先，写回 core |
+| 开机自启 | 设置面板「通用」里的 `SMAppService.mainApp.register()` |
 | 多屏 | `didChangeScreenParameters` 时重建窗口，位置按 display UUID 存取 |
 | 权限 | `NSLocalNetworkUsageDescription`（本地网络）、`NSMicrophoneUsageDescription`（语音）、Downloads 首次 TCC |
 

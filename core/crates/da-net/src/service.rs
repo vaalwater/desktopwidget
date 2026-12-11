@@ -933,6 +933,20 @@ impl Service {
         hit
     }
 
+    /// 运行时改名：下一次发现包/心跳就广播新名字，不必重启传输服务。
+    pub fn set_name(&self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if g.name != name {
+            g.name = name.to_string();
+            g.dirty = true;
+            g.changed();
+        }
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.inner.lock().unwrap().running = false;

@@ -1,4 +1,4 @@
-// 快捷键设置页：矩形截屏 / 滚动长截屏 / 矩形录屏 集中在一处修改。
+// 快捷键设置页：截屏 / 长截屏 / 手动拼接 / 录屏 / 静音 / 音乐 集中在一处修改。
 // 只做界面与转发，实际注册仍由 ScreenshotHotKeys / ScreenRecordingHotKey 负责。
 
 import AppKit
@@ -62,7 +62,7 @@ extension ScreenshotHotKeyCombo {
 
 final class ShortcutSettingsWindowController: NSObject {
     private enum Kind: Int, CaseIterable {
-        case region, long, stitch, recording
+        case region, long, stitch, recording, mute, music
 
         var title: String {
             switch self {
@@ -70,6 +70,8 @@ final class ShortcutSettingsWindowController: NSObject {
             case .long: return "滚动长截屏"
             case .stitch: return "手动拼接"
             case .recording: return "矩形录屏"
+            case .mute: return "静音 / 取消静音"
+            case .music: return "播放 / 暂停音乐"
             }
         }
 
@@ -79,6 +81,8 @@ final class ShortcutSettingsWindowController: NSObject {
             case .long: return "设置长截屏快捷键"
             case .stitch: return "设置手动拼接快捷键"
             case .recording: return "设置录屏快捷键"
+            case .mute: return "设置静音快捷键"
+            case .music: return "设置播放音乐快捷键"
             }
         }
     }
@@ -101,7 +105,7 @@ final class ShortcutSettingsWindowController: NSObject {
     }
 
     private func buildWindow() -> NSWindow {
-        let contentRect = NSRect(x: 0, y: 0, width: 460, height: 330)
+        let contentRect = NSRect(x: 0, y: 0, width: 460, height: 420)
         let window = NSWindow(
             contentRect: contentRect,
             styleMask: [.titled, .closable],
@@ -118,17 +122,17 @@ final class ShortcutSettingsWindowController: NSObject {
 
         let header = NSTextField(labelWithString: "全局快捷键")
         header.font = .systemFont(ofSize: 13, weight: .semibold)
-        header.frame = NSRect(x: 28, y: 284, width: 300, height: 18)
+        header.frame = NSRect(x: 28, y: 374, width: 300, height: 18)
         content.addSubview(header)
 
         let hint = NSTextField(labelWithString: "App 在后台也能触发；点右侧快捷键可重新录制，Esc 取消。")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabelColor
-        hint.frame = NSRect(x: 28, y: 264, width: 400, height: 16)
+        hint.frame = NSRect(x: 28, y: 354, width: 400, height: 16)
         content.addSubview(hint)
 
         for (index, kind) in Kind.allCases.enumerated() {
-            let y = 210 - CGFloat(index) * 44
+            let y = 300 - CGFloat(index) * 44
 
             let label = NSTextField(labelWithString: kind.title)
             label.font = .systemFont(ofSize: 13)
@@ -146,7 +150,7 @@ final class ShortcutSettingsWindowController: NSObject {
         let footer = NSTextField(labelWithString: "快捷键至少包含 ⌃ ⌥ ⇧ ⌘ 中的一个修饰键。")
         footer.font = .systemFont(ofSize: 11)
         footer.textColor = .secondaryLabelColor
-        footer.frame = NSRect(x: 28, y: 18, width: 400, height: 16)
+        footer.frame = NSRect(x: 28, y: 24, width: 400, height: 16)
         content.addSubview(footer)
 
         return window
@@ -164,6 +168,8 @@ final class ShortcutSettingsWindowController: NSObject {
         case .long: return screenshotHotKeys?.longCombo
         case .stitch: return screenshotHotKeys?.stitchCombo
         case .recording: return recordingHotKey?.combo
+        case .mute: return screenshotHotKeys?.muteCombo
+        case .music: return screenshotHotKeys?.musicCombo
         }
     }
 
@@ -185,6 +191,10 @@ final class ShortcutSettingsWindowController: NSObject {
             succeeded = screenshotHotKeys?.update(kind: .stitch, combo: combo) ?? false
         case .recording:
             succeeded = recordingHotKey?.update(combo: combo) ?? false
+        case .mute:
+            succeeded = screenshotHotKeys?.update(kind: .mute, combo: combo) ?? false
+        case .music:
+            succeeded = screenshotHotKeys?.update(kind: .music, combo: combo) ?? false
         }
 
         refresh()

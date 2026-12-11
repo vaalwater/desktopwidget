@@ -161,7 +161,7 @@ private func makeAudioRowLabel(_ text: String, width: CGFloat) -> NSTextField {
 final class AudioVolumeRow: NSView {
     let slider: NSSlider
 
-    init(title: String = "音效大小（左 = 关闭）", toolTip: String = "背景音效音量；拉到最左即关闭", value: Double) {
+    init(title: String = "环境音音量", toolTip: String = "背景音效音量；拉到最左即关闭", value: Double) {
         slider = NSSlider(value: value, minValue: 0, maxValue: 1, target: nil, action: nil)
         super.init(frame: NSRect(x: 0, y: 0, width: audioRowWidth, height: audioRowHeight))
         addSubview(makeAudioRowLabel(title, width: 132))
@@ -169,6 +169,22 @@ final class AudioVolumeRow: NSView {
         slider.isContinuous = true
         slider.toolTip = toolTip
         addSubview(slider)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
+/// 自定义环境音：左标题，右滑动开关；打开后才显示各路音效设置。
+final class CustomAmbienceRow: NSView {
+    let toggle = TourSwitch()
+
+    init(enabled: Bool) {
+        super.init(frame: NSRect(x: 0, y: 0, width: audioRowWidth, height: audioRowHeight))
+        addSubview(makeAudioRowLabel("自定义环境音", width: 132))
+        toggle.translatesAutoresizingMaskIntoConstraints = true
+        toggle.frame = NSRect(x: 218, y: 1, width: 44, height: 26)
+        toggle.state = enabled ? .on : .off
+        addSubview(toggle)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -288,6 +304,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var frameTimer: Timer?
     private var statusItem: NSStatusItem!
     private var settingsPanel: SettingsPanel!
+    private var settingsMenuItem: NSMenuItem!
+    private var shortcutSettingsMenuItem: NSMenuItem?
     private var pet: PetController?
     /// 性能优先模式（通用设置里可开关）：关宠物、帧率砍半、shader 走省电档。
     private var perfMode = PerfMode.isOn
@@ -315,7 +333,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var longShotItem: NSMenuItem?
     private var stitchShotItem: NSMenuItem?
     private var weatherRows: [WeatherAudioRow] = []
+    private var weatherItems: [NSMenuItem] = []
     private var ambienceRow: AudioVolumeRow!
+    private var customAmbienceRow: CustomAmbienceRow!
+    /// 自定义环境音默认关闭：菜单里不显示各路音效设置。
+    private var customAmbienceEnabled = false
     private var musicVolumeRow: AudioVolumeRow!
     private var musicVolume: Float = 1.0
     /// 背景音效音量（0 = 关）。
@@ -331,7 +353,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     /// 菜单是否正在显示：滑杆会随菜单布局收到 action，未打开时不采纳，避免自己改自己。
     private var menuIsOpen = false
-    private var autoStartItem: NSMenuItem!
     private var muteItem: NSMenuItem!
     private var weatherOverlay: WeatherOverlay!
     private var musicOverlay: MusicOverlay!
@@ -351,6 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var musicMoodItems: [NSMenuItem] = []
     private var musicPrevItem: NSMenuItem!
     private var musicNextItem: NSMenuItem!
+    private var musicControlRoot: NSMenuItem!
     private var musicCreditItem: NSMenuItem!
     private var musicTimer: Timer?
     private var remoteCommandsInstalled = false
@@ -401,8 +423,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.openTransfer()
             }
         }
+        // 调试钩子：`DA_OPEN_SETTINGS=1` 启动后直接打开设置面板（UI 回归用）。
+        if ProcessInfo.processInfo.environment["DA_OPEN_SETTINGS"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.openSettings()
+            }
+        }
         setupScreenshot()
         setupScreenRecorder()
+        // 调试钩子：`DA_SHORTCUTS=1` 启动即打开快捷键设置页（UI 回归用）。
+        if ProcessInfo.processInfo.environment["DA_SHORTCUTS"] != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.openShortcutSettings()
+            }
+        }
         // 调试钩子：`DA_MENU_DUMP=1` 打印菜单结构并自测雨/风/水开关（回归用）。
         let dumpEnv = ProcessInfo.processInfo.environment["DA_MENU_DUMP"]
         if dumpEnv != nil {
@@ -628,7 +662,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         applyAudioSettings(newShell)
         // 先回灌设置面板里保存的时间锁，再让调试钩子覆盖它（与 DA_SCENE 同口径）。
-        settingsPanel = SettingsPanel(shellProvider: { [weak self] in self?.shell })
+        settingsPanel = SettingsPanel(
+            shellProvider: { [weak self] in self?.shell },
+            onSceneChanged: { [weak self] index in self?.applyScene(UInt32(index)) },
+            onOpenShortcuts: { [weak self] in self?.openShortcutSettings() },
+            onResetOnboarding: { [weak self] in self?.showOnboarding() }
+        )
         SettingsPanel.applySaved(shell: newShell)
         // 调试钩子：`DA_HOUR=7.5` 把时钟钉在本地 7:30（日出/正午/黄昏/夜对照用）。
         if let raw = ProcessInfo.processInfo.environment["DA_HOUR"],
@@ -957,18 +996,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggle.target = self
         menu.addItem(toggle)
 
-        let sceneItem = NSMenuItem(
-            title: "下一个景色",
-            action: #selector(nextScene),
-            keyEquivalent: "s"
-        )
-        sceneItem.target = self
-        menu.addItem(sceneItem)
         menu.addItem(.separator())
 
         // 右键菜单只保留一个天气入口，点击直接打开「天气」弹窗。
         let weatherItem = NSMenuItem(
-            title: "天气…",
+            title: "查看天气…",
             action: #selector(openWeatherMap),
             keyEquivalent: ""
         )
@@ -983,30 +1015,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         transferItem.target = self
         menu.addItem(transferItem)
         menu.addItem(.separator())
-
-        let settingsItem = NSMenuItem(
-            title: "设置…",
-            action: #selector(openSettings),
-            keyEquivalent: ","
-        )
-        settingsItem.target = self
-        menu.addItem(settingsItem)
-
-        let onboardingItem = NSMenuItem(
-            title: "重新设置引导页…",
-            action: #selector(openOnboarding),
-            keyEquivalent: ""
-        )
-        onboardingItem.target = self
-        menu.addItem(onboardingItem)
-
-        let shortcutSettingsItem = NSMenuItem(
-            title: "快捷键设置…",
-            action: #selector(openShortcutSettings),
-            keyEquivalent: ""
-        )
-        shortcutSettingsItem.target = self
-        menu.addItem(shortcutSettingsItem)
 
         // 截屏：矩形选取 / 滚动长截屏；快捷键 ⌃⌥4、⌃⌥5 由 Carbon 全局热键注册。
         let screenshotRoot = NSMenuItem(title: "截屏", action: nil, keyEquivalent: "")
@@ -1063,7 +1071,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(recordItem)
         menu.addItem(.separator())
 
-        muteItem = NSMenuItem(title: "静音", action: #selector(toggleMute), keyEquivalent: "p")
+        muteItem = NSMenuItem(title: "静音", action: #selector(toggleMute), keyEquivalent: "")
         muteItem.target = self
         muteItem.state = muted ? .on : .off
         menu.addItem(muteItem)
@@ -1079,6 +1087,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ambienceItem.view = ambienceRow
         menu.addItem(ambienceItem)
 
+        customAmbienceRow = CustomAmbienceRow(enabled: customAmbienceEnabled)
+        customAmbienceRow.toggle.target = self
+        customAmbienceRow.toggle.action = #selector(toggleCustomAmbience)
+        let customAmbienceItem = NSMenuItem()
+        customAmbienceItem.view = customAmbienceRow
+        menu.addItem(customAmbienceItem)
+
         let weatherSpecs: [(String, Int)] = [
             ("雨声", 0), ("风声", 1), ("水声", 2),
             ("雷声", 3), ("虫鸣", 4), ("波浪", 5), ("鸟鸣", 6),
@@ -1093,7 +1108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             row.onIntervalChanged = { [weak self] seconds in self?.setWeatherInterval(index, seconds) }
             let item = NSMenuItem()
             item.view = row
+            item.isHidden = !customAmbienceEnabled
             menu.addItem(item)
+            weatherItems.append(item)
             return row
         }
         self.weatherRows = weatherRows
@@ -1108,13 +1125,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         musicItem.target = self
         menu.addItem(musicItem)
 
+        // 上一首 / 下一首 / 单曲循环收进「播放控制」，点过音乐播放后才出现。
         musicPrevItem = NSMenuItem(title: "上一首", action: #selector(prevMusic), keyEquivalent: "[")
         musicPrevItem.target = self
-        menu.addItem(musicPrevItem)
-
         musicNextItem = NSMenuItem(title: "下一首", action: #selector(nextMusic), keyEquivalent: "]")
         musicNextItem.target = self
-        menu.addItem(musicNextItem)
+        repeatOneItem = NSMenuItem(title: "单曲循环", action: #selector(toggleRepeatOne), keyEquivalent: "")
+        repeatOneItem.target = self
+        repeatOneItem.state = repeatOne ? .on : .off
+        let controlMenu = NSMenu()
+        controlMenu.addItem(musicPrevItem)
+        controlMenu.addItem(musicNextItem)
+        controlMenu.addItem(repeatOneItem)
+        musicControlRoot = NSMenuItem(title: "播放控制", action: nil, keyEquivalent: "")
+        musicControlRoot.submenu = controlMenu
+        musicControlRoot.isHidden = true
+        menu.addItem(musicControlRoot)
 
         musicVolumeRow = AudioVolumeRow(
             title: "音乐音量（左 = 关闭）",
@@ -1142,37 +1168,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(moodRoot)
         refreshMusicMoodItems()
 
-        repeatOneItem = NSMenuItem(title: "单曲循环", action: #selector(toggleRepeatOne), keyEquivalent: "")
-        repeatOneItem.target = self
-        repeatOneItem.state = repeatOne ? .on : .off
-        menu.addItem(repeatOneItem)
-
         musicCreditItem = NSMenuItem(title: "未选择曲目", action: nil, keyEquivalent: "")
         musicCreditItem.isEnabled = false
         menu.addItem(musicCreditItem)
 
         menu.addItem(.separator())
 
-        let recenter = NSMenuItem(
-            title: "回到右上角",
-            action: #selector(recenterBall),
-            keyEquivalent: "0"
-        )
-        recenter.target = self
-        menu.addItem(recenter)
-
-        autoStartItem = NSMenuItem(
-            title: "开机自启",
-            action: #selector(toggleAutoStart),
+        // 底部顺序：快捷键设置 → 设置 → 退出（⌘, 仍可直接打开设置）。
+        let shortcutItem = NSMenuItem(
+            title: "快捷键设置…",
+            action: #selector(openShortcutSettings),
             keyEquivalent: ""
         )
-        autoStartItem.target = self
-        if #available(macOS 13.0, *) {
-            autoStartItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        }
-        menu.addItem(autoStartItem)
+        shortcutItem.target = self
+        shortcutSettingsMenuItem = shortcutItem
+        menu.addItem(shortcutItem)
 
-        menu.addItem(.separator())
+        settingsMenuItem = NSMenuItem(
+            title: "设置…",
+            action: #selector(openSettings),
+            keyEquivalent: ","
+        )
+        settingsMenuItem.target = self
+        menu.addItem(settingsMenuItem)
+        // macOS 会给标准「设置…」项自动挂一个齿轮图标，这里清掉，保持菜单干净。
+        settingsMenuItem.image = NSImage(size: NSSize(width: 0.01, height: 0.01))
 
         let quit = NSMenuItem(title: "退出", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
@@ -1180,12 +1200,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.delegate = self
         statusItem.menu = menu
+        applySoundItemShortcuts()
     }
 
     /// 点球 / 右键球：在指针位置弹出同一份菜单（菜单栏是第二入口，这里是对等的第一入口）。
     private func popUpMenu() {
         guard let menu = statusItem.menu else { return }
         pet?.attachMenuItems(to: menu)
+        // 小动物子菜单是弹出时动态挂到末尾的；挪到「快捷键设置」之前，保证底部顺序是
+        // 小动物 → 快捷键设置 → 设置 → 退出。
+        if let anchor = shortcutSettingsMenuItem {
+            let index = menu.index(of: anchor)
+            if index >= 0, index != NSNotFound,
+               let petItem = menu.items.last, petItem.title == "小动物" {
+                menu.removeItem(petItem)
+                menu.insertItem(petItem, at: max(0, index))
+            }
+        }
         // 指针在球内时菜单会盖住球，先让它错开一点点，靠下左弹出
         let mouse = NSEvent.mouseLocation
         var at = NSPoint(x: mouse.x - 8, y: mouse.y + 6)
@@ -1314,6 +1345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return allowedIntervals.contains(v) ? v : 0
         }
         muted = defaults.bool(forKey: "daMuted")
+        customAmbienceEnabled = defaults.bool(forKey: "da.customAmbienceEnabled")
         musicVolume = defaults.object(forKey: "daMusicVolume") as? Float ?? 1.0
         repeatOne = defaults.bool(forKey: "daMusicRepeatOne")
         musicMood = min(max(defaults.integer(forKey: "daMusicMood"), 0), 3)
@@ -1327,9 +1359,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         da_music_set_volume(shell, musicVolume)
     }
 
-    /// 把三路档位与间隔一次性推给 core；弱/中/强分别对应 0.35 / 0.65 / 1.0 增益。
+    /// 把七路档位与间隔一次性推给 core；弱/中/强分别对应 0.35 / 0.65 / 1.0 增益。
+    /// 自定义环境音关闭时不下发任何音效，但保留用户已存的档位，便于再次打开时恢复。
     private func applyWeatherAudio(_ shell: OpaquePointer) {
-        var levels: [Float] = weatherLevels.map { Float([0.0, 0.35, 0.65, 1.0][$0]) }
+        var levels: [Float] = customAmbienceEnabled
+            ? weatherLevels.map { Float([0.0, 0.35, 0.65, 1.0][$0]) }
+            : Array(repeating: 0, count: 7)
         var intervals = weatherIntervals.map { UInt32($0) }
         da_shell_set_weather_levels(shell, &levels, &intervals)
     }
@@ -1350,13 +1385,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         menuIsOpen = true
         ambienceRow?.slider.doubleValue = Double(ambienceVolume)
+        customAmbienceRow?.toggle.state = customAmbienceEnabled ? .on : .off
+        for item in weatherItems { item.isHidden = !customAmbienceEnabled }
         musicVolumeRow?.slider.doubleValue = Double(musicVolume)
         refreshMusicMoodItems()
+        refreshMusicControlVisibility()
         WeatherService.shared.refreshIfStale()
+    }
+
+    /// 点过音乐播放（core 有曲目态）才显示「播放控制」子菜单。
+    private func refreshMusicControlVisibility() {
+        guard let shell else {
+            musicControlRoot.isHidden = true
+            return
+        }
+        musicControlRoot.isHidden = da_music_state(shell) == 0
     }
 
     func menuDidClose(_ menu: NSMenu) {
         menuIsOpen = false
+    }
+
+    @objc private func toggleCustomAmbience() {
+        guard menuIsOpen else { return }
+        customAmbienceEnabled = customAmbienceRow.toggle.state == .on
+        UserDefaults.standard.set(customAmbienceEnabled, forKey: "da.customAmbienceEnabled")
+        for item in weatherItems { item.isHidden = !customAmbienceEnabled }
+        if let shell { applyWeatherAudio(shell) }
     }
 
     @objc private func changeAmbienceVolume(_ sender: NSSlider) {
@@ -1579,8 +1634,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard signature != lastMusicSignature else { return }
         lastMusicSignature = signature
 
-        musicItem.title = playing ? "暂停音乐" : "播放音乐"
         musicItem.state = playing ? .on : .off
+        applySoundShortcut(
+            to: musicItem,
+            title: playing ? "暂停音乐" : "播放音乐",
+            combo: screenshotHotKeys?.musicCombo
+        )
         musicPrevItem.isEnabled = hasClientId && state != 0
         musicNextItem.isEnabled = hasClientId && state != 0
 
@@ -1639,10 +1698,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSLog("DesktopAssistant: scene -> \(next)")
     }
 
-    @objc private func nextScene() {
-        stepScene(1)
-    }
-
     @objc private func openSettings() {
         settingsPanel?.show()
     }
@@ -1658,7 +1713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 引导进行中：悬浮球、桌面宠物都不该出现，菜单里的显隐也不该把它拉回来。
     private var onboardingActive: Bool { onboarding != nil }
 
-    /// 打开引导页并隐藏悬浮球与宠物（右键菜单「重新设置引导页」也走这里）。
+    /// 打开引导页并隐藏悬浮球与宠物（设置面板「重新设置」也走这里）。
     private func showOnboarding() {
         guard onboarding == nil else { return }
         window.orderOut(nil)
@@ -1678,10 +1733,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.finishOnboarding()
             }
         }
-    }
-
-    @objc private func openOnboarding() {
-        showOnboarding()
     }
 
     /// 引导页关闭（未点确定 / Esc / 关闭窗口）：恢复悬浮球。
@@ -1793,10 +1844,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKeys.onRegion = { [weak self] in self?.startRegionShot() }
         hotKeys.onLong = { [weak self] in self?.startLongShot() }
         hotKeys.onStitch = { [weak self] in self?.startStitchShot() }
+        hotKeys.onMute = { [weak self] in self?.toggleMute() }
+        hotKeys.onMusic = { [weak self] in self?.toggleMusic() }
         hotKeys.install()
         screenshotHotKeys = hotKeys
         applyDebugHotKeys(to: hotKeys)
         refreshScreenshotMenuTitles()
+        applySoundItemShortcuts()
 
         screenshot.runDebugHooks()
     }
@@ -1846,6 +1900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             controller.onChange = { [weak self] in
                 self?.refreshScreenshotMenuTitles()
                 self?.applyRecordingItemShortcut()
+                self?.applySoundItemShortcuts()
             }
             shortcutSettingsWindow = controller
         }
@@ -1864,6 +1919,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.keyEquivalentModifierMask = combo.menuModifierMask
         } else {
             item.title = "录屏　\(combo.display)"
+            item.keyEquivalent = ""
+            item.keyEquivalentModifierMask = []
+        }
+    }
+
+    /// 静音 / 播放音乐的快捷键既可全局触发，也显示在菜单项右侧。
+    private func applySoundItemShortcuts() {
+        applySoundShortcut(to: muteItem, title: "静音", combo: screenshotHotKeys?.muteCombo)
+        let musicTitle = musicItem?.state == .on ? "暂停音乐" : "播放音乐"
+        applySoundShortcut(to: musicItem, title: musicTitle, combo: screenshotHotKeys?.musicCombo)
+    }
+
+    private func applySoundShortcut(
+        to item: NSMenuItem?,
+        title: String,
+        combo: ScreenshotHotKeyCombo?
+    ) {
+        guard let item, let combo else { return }
+        if let key = combo.recordingKeyEquivalent {
+            item.title = title
+            item.keyEquivalent = key
+            item.keyEquivalentModifierMask = combo.menuModifierMask
+        } else {
+            item.title = "\(title)　\(combo.recordingDisplay)"
             item.keyEquivalent = ""
             item.keyEquivalentModifierMask = []
         }
@@ -1900,27 +1979,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func startScreenRecording() {
         screenRecorder?.beginRecording()
-    }
-
-    @objc private func recenterBall() {
-        placeWindowTopRight()
-    }
-
-    @objc private func toggleAutoStart() {
-        if #available(macOS 13.0, *) {
-            do {
-                if SMAppService.mainApp.status == .enabled {
-                    try SMAppService.mainApp.unregister()
-                    autoStartItem.state = .off
-                } else {
-                    try SMAppService.mainApp.register()
-                    autoStartItem.state = .on
-                }
-            } catch {
-                NSLog("DesktopAssistant: 开机自启设置失败: \(error)")
-                NSSound.beep()
-            }
-        }
     }
 
     @objc private func quit() {

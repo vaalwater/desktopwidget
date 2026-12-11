@@ -74,7 +74,7 @@ P0-5 会把同一组能力换成 uniffi 生成绑定，窗口/生命周期设计
   于是正午日盘出现在球顶、日出日落贴着地平线；方位照真实方位角走（南北半球自动反过来）。
   昼夜/晨昏判定仍用真实高度角，所以"天色跟电脑时间"照旧成立。
 - **白色左右箭头**画在球内左右两侧（shader 里画，命中在壳里算），点一下切一景，循环。
-- 菜单也有「下一个景色 ⌘S」；选择记在 `UserDefaults da.sceneIndex`，下次启动沿用。
+- 场景切换入口在设置面板「场景更换」：六个横划图标 chip，点击即切；球内左右箭头仍可逐景切换。选择记在 `UserDefaults da.sceneIndex`，下次启动沿用。
 
 ## 沙漠沙纹压淡（2026-11-30）
 
@@ -114,15 +114,15 @@ DA_SCENE=2 ./build/仔坞Docklet.app/Contents/MacOS/DesktopAssistant
   命中结果**只**用于能否点击的判定，不再驱动任何视觉反馈（悬停放大已按需求移除）。
 - **球上直接拖拽**：`mouseDragged` 按屏幕坐标算位移（位移 ≤2pt 判定为"点一下"）。
 - **点球 / 右键球弹菜单**：和菜单栏同一份 `NSMenu`，指针处弹出（菜单栏是第二入口，两者对等）。
-- `NSStatusItem` 菜单：显示/隐藏、下一个景色、12 小时天气（当前天气 + 一行横向的逐小时图标预报，可切城市）、设置、静音、播放/暂停音乐 + 上一首/下一首 + 常驻署名、回到右上角、开机自启、退出（⌘, 直接开设置）。音乐的播放/暂停与切歌也接入 `MPRemoteCommandCenter`（媒体键）和 `MPNowPlayingInfoCenter`（标题/艺人/专辑/CC 协议）。未配置 client id 时菜单显示降级文案。
+- `NSStatusItem` / 悬浮球右键菜单：显示/隐藏悬浮球、查看天气、网上邻居、快捷键设置、截屏、录屏、静音、环境音音量、自定义环境音、播放音乐与曲目署名、播放控制（上一首/下一首/单曲循环，播放后显示）、设置、退出（设置在退出之上；⌘, 也可直接打开）。场景更换、重新设置引导页、开机自启动都收在设置面板里；「回到右上角」与「换个小动物」已移除。音乐的播放/暂停与切歌也接入 `MPRemoteCommandCenter`（媒体键）和 `MPNowPlayingInfoCenter`（标题/艺人/专辑/CC 协议）。未配置 client id 时菜单显示降级文案。
 - 球面音乐行（`Sources/MusicOverlay.swift`）：音乐可见时在天气上方显示「曲名 + ⏮ ⏯ ⏭」，`hitTest` 只让三个按钮吃点击，标题与空白继续穿透给 `BallView`（拖拽 / 点球弹菜单）；`WeatherOverlay.setMusicMode` 把天气两行整体下移 18pt。
 - 自动关背景音效：`refreshMusic` 检测 playing 的 false→true 边沿，把 `muted` 置 true 并推 `da_shell_set_ambience_volume(0)`（不写 UserDefaults）；之后用户自己取消静音/拉高滑杆就保持打开，暂停与续播不再反向恢复。
-- **设置面板**（`Sources/Settings.swift`）：仅保留时间锁（复选框 + 0–24h 滑杆 + 日出/上午/正午/日落/夜 快捷按钮）与 1s 刷新的状态行（时刻 · 昼夜相 · 太阳高度/方位 · 昼权重）。城市列表与经纬度回显已移除，观测点固定由 core 自动推断。时间锁写 `UserDefaults`（`da.lockHour`），下次启动由 `SettingsPanel.applySaved` 回灌 core。
+- **设置面板**（`Sources/Settings.swift`）：时间锁（复选框 + 0–24h 滑杆 + 日出/上午/正午/日落/夜 快捷按钮）与 1s 刷新的状态行（时刻 · 昼夜相 · 太阳高度/方位 · 昼权重）、天气云图开关、场景更换（横划图标）、通用（快捷键设置入口、重新设置引导页、开机自启动）、性能优先。城市列表与经纬度回显已移除，观测点固定由 core 自动推断。时间锁写 `UserDefaults`（`da.lockHour`），下次启动由 `SettingsPanel.applySaved` 回灌 core。
 
   ![设置面板](docs/settings-panel.png)
 
   > 上图为移除城市选择器前的截图；当前面板只含时间区与状态行。
-- `SMAppService` 开机自启（需要已签名的 .app；本地 dev 下注册可能失败并 beep，属预期）。
+- `SMAppService` 开机自启动开关在设置面板「通用」里（需要已签名的 .app；本地 dev 下注册可能失败并 beep，属预期）。
 
 ## 已验证（2026-11-28）
 
@@ -241,8 +241,8 @@ DA_SCENE=2 ./build/仔坞Docklet.app/Contents/MacOS/DesktopAssistant
   `make_loops.py` 可重跑；程序合成只做 30% 的补充层。构建时只把 `.wav` 打进 `Contents/Resources/ambience`。
 - 右键菜单：
   - 「静音」：把背景音效音量临时推到 0（滑杆位置保留），再点一次恢复；
-  - 「音效大小（左 = 关闭）」滑杆，拉到 0 就是彻底静音；
-  - 「雨声 / 风声 / 水声」三个开关，打开任一后景色背景音自动让位（只播对应实录床）。
+  - 「环境音音量」滑杆，拉到 0 就是彻底静音；
+  - 「自定义环境音」滑动开关，默认关闭且不显示各路音效；打开后才出现雨声/风声/水声/雷声/虫鸣/波浪/鸟鸣的档位与间隔设置，关闭时档位保留但不下发。
   三项都存 UserDefaults，下次启动沿用；`DA_MENU_DUMP=1` 会打印菜单结构并自测开关。
 
 ## 未验证 / 下一步

@@ -4451,6 +4451,14 @@ struct ScreenshotHotKeyCombo: Codable, Equatable {
         keyCode: UInt32(kVK_ANSI_X),
         modifiers: UInt32(shiftKey) | UInt32(cmdKey)
     )
+    static let defaultMute = ScreenshotHotKeyCombo(
+        keyCode: UInt32(kVK_ANSI_M),
+        modifiers: UInt32(controlKey) | UInt32(optionKey)
+    )
+    static let defaultMusic = ScreenshotHotKeyCombo(
+        keyCode: UInt32(kVK_ANSI_P),
+        modifiers: UInt32(controlKey) | UInt32(optionKey)
+    )
 
     var display: String {
         var text = ""
@@ -4489,30 +4497,40 @@ struct ScreenshotHotKeyCombo: Codable, Equatable {
 }
 
 final class ScreenshotHotKeys {
-    enum Kind { case region, long, stitch }
+    enum Kind { case region, long, stitch, mute, music }
 
     private static let regionDefaultsKey = "da.screenshot.regionHotKey"
     private static let longDefaultsKey = "da.screenshot.longHotKey"
     private static let stitchDefaultsKey = "da.screenshot.stitchHotKey"
+    private static let muteDefaultsKey = "da.hotkey.mute"
+    private static let musicDefaultsKey = "da.hotkey.music"
 
     private var handler: EventHandlerRef?
     private var regionRef: EventHotKeyRef?
     private var longRef: EventHotKeyRef?
     private var stitchRef: EventHotKeyRef?
+    private var muteRef: EventHotKeyRef?
+    private var musicRef: EventHotKeyRef?
     private var installed = false
 
     private(set) var regionCombo: ScreenshotHotKeyCombo
     private(set) var longCombo: ScreenshotHotKeyCombo
     private(set) var stitchCombo: ScreenshotHotKeyCombo
+    private(set) var muteCombo: ScreenshotHotKeyCombo
+    private(set) var musicCombo: ScreenshotHotKeyCombo
 
     var onRegion: (() -> Void)?
     var onLong: (() -> Void)?
     var onStitch: (() -> Void)?
+    var onMute: (() -> Void)?
+    var onMusic: (() -> Void)?
 
     init() {
         regionCombo = ScreenshotHotKeys.load(ScreenshotHotKeys.regionDefaultsKey) ?? .defaultRegion
         longCombo = ScreenshotHotKeys.load(ScreenshotHotKeys.longDefaultsKey) ?? .defaultLong
         stitchCombo = ScreenshotHotKeys.load(ScreenshotHotKeys.stitchDefaultsKey) ?? .defaultStitch
+        muteCombo = ScreenshotHotKeys.load(ScreenshotHotKeys.muteDefaultsKey) ?? .defaultMute
+        musicCombo = ScreenshotHotKeys.load(ScreenshotHotKeys.musicDefaultsKey) ?? .defaultMusic
     }
 
     func install() {
@@ -4543,6 +4561,8 @@ final class ScreenshotHotKeys {
                 case 1: owner.onRegion?()
                 case 2: owner.onLong?()
                 case 3: owner.onStitch?()
+                case 4: owner.onMute?()
+                case 5: owner.onMusic?()
                 default: break
                 }
             }
@@ -4561,6 +4581,8 @@ final class ScreenshotHotKeys {
         _ = register(regionCombo, identifier: 1, into: &regionRef)
         _ = register(longCombo, identifier: 2, into: &longRef)
         _ = register(stitchCombo, identifier: 3, into: &stitchRef)
+        _ = register(muteCombo, identifier: 4, into: &muteRef)
+        _ = register(musicCombo, identifier: 5, into: &musicRef)
         installed = true
     }
 
@@ -4571,6 +4593,44 @@ final class ScreenshotHotKeys {
         case .region: return setRegion(combo)
         case .long: return setLong(combo)
         case .stitch: return setStitch(combo)
+        case .mute: return setMute(combo)
+        case .music: return setMusic(combo)
+        }
+    }
+
+    func setMute(_ combo: ScreenshotHotKeyCombo) -> Bool {
+        let previous = muteCombo
+        return swap(previous: previous, next: combo, key: ScreenshotHotKeys.muteDefaultsKey) { [self] combo in
+            if let ref = muteRef { UnregisterEventHotKey(ref) }
+            muteRef = nil
+            var ref: EventHotKeyRef?
+            guard register(combo, identifier: 4, into: &ref) else {
+                var restore: EventHotKeyRef?
+                _ = register(previous, identifier: 4, into: &restore)
+                muteRef = restore
+                return false
+            }
+            muteRef = ref
+            muteCombo = combo
+            return true
+        }
+    }
+
+    func setMusic(_ combo: ScreenshotHotKeyCombo) -> Bool {
+        let previous = musicCombo
+        return swap(previous: previous, next: combo, key: ScreenshotHotKeys.musicDefaultsKey) { [self] combo in
+            if let ref = musicRef { UnregisterEventHotKey(ref) }
+            musicRef = nil
+            var ref: EventHotKeyRef?
+            guard register(combo, identifier: 5, into: &ref) else {
+                var restore: EventHotKeyRef?
+                _ = register(previous, identifier: 5, into: &restore)
+                musicRef = restore
+                return false
+            }
+            musicRef = ref
+            musicCombo = combo
+            return true
         }
     }
 

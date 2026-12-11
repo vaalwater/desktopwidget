@@ -500,35 +500,24 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate, NSTextFieldD
     private func makeFeaturesPage() -> NSView {
         let stack = pageStack()
 
-        stack.addArrangedSubview(centered(SpotlightView(symbol: "sparkles", diameter: 96)))
+        stack.addArrangedSubview(titleLabel("把一个小世界放进桌面"))
         stack.setCustomSpacing(6, after: stack.arrangedSubviews.last!)
 
-        stack.addArrangedSubview(titleLabel("把一个小世界放进桌面"))
         stack.addArrangedSubview(bodyLabel(
-            "它会安静地待在屏幕右上角，陪你听歌、听雨、看天气。",
+            "在屏幕一角，替你留一点天色、一点声音，和几件顺手的小事。",
             size: 13
         ))
 
-        let rows = NSStackView()
-        rows.orientation = .vertical
-        rows.spacing = 8
-        rows.alignment = .leading
-        rows.translatesAutoresizingMaskIntoConstraints = false
+        let deck = FeatureDeckView(items: FeatureDeckView.items)
+        stack.setCustomSpacing(18, after: stack.arrangedSubviews.last!)
+        stack.addArrangedSubview(deck)
+        deck.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        deck.heightAnchor.constraint(equalToConstant: 320).isActive = true
 
-        let features: [(String, String, String, String?)] = [
-            ("pawprint.fill", "桌面宠物", "小猫会从球里跳出来，在窗口屋顶上散步。", nil),
-            ("waveform", "背景音效", "雨、风、水、雷、虫鸣、海浪与鸟叫，按天气自动铺底。", nil),
-            ("cloud.sun.fill", "天气预报", "实时天气与逐小时预报，球面随天色一起变。", nil),
-            ("square.grid.2x2.fill", "更多工具", "局域网传输、打印助手正在路上。", "即将推出"),
-        ]
-        for (symbol, name, desc, tag) in features {
-            let row = FeatureRow(symbol: symbol, title: name, detail: desc, tag: tag)
-            rows.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: rows.widthAnchor).isActive = true
-        }
+        let hint = noteLabel("点一下最上面的卡片，它会沉到堆底")
+        stack.setCustomSpacing(6, after: deck)
+        stack.addArrangedSubview(hint)
 
-        stack.addArrangedSubview(rows)
-        rows.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         stack.addArrangedSubview(flexibleSpace())
         return stack
     }
@@ -1136,10 +1125,15 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate, NSTextFieldD
     }
 
     private func saveNickname(_ raw: String) {
+        UserDefaults.standard.set(Self.normalizedNickname(raw), forKey: Self.nicknameKey)
+    }
+
+    /// 设备名统一口径：去空白、最多 24 字、空值回落主机名。
+    static func normalizedNickname(_ raw: String) -> String {
         var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if name.count > 24 { name = String(name.prefix(24)) }
-        if name.isEmpty { name = Self.hostName() }
-        UserDefaults.standard.set(name, forKey: Self.nicknameKey)
+        if name.isEmpty { name = hostName() }
+        return name
     }
 
     func controlTextDidEndEditing(_ obj: Notification) {
@@ -1478,104 +1472,222 @@ private final class SpotlightView: NSView {
     }
 }
 
-// MARK: - 状态徽章
+// MARK: - 功能卡片牌堆
 
-private final class StatusBadge: NSView {
-    private let label = NSTextField(labelWithString: "")
+/// 第一页的功能牌堆：一张张海报卡按固定的错位叠在一起，
+/// 点任意一张露出的部分，就把它翻到最前面。文字只留标题和一句说明。
+private final class FeatureDeckView: NSView {
+    struct Item {
+        let symbol: String
+        let title: String
+        let blurb: String
+        let colors: (NSColor, NSColor)
+    }
 
-    init() {
+    static let items: [Item] = [
+        Item(symbol: "pawprint.fill", title: "桌面宠物",
+             blurb: "会从球里跳出来散步的小猫。",
+             colors: (NSColor.systemOrange.withAlphaComponent(0.34),
+                      NSColor.systemPink.withAlphaComponent(0.20))),
+        Item(symbol: "waveform", title: "环境音与音乐",
+             blurb: "雨声、风声，按天气自动铺底。",
+             colors: (NSColor.systemTeal.withAlphaComponent(0.30),
+                      NSColor.systemBlue.withAlphaComponent(0.18))),
+        Item(symbol: "cloud.sun.fill", title: "天气",
+             blurb: "天色、气温与逐小时预报。",
+             colors: (NSColor.systemBlue.withAlphaComponent(0.28),
+                      NSColor.systemCyan.withAlphaComponent(0.20))),
+        Item(symbol: "camera.viewfinder", title: "截屏与录屏",
+             blurb: "矩形、滚动长截屏与录屏。",
+             colors: (NSColor.systemIndigo.withAlphaComponent(0.26),
+                      NSColor.systemPurple.withAlphaComponent(0.18))),
+        Item(symbol: "arrow.left.arrow.right", title: "网上邻居",
+             blurb: "局域网里直接传文件、发消息。",
+             colors: (NSColor.systemGreen.withAlphaComponent(0.28),
+                      NSColor.systemTeal.withAlphaComponent(0.18))),
+        Item(symbol: "doc.text.magnifyingglass", title: "文档助手",
+             blurb: "PDF 拆页、DOCX 转换、ZIP 解压。",
+             colors: (NSColor.systemYellow.withAlphaComponent(0.32),
+                      NSColor.systemOrange.withAlphaComponent(0.20))),
+        Item(symbol: "printer.fill", title: "简单打印",
+             blurb: "选中文件，一键排版打印。",
+             colors: (NSColor.systemGray.withAlphaComponent(0.24),
+                      NSColor.systemPurple.withAlphaComponent(0.14))),
+    ]
+
+    private let cardSize = NSSize(width: 370, height: 205)
+    private var cards: [FeatureCardView] = []
+    /// 从前到后的顺序，存 items 的下标。
+    private var order: [Int] = []
+
+    init(items: [Item]) {
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 9
         translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: 18).isActive = true
-
-        label.font = .systemFont(ofSize: 10.5, weight: .medium)
-        label.alignment = .center
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
+        wantsLayer = true
+        order = Array(items.indices)
+        for index in items.indices {
+            let card = FeatureCardView(item: items[index], index: index, total: items.count)
+            card.onPick = { [weak self] in self?.advance() }
+            addSubview(card)
+            cards.append(card)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func set(text: String, color: NSColor) {
-        label.stringValue = text
-        label.textColor = color
-        layer?.backgroundColor = color.withAlphaComponent(0.12).cgColor
-        invalidateIntrinsicContentSize()
+    override func layout() {
+        super.layout()
+        place(animated: false)
     }
 
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: label.intrinsicContentSize.width + 14, height: 18)
+    /// 点最上面那张：它滑到堆底，下一张接上来，循环翻看。
+    private func advance() {
+        guard order.count > 1 else { return }
+        let front = order.removeFirst()
+        order.append(front)
+        place(animated: true)
+    }
+
+    private func place(animated: Bool) {
+        guard bounds.width > 0 else { return }
+        var frames: [(FeatureCardView, NSRect, CGFloat)] = []
+        for (depth, itemIndex) in order.enumerated() {
+            let card = cards[itemIndex]
+            let origin = CGPoint(
+                x: 8 + CGFloat(depth) * 10,
+                y: 22 + CGFloat(depth) * 10
+            )
+            let rect = NSRect(origin: origin, size: cardSize)
+            // 左右交替一点点角度，看起来像随手摊开的一叠牌。
+            let angle = CGFloat(depth) * (depth % 2 == 0 ? 1.5 : -1.5)
+            frames.append((card, rect, angle))
+        }
+
+        // 先按「从后往前」的顺序重新挂一遍，最后挂上的就是最前面那张。
+        for itemIndex in order.reversed() {
+            addSubview(cards[itemIndex], positioned: .above, relativeTo: nil)
+        }
+
+        if animated {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.3
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                for (card, rect, angle) in frames {
+                    card.animator().frame = rect
+                    card.frameCenterRotation = angle
+                }
+            }
+        } else {
+            for (card, rect, angle) in frames {
+                card.frame = rect
+                card.frameCenterRotation = angle
+            }
+        }
     }
 }
 
-// MARK: - 功能行
+/// 一张功能海报卡：渐变底 + 一个大号符号水印 + 标题和一句说明。
+private final class FeatureCardView: NSView {
+    var onPick: (() -> Void)?
 
-private final class FeatureRow: NSView {
-    init(symbol: String, title: String, detail: String, tag: String?) {
-        super.init(frame: .zero)
+    private let gradient = CAGradientLayer()
+
+    init(item: FeatureDeckView.Item, index: Int, total: Int) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 370, height: 205))
         wantsLayer = true
-        layer?.cornerRadius = 14
+        layer?.cornerRadius = 20
         layer?.cornerCurve = .continuous
-        layer?.backgroundColor = TourTheme.cardFill.cgColor
+        layer?.masksToBounds = true
         layer?.borderWidth = 1
-        layer?.borderColor = TourTheme.cardStroke.cgColor
-        translatesAutoresizingMaskIntoConstraints = false
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.55).cgColor
+        layer?.backgroundColor = NSColor.white.cgColor
 
-        let iconTile = IconTile(symbol: symbol, muted: tag != nil)
-        let titleLabel = NSTextField(labelWithString: title)
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        titleLabel.textColor = tag == nil ? .labelColor : .secondaryLabelColor
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        gradient.frame = bounds
+        gradient.colors = [item.colors.0.cgColor, item.colors.1.cgColor]
+        gradient.startPoint = CGPoint(x: 0, y: 0)
+        gradient.endPoint = CGPoint(x: 1, y: 1)
+        gradient.cornerRadius = 20
+        layer?.insertSublayer(gradient, at: 0)
 
-        let detailLabel = NSTextField(labelWithString: detail)
-        detailLabel.font = .systemFont(ofSize: 11.5)
-        detailLabel.textColor = .secondaryLabelColor
-        detailLabel.lineBreakMode = .byTruncatingTail
-        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+        let indexLabel = NSTextField(labelWithString: String(format: "%02d / %02d", index + 1, total))
+        indexLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        indexLabel.textColor = .secondaryLabelColor
 
-        addSubview(iconTile)
-        addSubview(titleLabel)
-        addSubview(detailLabel)
+        // 简约功能图标：白底圆角小块 + 一枚符号，和标题同一行。
+        let iconTile = NSView()
+        iconTile.wantsLayer = true
+        iconTile.layer?.cornerRadius = 11
+        iconTile.layer?.cornerCurve = .continuous
+        iconTile.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.72).cgColor
+        iconTile.layer?.borderWidth = 1
+        iconTile.layer?.borderColor = NSColor.white.withAlphaComponent(0.85).cgColor
 
-        var trailingAnchorForTitle = trailingAnchor
-        var offset: CGFloat = -14
-        if let tag {
-            let badge = StatusBadge()
-            badge.set(text: tag, color: .secondaryLabelColor)
-            badge.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(badge)
-            NSLayoutConstraint.activate([
-                badge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-                badge.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-            ])
-            trailingAnchorForTitle = badge.leadingAnchor
-            offset = -8
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: item.symbol, accessibilityDescription: item.title)
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 18, weight: .medium)
+        icon.contentTintColor = NSColor.labelColor.withAlphaComponent(0.72)
+        icon.imageScaling = .scaleProportionallyDown
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        iconTile.addSubview(icon)
+
+        let titleLabel = NSTextField(labelWithString: item.title)
+        titleLabel.font = .systemFont(ofSize: 16.5, weight: .semibold)
+        titleLabel.textColor = .labelColor
+
+        let blurbLabel = NSTextField(wrappingLabelWithString: item.blurb)
+        blurbLabel.font = .systemFont(ofSize: 11.5)
+        blurbLabel.textColor = .secondaryLabelColor
+
+        // 右下角一枚很淡的大符号，充当海报底纹。
+        let watermark = NSImageView()
+        watermark.image = NSImage(systemSymbolName: item.symbol, accessibilityDescription: nil)
+        watermark.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 46, weight: .regular)
+        watermark.contentTintColor = NSColor.labelColor.withAlphaComponent(0.12)
+        watermark.imageScaling = .scaleProportionallyDown
+
+        [indexLabel, iconTile, titleLabel, blurbLabel, watermark].forEach {
+            $0.translatesAutoresizingMaskIntoConstraints = false
+            addSubview($0)
         }
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 54),
+            indexLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 22),
+            indexLabel.topAnchor.constraint(equalTo: topAnchor, constant: 18),
 
-            iconTile.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            iconTile.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconTile.leadingAnchor.constraint(equalTo: indexLabel.leadingAnchor),
+            iconTile.topAnchor.constraint(equalTo: indexLabel.bottomAnchor, constant: 10),
+            iconTile.widthAnchor.constraint(equalToConstant: 40),
+            iconTile.heightAnchor.constraint(equalToConstant: 40),
 
-            titleLabel.leadingAnchor.constraint(equalTo: iconTile.trailingAnchor, constant: 11),
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchorForTitle, constant: offset),
+            icon.centerXAnchor.constraint(equalTo: iconTile.centerXAnchor),
+            icon.centerYAnchor.constraint(equalTo: iconTile.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 24),
+            icon.heightAnchor.constraint(equalToConstant: 24),
 
-            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            detailLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
-            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            titleLabel.leadingAnchor.constraint(equalTo: iconTile.trailingAnchor, constant: 10),
+            titleLabel.centerYAnchor.constraint(equalTo: iconTile.centerYAnchor),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: watermark.leadingAnchor, constant: -8),
+
+            blurbLabel.leadingAnchor.constraint(equalTo: indexLabel.leadingAnchor),
+            blurbLabel.topAnchor.constraint(equalTo: iconTile.bottomAnchor, constant: 12),
+            blurbLabel.widthAnchor.constraint(equalToConstant: 236),
+
+            watermark.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            watermark.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14),
+            watermark.widthAnchor.constraint(equalToConstant: 66),
+            watermark.heightAnchor.constraint(equalToConstant: 66),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func mouseDown(with event: NSEvent) {
+        onPick?()
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
 }
 
 // MARK: - 权限行

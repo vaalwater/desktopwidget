@@ -1109,6 +1109,15 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     @objc private func showGeneralMenu(_ sender: NSButton) {
         let menu = NSMenu()
 
+        let nameItem = NSMenuItem(
+            title: "更改设备名称…（\(OnboardingWindowController.savedNickname())）",
+            action: #selector(changeDeviceName),
+            keyEquivalent: ""
+        )
+        nameItem.target = self
+        menu.addItem(nameItem)
+        menu.addItem(.separator())
+
         let codeItem = NSMenuItem(title: "本机连接口令：\(localCode)", action: nil, keyEquivalent: "")
         codeItem.isEnabled = false
         menu.addItem(codeItem)
@@ -1212,6 +1221,31 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         guard let shell = shellProvider() else { return }
         _ = da_transfer_refresh_code(shell)
         refresh()
+    }
+
+    /// 通用设置里的「更改设备名称」：与引导页共用昵称口径，并立即同步给互传服务。
+    @objc private func changeDeviceName() {
+        let alert = NSAlert()
+        alert.messageText = "更改设备名称"
+        alert.informativeText = "局域网里的其他设备会看到这个名字，最多 24 个字。"
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = OnboardingWindowController.savedNickname()
+        alert.accessoryView = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let name = OnboardingWindowController.normalizedNickname(field.stringValue)
+        UserDefaults.standard.set(name, forKey: OnboardingWindowController.nicknameKey)
+        guard let shell = shellProvider() else {
+            alertSheet("设备名已保存，但互传服务未就绪，下次启动后生效。")
+            refresh(force: true)
+            return
+        }
+        let ok = name.withCString { da_transfer_set_name(shell, $0) } == 0
+        if !ok { alertSheet("设备名已保存，但广播失败，下次启动互传服务后生效。") }
+        _ = da_transfer_announce(shell)
+        refresh(force: true)
     }
 
     @objc private func promptPeerCode() {

@@ -426,7 +426,6 @@ final class PetController: NSObject, NSMenuDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: "让它回家", action: #selector(menuGoHome), keyEquivalent: "").target = self
         menu.addItem(withTitle: "藏起来 1 小时", action: #selector(menuHide), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "换一只", action: #selector(menuNextKind), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "关闭小动物", action: #selector(menuDisable), keyEquivalent: "").target = self
         NSMenu.popUpContextMenu(menu, with: event, for: content)
@@ -441,11 +440,6 @@ final class PetController: NSObject, NSMenuDelegate {
         guard let shell = shellProvider() else { return }
         da_pet_hide(shell)
         panel?.orderOut(nil)
-    }
-
-    @objc private func menuNextKind() {
-        guard let shell = shellProvider() else { return }
-        da_pet_cycle_kind(shell)
     }
 
     @objc private func menuDisable() {
@@ -541,9 +535,6 @@ final class PetController: NSObject, NSMenuDelegate {
         let hide = NSMenuItem(title: "藏起来 1 小时", action: #selector(menuHide), keyEquivalent: "")
         hide.target = self
         submenu.addItem(hide)
-        let next = NSMenuItem(title: "换一只", action: #selector(menuNextKind), keyEquivalent: "")
-        next.target = self
-        submenu.addItem(next)
         submenu.addItem(.separator())
         let toggle = NSMenuItem(
             title: enabled ? "关闭小动物" : "打开小动物",
