@@ -53,7 +53,7 @@ struct SeatRing<Center: View>: View {
     var body: some View {
         GeometryReader { geo in
             let size = min(geo.size.width, geo.size.height)
-            let r = min(max(size * 0.34, 118), 168)
+            let r = min(max(size * 0.34, 76), 168)
             let dot: CGFloat = size > 380 ? 74 : 62
 
             ZStack {
@@ -453,6 +453,23 @@ struct GameRoomView: View {
 
                 content
                     .padding(.horizontal, 18)
+                    .overlay(alignment: .top) {
+                        if let notice = game.notice {
+                            Text(notice)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color(hex: 0x8C3A3A), in: Capsule())
+                                .padding(.top, 4)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                                .task(id: notice) {
+                                    try? await Task.sleep(nanoseconds: 2_400_000_000)
+                                    game.clearNotice()
+                                }
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.18), value: game.notice)
             }
             .navigationTitle(navTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -1338,6 +1355,7 @@ struct GameRoomView: View {
     @State private var ddzFlying = false
     @State private var ddzFlash: Set<Int> = []
     @State private var ddzBalanceNew = false
+    @State private var ddzHintMiss = false
     @State private var wildPick: ShedCard?
 
     private func unoColor(_ name: String) -> Color {
@@ -1685,28 +1703,30 @@ struct GameRoomView: View {
         }
 
         return GeometryReader { geo in
-            // 横屏：牌桌摆左边，手牌和按钮摆右边，牌面能开得更大。
+            // 横屏：牌桌在上面，手牌铺满底部整屏宽度，按钮竖排在右侧。
             let wide = geo.size.width > geo.size.height
             Group {
                 if wide {
-                    HStack(spacing: 6) {
+                    VStack(spacing: 4) {
+                        ddzTopBar(d, wide: true) { toggleLandscape(false) }
+                        if d.over { ddzBanner(d) }
                         ddzRing(d, dots: dots, moves: moves)
-                            .frame(width: geo.size.width * 0.42)
-                        VStack(spacing: 6) {
-                            ddzTopBar(d, wide: true) { toggleLandscape(false) }
-                            if d.over { ddzBanner(d) }
-                            Spacer(minLength: 0)
-                            if d.over { ddzResult(d) } else { ddzHand(d) }
+                            .frame(maxHeight: .infinity)
+                        if d.over {
+                            ddzResult(d)
+                        } else {
+                            // 横屏把手牌铺满整屏宽度，牌能开大一档。
+                            ddzHand(d, wide: true)
                         }
-                        .frame(maxWidth: .infinity)
                     }
+                    .padding(.horizontal, 2)
                 } else {
                     VStack(spacing: 8) {
                         ddzTopBar(d, wide: false) { toggleLandscape(true) }
                         if d.over { ddzBanner(d) }
                         ddzRing(d, dots: dots, moves: moves)
                             .frame(maxHeight: .infinity)
-                        if d.over { ddzResult(d) } else { ddzHand(d) }
+                        if d.over { ddzResult(d) } else { ddzHand(d, wide: false) }
                     }
                 }
             }
@@ -1884,85 +1904,173 @@ struct GameRoomView: View {
     }
 
     /// 自己的手牌：可多选，选中的抬起来。
-    private func ddzHand(_ d: DdzView) -> some View {
-        VStack(spacing: 8) {
-            // 17~20 张一屏放不下，按真实牌桌那样叠着排：
-            // 每张只露左侧一条，选中的抬起来盖住右边。
-            GeometryReader { geo in
-                let cards = d.ddzSortedHand
-                let width = max(geo.size.width - 24, 120)
-                let step = cards.count > 1
-                    ? max(16, min(52, (width - 52) / CGFloat(cards.count - 1)))
-                    : 52
-                ZStack(alignment: .topLeading) {
-                    ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
-                        let picked = ddzPicked.contains(card.id)
-                        Button {
-                            guard d.myTurn, d.playing else { return }
-                            if picked {
-                                ddzPicked.remove(card.id)
-                            } else {
-                                ddzPicked.insert(card.id)
-                            }
-                        } label: {
-                            ddzCardFace(card, picked: picked, dim: false)
-                        }
-                        .buttonStyle(.plain)
-                        .offset(x: CGFloat(index) * step + 12, y: picked ? 0 : 10)
-                        .zIndex(picked ? 100 : Double(index))
-                    }
+    private func ddzHand(_ d: DdzView, wide: Bool) -> some View {
+        Group {
+            if wide {
+                HStack(alignment: .bottom, spacing: 6) {
+                    ddzHandStrip(d, wide: true)
+                    ddzHandButtons(d, wide: true)
+                        .frame(width: 94)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                VStack(spacing: 8) {
+                    ddzHandStrip(d, wide: false)
+                    ddzHandButtons(d, wide: false)
+                }
             }
-            .frame(height: 102)
+        }
+        .onChange(of: ddzHintMiss) { _, miss in
+            guard miss else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                ddzHintMiss = false
+            }
+        }
+    }
 
-            HStack(spacing: 10) {
-                if !d.myTurn {
-                    Text("等 \(ddzName(d.turn)) \(d.bidding ? "叫分" : "出牌")…")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.5))
-                        .frame(maxWidth: .infinity)
-                } else if d.bidding {
-                    let top = d.bids.max() ?? 0
+    /// 手牌条：17~20 张叠着排，每张只露左侧一条，选中的抬起来盖住右边。
+    private func ddzHandStrip(_ d: DdzView, wide: Bool) -> some View {
+        GeometryReader { geo in
+            let cards = d.ddzSortedHand
+            let cardW: CGFloat = wide ? 64 : 52
+            let width = max(geo.size.width - 16, 120)
+            let step = cards.count > 1
+                ? max(15, min(cardW, (width - cardW) / CGFloat(cards.count - 1)))
+                : cardW
+            ZStack(alignment: .topLeading) {
+                ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
+                    let picked = ddzPicked.contains(card.id)
                     Button {
-                        game.bidDdz(0)
+                        guard d.myTurn, d.playing else { return }
+                        if picked {
+                            ddzPicked.remove(card.id)
+                        } else {
+                            ddzPicked.insert(card.id)
+                        }
                     } label: {
-                        ddzActionLabel("不叫", tint: Color(hex: 0x7C8AA0))
+                        ddzCardFace(card, picked: picked, dim: false, big: wide)
                     }
                     .buttonStyle(.plain)
-                    ForEach(1...3, id: \.self) { score in
-                        if score > top {
-                            Button {
-                                game.bidDdz(score)
-                            } label: {
-                                ddzActionLabel("\(score) 分", tint: Color(hex: 0x3DDC97))
-                            }
-                            .buttonStyle(.plain)
-                        }
+                    .offset(x: CGFloat(index) * step + 8, y: picked ? 0 : 10)
+                    .zIndex(picked ? 100 : Double(index))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(height: wide ? 118 : 102)
+    }
+
+    private func ddzHandButtons(_ d: DdzView, wide: Bool) -> some View {
+        let pickedCards = d.hand.filter { ddzPicked.contains($0.id) }
+        let group = DdzRules.classify(pickedCards)
+        let blocked = DdzRules.blocked(group, by: d.last)
+        let top = d.bids.max() ?? 0
+
+        return VStack(spacing: 5) {
+            if !d.myTurn {
+                Text("等 \(ddzName(d.turn)) \(d.bidding ? "叫分" : "出牌")…")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .frame(maxWidth: .infinity)
+            } else if d.bidding {
+                if wide {
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)],
+                        spacing: 4
+                    ) {
+                        ddzBidButtons(d, top: top)
                     }
                 } else {
-                    if d.last != nil {
-                        Button {
-                            game.passDdz()
-                            ddzPicked = []
-                        } label: {
-                            ddzActionLabel("不要", tint: Color(hex: 0x7C8AA0))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Button {
-                        game.playDdz(Array(ddzPicked))
-                        ddzPicked = []
-                    } label: {
-                        ddzActionLabel(ddzPicked.isEmpty ? "选牌" : "出 \(ddzPicked.count) 张",
-                                       tint: Color(hex: 0x3DDC97), enabled: !ddzPicked.isEmpty)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(ddzPicked.isEmpty)
+                    HStack(spacing: 10) { ddzBidButtons(d, top: top) }
+                }
+            } else {
+                if wide {
+                    VStack(spacing: 4) { ddzPlayButtons(d, blocked: blocked) }
+                } else {
+                    HStack(spacing: 10) { ddzPlayButtons(d, blocked: blocked) }
                 }
             }
-            .padding(.horizontal, 8)
+
+            if ddzHintMiss {
+                Text("没有能压过的牌")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(hex: 0xFF8A8A))
+            }
+            if d.myTurn, d.playing, !ddzPicked.isEmpty {
+                Text(ddzSelectionNote(d))
+                    .font(.system(size: wide ? 10 : 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .lineLimit(1)
+            }
         }
+        .padding(.horizontal, wide ? 0 : 8)
+    }
+
+    @ViewBuilder
+    private func ddzBidButtons(_ d: DdzView, top: Int) -> some View {
+        Button {
+            game.bidDdz(0)
+        } label: {
+            ddzActionLabel("不叫", tint: Color(hex: 0x7C8AA0))
+        }
+        .buttonStyle(.plain)
+        ForEach(1...3, id: \.self) { score in
+            if score > top {
+                Button {
+                    game.bidDdz(score)
+                } label: {
+                    ddzActionLabel("\(score) 分", tint: Color(hex: 0x3DDC97))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func ddzPlayButtons(_ d: DdzView, blocked: String?) -> some View {
+        if d.last != nil {
+            Button {
+                game.passDdz()
+                ddzPicked = []
+            } label: {
+                ddzActionLabel("不要", tint: Color(hex: 0x7C8AA0))
+            }
+            .buttonStyle(.plain)
+        }
+        if ddzPicked.isEmpty || blocked == nil {
+            Button {
+                game.playDdz(Array(ddzPicked))
+                ddzPicked = []
+            } label: {
+                ddzActionLabel(ddzPicked.isEmpty ? "选牌" : "出 \(ddzPicked.count) 张",
+                               tint: Color(hex: 0x3DDC97), enabled: !ddzPicked.isEmpty)
+            }
+            .buttonStyle(.plain)
+            .disabled(ddzPicked.isEmpty)
+        } else {
+            ddzActionLabel(blocked!, tint: Color(hex: 0x3DDC97), enabled: false)
+        }
+        Button {
+            if let ids = DdzRules.hint(hand: d.hand, last: d.last) {
+                ddzPicked = Set(ids)
+            } else {
+                ddzPicked = []
+                ddzHintMiss = true
+            }
+        } label: {
+            ddzActionLabel("提示", tint: Color(hex: 0x58A6FF))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func ddzSelectionNote(_ d: DdzView) -> String {
+        let picked = d.hand.filter { ddzPicked.contains($0.id) }
+        guard let group = DdzRules.classify(picked) else {
+            return "\(picked.count) 张 · 交给房主判定"
+        }
+        if let blocked = DdzRules.blocked(group, by: d.last) {
+            return "\(DdzRules.patternName(group.pattern)) · \(blocked)"
+        }
+        return DdzRules.patternName(group.pattern)
     }
 
     private func ddzActionLabel(_ title: String, tint: Color, enabled: Bool = true) -> some View {
@@ -1974,19 +2082,20 @@ struct GameRoomView: View {
             .background(enabled ? tint : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func ddzCardFace(_ card: DdzCard, picked: Bool, dim: Bool) -> some View {
+    private func ddzCardFace(_ card: DdzCard, picked: Bool, dim: Bool, big: Bool = false) -> some View {
         let red = card.suit == "heart" || card.suit == "diamond" || card.rank == 17
         // 叠牌只露左侧一条，所以点数花色全挤在左上角。
         return ZStack(alignment: .topLeading) {
             VStack(alignment: .leading, spacing: 0) {
                 Text(card.label)
-                    .font(.system(size: card.rank > 15 ? 13 : 16, weight: .heavy, design: .rounded))
+                    .font(.system(size: big ? (card.rank > 15 ? 15 : 19) : (card.rank > 15 ? 13 : 16),
+                                  weight: .heavy, design: .rounded))
                 if card.suit == "joker" {
                     Text(card.rank == 17 ? "JOKER" : "joker")
-                        .font(.system(size: 6, weight: .semibold))
+                        .font(.system(size: big ? 7 : 6, weight: .semibold))
                 } else {
                     Text(ddzSuitGlyph(card.suit))
-                        .font(.system(size: 15))
+                        .font(.system(size: big ? 18 : 15))
                 }
             }
             .padding(.leading, 4)
@@ -1994,7 +2103,7 @@ struct GameRoomView: View {
 
             if card.suit == "joker" {
                 Image(systemName: "theatermasks.fill")
-                    .font(.system(size: 24))
+                    .font(.system(size: big ? 30 : 24))
                     .foregroundStyle(
                         card.rank == 17
                             ? AnyShapeStyle(LinearGradient(
@@ -2009,7 +2118,7 @@ struct GameRoomView: View {
             }
         }
         .foregroundStyle(red ? Color(hex: 0xD6403C) : Color(hex: 0x1B1D22))
-        .frame(width: 52, height: 76, alignment: .topLeading)
+        .frame(width: big ? 64 : 52, height: big ? 94 : 76, alignment: .topLeading)
         .background(Color(hex: 0xF4F1E8), in: RoundedRectangle(cornerRadius: 7))
         .overlay(
             RoundedRectangle(cornerRadius: 7)
@@ -2349,5 +2458,155 @@ extension Color {
             blue: Double(hex & 0xFF) / 255,
             opacity: 1
         )
+    }
+}
+
+// MARK: - 斗地主牌型（仅用于选中反馈与提示）
+
+/// 内核那边有权威判定，这里只负责两件事：选中时立刻告诉玩家能不能出，
+/// 以及「提示」挑一手能压的牌。判不出来就当没意见，照常发出去由房主裁定。
+enum DdzRules {
+    struct Group: Equatable {
+        var pattern: String
+        var key: Int
+        var len: Int
+    }
+
+    static func patternName(_ key: String) -> String {
+        switch key {
+        case "single": return "单张"
+        case "pair": return "对子"
+        case "triple": return "三张"
+        case "triple_one": return "三带一"
+        case "triple_two": return "三带二"
+        case "straight": return "顺子"
+        case "pairs_run": return "连对"
+        case "plane": return "飞机"
+        case "bomb": return "炸弹"
+        case "rocket": return "王炸"
+        default: return key
+        }
+    }
+
+    static func classify(_ cards: [DdzCard]) -> Group? {
+        let n = cards.count
+        guard n > 0 else { return nil }
+        var count: [Int: Int] = [:]
+        for c in cards { count[c.rank, default: 0] += 1 }
+        let ranks = count.keys.sorted()
+
+        if n == 2, count[16] == 1, count[17] == 1 {
+            return Group(pattern: "rocket", key: 17, len: 2)
+        }
+        if n == 4, ranks.count == 1 {
+            return Group(pattern: "bomb", key: ranks[0], len: 4)
+        }
+        if n == 1 { return Group(pattern: "single", key: ranks[0], len: 1) }
+        if n == 2, ranks.count == 1 { return Group(pattern: "pair", key: ranks[0], len: 2) }
+        if n == 3, ranks.count == 1 { return Group(pattern: "triple", key: ranks[0], len: 3) }
+
+        if let trio = ranks.first(where: { count[$0] == 3 }) {
+            if n == 4, count.values.sorted() == [1, 3] {
+                return Group(pattern: "triple_one", key: trio, len: 4)
+            }
+            if n == 5, count.values.sorted() == [2, 3] {
+                return Group(pattern: "triple_two", key: trio, len: 5)
+            }
+        }
+
+        // 顺子：五张起、全是单张、连续、不含 2 和王。
+        if n >= 5, ranks.count == n, ranks.last! < 15, isRun(ranks) {
+            return Group(pattern: "straight", key: ranks.last!, len: n)
+        }
+        // 连对：三对起、都成对、连续、不含 2 和王。
+        if n >= 6, n % 2 == 0, count.values.allSatisfy({ $0 == 2 }),
+           ranks.last! < 15, isRun(ranks) {
+            return Group(pattern: "pairs_run", key: ranks.last!, len: n)
+        }
+        return nil
+    }
+
+    private static func isRun(_ ranks: [Int]) -> Bool {
+        guard ranks.count > 1 else { return false }
+        for i in 1..<ranks.count where ranks[i] != ranks[i - 1] + 1 {
+            return false
+        }
+        return true
+    }
+
+    /// 判得出来且明确压不过时给一句原因；返回 nil 表示可以出。
+    static func blocked(_ mine: Group?, by last: DdzPlay?) -> String? {
+        guard let mine, let last else { return nil }
+        let lastLen = last.cards.count
+        if mine.pattern == "rocket" { return nil }
+        if last.pattern == "bomb" {
+            if mine.pattern == "bomb", mine.len == lastLen, mine.key > last.key { return nil }
+            return "压不过炸弹"
+        }
+        if mine.pattern == "bomb" { return nil }
+        if mine.pattern != last.pattern || mine.len != lastLen { return "牌型不对" }
+        if mine.key <= last.key { return "点数不够大" }
+        return nil
+    }
+
+    /// 挑一手能出的牌：跟牌找同型最小能压的，压不过再炸弹、王炸；领出给最小单张。
+    static func hint(hand: [DdzCard], last: DdzPlay?) -> [String]? {
+        var byRank: [Int: [DdzCard]] = [:]
+        for c in hand { byRank[c.rank, default: []].append(c) }
+        let ranks = byRank.keys.sorted()
+
+        func take(_ rank: Int, _ n: Int) -> [String]? {
+            guard let list = byRank[rank], list.count >= n else { return nil }
+            return list.prefix(n).map { $0.id }
+        }
+
+        guard let last else {
+            guard let low = ranks.first else { return nil }
+            return take(low, 1)
+        }
+
+        let pattern = last.pattern
+        switch pattern {
+        case "single", "pair", "triple":
+            let n = pattern == "single" ? 1 : (pattern == "pair" ? 2 : 3)
+            if let r = ranks.first(where: { $0 > last.key && (byRank[$0]?.count ?? 0) >= n }),
+               let ids = take(r, n) {
+                return ids
+            }
+        case "triple_one":
+            if let r = ranks.first(where: { $0 > last.key && (byRank[$0]?.count ?? 0) >= 3 }),
+               let trio = take(r, 3),
+               let kick = ranks.first(where: { $0 != r && (byRank[$0]?.count ?? 0) >= 1 }),
+               let one = take(kick, 1) {
+                return trio + one
+            }
+        case "triple_two":
+            if let r = ranks.first(where: { $0 > last.key && (byRank[$0]?.count ?? 0) >= 3 }),
+               let trio = take(r, 3),
+               let pair = ranks.first(where: { $0 != r && (byRank[$0]?.count ?? 0) >= 2 }),
+               let two = take(pair, 2) {
+                return trio + two
+            }
+        case "bomb":
+            if let r = ranks.first(where: { $0 > last.key && (byRank[$0]?.count ?? 0) == 4 }),
+               let ids = take(r, 4) {
+                return ids
+            }
+        case "straight", "pairs_run":
+            break
+        default:
+            break
+        }
+
+        // 炸弹（对手不是炸弹时随便一个；是炸弹时要更大的，上面试过了）
+        if pattern != "bomb",
+           let r = ranks.first(where: { (byRank[$0]?.count ?? 0) == 4 }),
+           let ids = take(r, 4) {
+            return ids
+        }
+        if let small = byRank[16]?.first, let big = byRank[17]?.first {
+            return [small.id, big.id]
+        }
+        return nil
     }
 }

@@ -296,6 +296,8 @@ final class GameStore: ObservableObject {
     @Published private(set) var playing = false
     @Published private(set) var errors: String?
     @Published private(set) var notice: String?
+    /// 已经弹过的那条提示，避免快照轮询把它反复塞回来。
+    private var lastNoticeSeen: String?
     @Published private(set) var connected = false
     @Published private(set) var joining = false
     /// 上次连成功的房主地址，进房页给个「上次的房间」快捷入口。
@@ -348,7 +350,12 @@ final class GameStore: ObservableObject {
         // 正常情况房间表里已经有这款：一次投递就够，别再主线程重解析配置。
         _ = id.withCString { da_game_host_select_game(host, $0) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self, self.game?.id != id else { return }
+            guard let self else { return }
+            if self.game?.id == id {
+                // 成了就记下来，下次开房直接用它。
+                UserDefaults.standard.set(id, forKey: GameStore.lastGameKey)
+                return
+            }
             // 房间是"拉配置之前"建的：玩法表还是旧的，重灌一次再试。
             _ = da_game_host_load_games(host)
             _ = id.withCString { da_game_host_select_game(host, $0) }
@@ -424,6 +431,20 @@ final class GameStore: ObservableObject {
         notice = nil
         startTimer()
         refreshHost()
+        restoreLastGame()
+    }
+
+    static let lastGameKey = "lastPlaycardId"
+
+    /// 开房后把上次玩的那款接上，省得每局都要重选一次。
+    private func restoreLastGame() {
+        guard isHost else { return }
+        let id = UserDefaults.standard.string(forKey: GameStore.lastGameKey) ?? ""
+        guard !id.isEmpty else { return }
+        // 房间是刚建的，玩法表还是开房那一刻的：先按当前配置目录重灌一次。
+        loadGames(force: true)
+        guard games.contains(where: { $0.id == id }) else { return }
+        selectGame(id)
     }
 
     /// 只填房间码：按候选地址（同网段的在线设备）挨个试，谁认这个码就是房主。
@@ -674,8 +695,15 @@ final class GameStore: ObservableObject {
             leave()
             return
         }
+        // 同一条提示只弹一次：快照每 300ms 都会带回来，不去重就会一直显示。
         if let notice = snapshot["notice"] as? String {
-            self.notice = notice
+            if notice != lastNoticeSeen {
+                lastNoticeSeen = notice
+                self.notice = notice
+            }
+        } else {
+            lastNoticeSeen = nil
+            self.notice = nil
         }
         if let reseat = snapshot["reseat"] as? Bool, reseat, let s = snapshot["seat"] as? Int {
             mySeat = s

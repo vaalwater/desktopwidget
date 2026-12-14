@@ -1052,6 +1052,17 @@ impl Room {
 
     /// 统一入口：准备 / 开始 / 游戏动作。网络层只转发这一层。
     pub fn command(&mut self, seat: u8, act: Value, now: i64) -> Result<(), String> {
+        let r = self.command_inner(seat, act, now);
+        // 被拒的动作要能被看到：出牌不合法、还没轮到你，光在日志里没人知道。
+        // 动作一旦成功就把它清掉，否则每轮快照都会把它带回去，界面上一直挂着。
+        match &r {
+            Ok(()) => self.notice = None,
+            Err(e) => self.notice = Some(e.clone()),
+        }
+        r
+    }
+
+    fn command_inner(&mut self, seat: u8, act: Value, now: i64) -> Result<(), String> {
         let kind = act.get("act").and_then(|v| v.as_str()).unwrap_or_default();
         match kind {
             "ready" => {
