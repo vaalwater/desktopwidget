@@ -39,7 +39,11 @@ struct GameSelf: Equatable {
     var seen: Bool
     var voted: Bool
 
-    var isUndercover: Bool { role == "Undercover" || role == "Blank" }
+    /// 内核下发的是小写 `undercover` / `blank`，这里不区分大小写比较。
+    var isUndercover: Bool {
+        let r = role.lowercased()
+        return r == "undercover" || r == "blank"
+    }
 }
 
 struct GamePhaseInfo: Equatable {
@@ -71,6 +75,57 @@ extension GameSeatPublic {
     }
 }
 
+/// UNO 这类"跟色跟数"玩法的一张牌。
+struct ShedCard: Equatable, Identifiable {
+    var id: String
+    var color: String
+    var value: String
+
+    var isWild: Bool { value == "wild" || value == "draw4" }
+
+    /// 牌面显示：数字照抄，功能牌用符号，省得每种牌都配图。
+    var label: String {
+        switch value {
+        case "skip": return "⊘"
+        case "reverse": return "⇄"
+        case "draw2": return "+2"
+        case "draw4": return "+4"
+        case "wild": return "W"
+        default: return value
+        }
+    }
+}
+
+/// 出牌类玩法的桌面视图：自己的手牌全给，别人只给张数。
+struct ShedView: Equatable {
+    var seat: Int
+    var turn: Int
+    var myTurn: Bool
+    var canDraw: Bool
+    var hand: [ShedCard]
+    /// 规则层判定"这张现在能出"的牌 id；客户端只做高亮，不自己判。
+    var legal: Set<String>
+    var top: ShedCard?
+    var suit: String
+    var dir: Int
+    var deck: Int
+    /// 其他座位 → 手上还剩几张。
+    var others: [Int: Int]
+    var outcome: ShedOutcome?
+    var credits: [Int]
+}
+
+struct ShedOutcome: Equatable {
+    var winner: Int
+    var reason: String
+}
+
+/// 一张公开的票：谁投给了谁。
+struct Vote: Equatable {
+    var from: Int
+    var to: Int
+}
+
 struct GameView: Equatable {
     var seat: Int
     var round: Int
@@ -80,6 +135,8 @@ struct GameView: Equatable {
     var alive: [Int]
     var spoken: [Int]
     var tally: [Int: Int]
+    /// 刚揭晓的票，用来在桌面上画箭头；下一轮开始投票时清空。
+    var ballots: [Vote]
     var eliminated: [Int]
     var revealed: [Int: String]
     /// 每个座位的房间分数；空数组表示这一局不计分。
@@ -114,6 +171,7 @@ struct GameInfo: Equatable, Identifiable {
 }
 
 struct GameOutcome: Equatable {
+    /// 内核给的是小写 `undercover` / `civilian`。
     var winner: String
     var pairA: String
     var pairB: String
@@ -122,8 +180,13 @@ struct GameOutcome: Equatable {
     var undercovers: Int
     /// 本局每个座位的分数增减。
     var deltas: [Int: Int]
+    /// 本局底分（0 表示这局不计分）。
+    var stake: Int = 0
+    /// 座位 → 名字，结算行里显示人名而不是座位号。
+    var names: [Int: String] = [:]
 
-    var title: String { winner == "Undercover" ? "卧底获胜" : "平民获胜" }
+    var isUndercoverWin: Bool { winner.lowercased() == "undercover" }
+    var title: String { isUndercoverWin ? "卧底获胜" : "平民获胜" }
 
     /// "我 +40 · 甲 -10 …" 这种一行摘要，只显示有变化的人。
     var deltaLine: String {
@@ -135,7 +198,8 @@ struct GameOutcome: Equatable {
     }
 
     private func seatName(_ seat: Int) -> String {
-        seat == 0 ? "房主" : "座位\(seat)"
+        if seat == 0 { return "房主" }
+        return names[seat] ?? "座位\(seat)"
     }
 }
 
@@ -150,6 +214,8 @@ final class GameStore: ObservableObject {
     @Published private(set) var mode: Mode = .idle
     @Published private(set) var seats: [GameSeat] = []
     @Published private(set) var tableSeats: [GameSeatPublic] = []
+    /// 出牌类玩法的桌面（UNO）；有它的时候界面走另一套布局。
+    @Published private(set) var shed: ShedView?
     @Published private(set) var view: GameView?
     @Published private(set) var outcome: GameOutcome?
     @Published private(set) var code = ""
@@ -171,8 +237,14 @@ final class GameStore: ObservableObject {
     /// 可选玩法列表，进大厅时拉一次。
     @Published private(set) var games: [GameInfo] = []
 
-    /// 房间总分：开局平分给每个座位，散桌清空。默认 -1 = 不计分（开房时没设就没有分数池）。
+    /// 每局底分：输家每人付这么多给赢家。-1 = 不计分。
     @Published private(set) var roomTotal = -1
+    /// 每人初始积分：开局按这个发，之后按底分流动。
+    @Published private(set) var startCredits = 100
+    /// 房间内的积分余额（与座位同下标）；空 = 不计分。
+    @Published private(set) var credits: [Int] = []
+    /// 上一局每个座位的分数增减。卧底和出牌类共用同一份，结算动效都读它。
+    @Published private(set) var lastDeltas: [Int: Int] = [:]
 
     /// 拉一次可选玩法（内置 + 将来从缓存读的那份）。
     func loadGames(force: Bool = false) {
@@ -197,15 +269,43 @@ final class GameStore: ObservableObject {
 
     /// 房主换玩法；局中会被内核拒绝，错误会走 errors 显示出来。
     func selectGame(_ id: String) {
-        guard isHost, let host else { return }
+        guard isHost, let host else {
+            errors = "只有房主能换玩法"
+            return
+        }
+        // 正常情况房间表里已经有这款：一次投递就够，别再主线程重解析配置。
         _ = id.withCString { da_game_host_select_game(host, $0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.game?.id != id else { return }
+            // 房间是"拉配置之前"建的：玩法表还是旧的，重灌一次再试。
+            _ = da_game_host_load_games(host)
+            _ = id.withCString { da_game_host_select_game(host, $0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.game?.id != id else { return }
+                if self.errors == nil {
+                    self.errors = "房间没换成「\(id)」（现在还是 \(self.game?.id ?? "空")）"
+                }
+            }
+        }
     }
 
     /// 开房前或大厅里设置总分；负数 = 这局不计分。开局后按当时的设置锁定分池。
-    func setRoomTotal(_ total: Int) {
-        roomTotal = total < 0 ? -1 : max(0, total)
+    /// 每局底分：输家每人付这么多给赢家，0 或空 = 这局不计分。
+    func setStake(_ stake: Int) {
+        roomTotal = stake <= 0 ? -1 : stake
         if let host {
             da_game_host_set_credits(host, Int64(roomTotal))
+        }
+    }
+
+    /// 兼容旧调用点。
+    func setRoomTotal(_ total: Int) { setStake(total) }
+
+    /// 每人初始积分。
+    func setStartCredits(_ credits: Int) {
+        startCredits = max(0, credits)
+        if let host {
+            da_game_host_set_start_credits(host, Int64(startCredits))
         }
     }
 
@@ -240,9 +340,8 @@ final class GameStore: ObservableObject {
             return
         }
         self.host = host
-        if roomTotal != 0 {
-            da_game_host_set_credits(host, Int64(roomTotal))
-        }
+        da_game_host_set_credits(host, Int64(roomTotal))
+        da_game_host_set_start_credits(host, Int64(startCredits))
         mode = .hosting
         mySeat = 0
         port = da_game_host_port(host)
@@ -419,6 +518,10 @@ final class GameStore: ObservableObject {
     func markSeen() { send(["act": "seen"]) }
     func finishSpeaking() { send(["act": "speak_done"]) }
     func vote(_ target: Int) { send(["act": "vote", "target": target]) }
+    /// 房主点名让某人接着描述（面对面局里有人走神/抢话时用）。
+    func setSpeaker(_ seat: Int) { send(["act": "set_speaker", "target": seat]) }
+    /// 房主替当前发言人收尾。
+    func endSpeaker() { send(["act": "end_speak"]) }
 
     func clearErrors() { errors = nil }
     func clearNotice() { notice = nil }
@@ -506,6 +609,14 @@ final class GameStore: ObservableObject {
             mySeat = s
         }
         if let c = snapshot["code"] as? String { code = c }
+        // 底分与初始积分由房主设，客人只跟着显示。
+        if let st = snapshot["stake"] as? Int { roomTotal = st <= 0 ? -1 : st }
+        if let sc = snapshot["start_credits"] as? Int { startCredits = max(0, sc) }
+        if let raw = snapshot["credits"] as? [Int], !raw.isEmpty { credits = raw }
+        lastDeltas = Dictionary(uniqueKeysWithValues: (snapshot["last_deltas"] as? [[String: Any]] ?? []).compactMap { row in
+            guard let seat = row["seat"] as? Int, let delta = row["delta"] as? Int else { return nil }
+            return (seat, delta)
+        })
         if snapshot["game"] is NSNull {
             game = nil
         } else if let g = snapshot["game"] as? [String: Any], let info = GameInfo(json: g) {
@@ -518,18 +629,29 @@ final class GameStore: ObservableObject {
             if !list.isEmpty { seats = list }
         }
 
-        if let out = snapshot["outcome"] as? [String: Any] {
+        // 出牌类的 outcome 是 {"winner":座位号,...}，别当成卧底那份胜负结果。
+        if let out = snapshot["outcome"] as? [String: Any], out["winner"] is String {
             let pair = out["pair"] as? [String: Any] ?? [:]
+            // 人数优先读内核单列的计数；老版本只有座位数组，退回去数数组。
+            let civ = out["civilian_count"] as? Int
+                ?? (out["civilians"] as? [Int])?.count ?? 0
+            let uc = out["undercover_count"] as? Int
+                ?? (out["undercovers"] as? [Int])?.count ?? 0
             outcome = GameOutcome(
-                winner: out["winner"] as? String ?? "Civilian",
+                winner: out["winner"] as? String ?? "civilian",
                 pairA: pair["a"] as? String ?? "",
                 pairB: pair["b"] as? String ?? "",
                 rounds: out["rounds"] as? Int ?? 0,
-                civilians: out["civilians"] as? Int ?? 0,
-                undercovers: out["undercovers"] as? Int ?? 0,
+                civilians: civ,
+                undercovers: uc,
                 deltas: Dictionary(uniqueKeysWithValues: (snapshot["last_deltas"] as? [[String: Any]] ?? []).compactMap { row in
                     guard let seat = row["seat"] as? Int, let delta = row["delta"] as? Int else { return nil }
                     return (seat, delta)
+                }),
+                stake: snapshot["stake"] as? Int ?? 0,
+                names: Dictionary(uniqueKeysWithValues: ((snapshot["seats"] as? [[String: Any]]) ?? []).compactMap { row in
+                    guard let seat = row["seat"] as? Int, let name = row["name"] as? String else { return nil }
+                    return (seat, name)
                 })
             )
         } else {
@@ -542,6 +664,11 @@ final class GameStore: ObservableObject {
 
     private func apply(viewJSON v: [String: Any]) {
         guard let seat = v["seat"] as? Int else { return }
+        // 出牌类的视图带 `others`（别人只剩几张），和卧底那套不是一种形状。
+        if v["others"] != nil {
+            applyShed(v, seat: seat)
+            return
+        }
         let me = v["self"] as? [String: Any] ?? [:]
         let phaseJSON = v["phase"] as? [String: Any] ?? [:]
         let tableJSON = v["table"] as? [String: Any] ?? [:]
@@ -566,6 +693,10 @@ final class GameStore: ObservableObject {
         if let pairs = tableJSON["tally"] as? [[Int]] {
             for p in pairs where p.count == 2 { tally[p[0]] = p[1] }
         }
+        let ballots: [Vote] = (tableJSON["ballots"] as? [[Any]] ?? []).compactMap { p in
+            guard p.count == 2, let from = p[0] as? Int, let to = p[1] as? Int else { return nil }
+            return Vote(from: from, to: to)
+        }
         var revealed: [Int: String] = [:]
         if let pairs = tableJSON["revealed"] as? [[Any]] {
             for p in pairs where p.count == 2 {
@@ -582,6 +713,7 @@ final class GameStore: ObservableObject {
             alive: tableJSON["alive"] as? [Int] ?? [],
             spoken: tableJSON["spoken"] as? [Int] ?? [],
             tally: tally,
+            ballots: ballots,
             eliminated: tableJSON["eliminated"] as? [Int] ?? [],
             revealed: revealed,
             credits: v["credits"] as? [Int] ?? []
@@ -590,6 +722,58 @@ final class GameStore: ObservableObject {
         mySeat = seat
         playing = true
     }
+
+    private func parseCard(_ any: Any?) -> ShedCard? {
+        guard let d = any as? [String: Any], let id = d["id"] as? String else { return nil }
+        let value: String
+        if let str = d["value"] as? String {
+            value = str
+        } else if let n = d["value"] as? Int {
+            value = String(n)
+        } else {
+            value = ""
+        }
+        return ShedCard(id: id, color: d["color"] as? String ?? "", value: value)
+    }
+
+    private func applyShed(_ v: [String: Any], seat: Int) {
+        let phase = v["phase"] as? [String: Any] ?? [:]
+        let table = v["table"] as? [String: Any] ?? [:]
+        var others: [Int: Int] = [:]
+        for row in v["others"] as? [[String: Any]] ?? [] {
+            if let s = row["seat"] as? Int, let c = row["count"] as? Int { others[s] = c }
+        }
+        var out: ShedOutcome?
+        if let o = v["outcome"] as? [String: Any], let w = o["winner"] as? Int {
+            out = ShedOutcome(winner: w, reason: o["reason"] as? String ?? "")
+        }
+        shed = ShedView(
+            seat: seat,
+            turn: phase["turn"] as? Int ?? 0,
+            myTurn: phase["my_turn"] as? Bool ?? false,
+            canDraw: phase["can_draw"] as? Bool ?? false,
+            hand: (v["hand"] as? [Any] ?? []).compactMap(parseCard),
+            legal: Set((v["legal"] as? [String]) ?? []),
+            top: parseCard(table["top"]),
+            suit: table["suit"] as? String ?? "red",
+            dir: table["dir"] as? Int ?? 1,
+            deck: table["deck"] as? Int ?? 0,
+            others: others,
+            outcome: out,
+            credits: v["credits"] as? [Int] ?? []
+        )
+        mySeat = seat
+        playing = true
+    }
+
+    /// 出一张牌；wild / +4 要带上指定的颜色。
+    func playCard(_ id: String, suit: String? = nil) {
+        var act: [String: Any] = ["act": "play_card", "cards": [id]]
+        if let suit { act["suit"] = suit }
+        send(act)
+    }
+
+    func drawCard() { send(["act": "draw_one"]) }
 
     private func readString(_ body: (UnsafeMutablePointer<CChar>, Int) -> Int32) -> String {
         var buf = [CChar](repeating: 0, count: GameStore.bufSize)

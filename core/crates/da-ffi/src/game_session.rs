@@ -110,6 +110,7 @@ pub extern "C" fn da_game_host_select_game(host: *mut DaGameHost, id: *const c_c
     let Some(id) = (unsafe { str_arg(id) }) else {
         return -1;
     };
+    // 命令是异步投递的，结果走下一帧 snapshot 的 `notice`。
     host.host.select_game(id);
     0
 }
@@ -291,6 +292,14 @@ pub extern "C" fn da_game_host_free(host: *mut DaGameHost) {
 pub extern "C" fn da_game_host_set_credits(host: *mut DaGameHost, total: i64) {
     if let Some(h) = unsafe { host.as_ref() } {
         h.host.set_credits(total);
+    }
+}
+
+/// 每人初始积分：开局按这个发，之后按每局底分流动。大厅阶段设置。
+#[no_mangle]
+pub extern "C" fn da_game_host_set_start_credits(host: *mut DaGameHost, credits: i64) {
+    if let Some(h) = unsafe { host.as_ref() } {
+        h.host.set_start_credits(credits);
     }
 }
 

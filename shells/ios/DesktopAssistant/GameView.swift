@@ -14,9 +14,21 @@ struct SeatDot: Identifiable {
     var tally: Int = 0
     var revealedRole: String?
     var isAuto: Bool = false
+    /// 出牌类玩法里手上还剩几张；nil 表示这个玩法不显示张数。
+    var count: Int?
     /// 房间分数；nil 表示这局不计分。
     var credits: Int?
+    /// 出牌类玩法剩最后一张：座位上挂个蹦跶的 UNO 标。
+    var uno: Bool = false
     var id: Int { seat }
+}
+
+/// 一次积分转移：从输家座位飞到赢家座位。
+struct CreditTransfer: Identifiable, Equatable {
+    var from: Int
+    var to: Int
+    var amount: Int
+    var id: String { "\(from)-\(to)-\(amount)" }
 }
 
 /// 环形桌：自己在正下方，其余按座位号顺时针铺开。房主恒用金色。
@@ -24,6 +36,16 @@ struct SeatRing<Center: View>: View {
     var seats: [SeatDot]
     var mySeat: Int
     var speaking: Int?
+    /// 点座位；房主用它点名发言人，其余场景不传。
+    var onTap: ((SeatDot) -> Void)?
+    /// 刚揭晓的票，画成带箭头的弧线，并顶住头像避免压字。
+    var ballots: [Vote] = []
+    /// 结算时飞的分：金额小牌从输家飘到赢家。
+    var transfers: [CreditTransfer] = []
+    /// 刚更新完余额的座位，积分闪一下。
+    var flashSeats: Set<Int> = []
+    /// 是否公开票数（投票揭晓后、结算页为 true）。
+    var showTally: Bool = false
     @ViewBuilder var center: () -> Center
 
     var body: some View {
@@ -48,8 +70,29 @@ struct SeatRing<Center: View>: View {
                     )
                     .frame(width: size * 0.66, height: size * 0.66)
 
+                if !ballots.isEmpty {
+                    VoteArrows(
+                        ballots: ballots,
+                        seats: seats,
+                        mySeat: mySeat,
+                        center: CGPoint(x: geo.size.width / 2, y: geo.size.height / 2),
+                        radius: r,
+                        dotSize: dot
+                    )
+                    .allowsHitTesting(false)
+                }
+
                 center()
                     .frame(width: size * 0.56)
+
+                // 结算动画：金额小牌从输家座位飘向赢家座位。
+                ForEach(transfers) { t in
+                    if let p1 = seatPoint(t.from, geo: geo, radius: r),
+                       let p2 = seatPoint(t.to, geo: geo, radius: r) {
+                        FlyingCoin(amount: t.amount, from: p1, to: p2)
+                            .allowsHitTesting(false)
+                    }
+                }
 
                 ForEach(Array(seats.enumerated()), id: \.element.id) { _, item in
                     let idx = ((item.seat - mySeat) % max(seats.count, 1) + max(seats.count, 1)) % max(seats.count, 1)
@@ -58,16 +101,161 @@ struct SeatRing<Center: View>: View {
                         dot: item,
                         isSelf: item.seat == mySeat,
                         isSpeaking: speaking == item.seat,
-                        size: dot
+                        size: dot,
+                        flash: flashSeats.contains(item.seat),
+                        showTally: showTally
                     )
                     .position(
                         x: geo.size.width / 2 + r * CGFloat(cos(angle)),
                         y: geo.size.height / 2 + r * CGFloat(sin(angle))
                     )
+                    .onTapGesture { onTap?(item) }
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
+    }
+
+    /// 座位在环形桌里的坐标（与头像摆放公式一致）。
+    private func seatPoint(_ seat: Int, geo: GeometryProxy, radius: CGFloat) -> CGPoint? {
+        guard let item = seats.first(where: { $0.seat == seat }) else { return nil }
+        let n = max(seats.count, 1)
+        let idx = ((item.seat - mySeat) % n + n) % n
+        let angle = (90.0 + 360.0 * Double(idx) / Double(n)) * .pi / 180
+        return CGPoint(
+            x: geo.size.width / 2 + radius * CGFloat(cos(angle)),
+            y: geo.size.height / 2 + radius * CGFloat(sin(angle))
+        )
+    }
+}
+
+/// 飞出去的一笔分：小金色胶囊沿弧线飘到对方座位。
+struct FlyingCoin: View {
+    var amount: Int
+    var from: CGPoint
+    var to: CGPoint
+
+    @State private var p: CGFloat = 0
+    @State private var visible = true
+
+    var body: some View {
+        Text(amount > 0 ? "+\(amount)" : "\(amount)")
+            .font(.system(size: 11, weight: .bold, design: .rounded))
+            .monospacedDigit()
+            .foregroundStyle(Color(hex: 0x0E141B))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Color(hex: 0xE8B34B), in: Capsule())
+            .shadow(color: Color(hex: 0xE8B34B).opacity(0.45), radius: 4)
+            .position(
+                x: from.x + (to.x - from.x) * p,
+                y: from.y + (to.y - from.y) * p - sin(p * .pi) * 22
+            )
+            .opacity(visible ? 1 : 0)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.72)) { p = 1 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.76) {
+                    withAnimation(.easeOut(duration: 0.12)) { visible = false }
+                }
+            }
+    }
+}
+
+/// 桌面上的投票箭头：从投票人弧向被投人，箭头贴着头像外侧。
+struct VoteArrows: View {
+    var ballots: [Vote]
+    var seats: [SeatDot]
+    var mySeat: Int
+    var center: CGPoint
+    var radius: CGFloat
+    var dotSize: CGFloat
+
+    var body: some View {
+        Canvas { ctx, _ in
+            for b in ballots where b.from != b.to {
+                guard let p1 = point(b.from), let p2 = point(b.to) else { continue }
+                let dx = p2.x - p1.x
+                let dy = p2.y - p1.y
+                let len = max((dx * dx + dy * dy).squareRoot(), 1)
+                let ux = dx / len
+                let uy = dy / len
+
+                let start = CGPoint(x: p1.x + ux * dotSize * 0.52, y: p1.y + uy * dotSize * 0.52)
+                let tip = CGPoint(x: p2.x - ux * dotSize * 0.58, y: p2.y - uy * dotSize * 0.58)
+
+                // 往桌心方向弯一下，避免多条线在头像旁糊成一团。
+                let mid = CGPoint(x: (start.x + tip.x) / 2, y: (start.y + tip.y) / 2)
+                let ctrl = CGPoint(
+                    x: mid.x + (center.x - mid.x) * 0.26,
+                    y: mid.y + (center.y - mid.y) * 0.26
+                )
+
+                var path = Path()
+                path.move(to: start)
+                path.addQuadCurve(to: tip, control: ctrl)
+                ctx.stroke(
+                    path,
+                    with: .color(Color(hex: 0xFF8A8A).opacity(0.75)),
+                    style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
+                )
+
+                // 箭头方向取终点切线
+                var tx = tip.x - ctrl.x
+                var ty = tip.y - ctrl.y
+                let tl = max((tx * tx + ty * ty).squareRoot(), 1)
+                tx /= tl
+                ty /= tl
+                let wing: CGFloat = 8
+                let spread = CGFloat(24 * Double.pi / 180)
+                for sign in [CGFloat(1), CGFloat(-1)] {
+                    let c = cos(spread * sign)
+                    let s = sin(spread * sign)
+                    let wx = tip.x - (tx * c - ty * s) * wing
+                    let wy = tip.y - (tx * s + ty * c) * wing
+                    var head = Path()
+                    head.move(to: tip)
+                    head.addLine(to: CGPoint(x: wx, y: wy))
+                    ctx.stroke(
+                        head,
+                        with: .color(Color(hex: 0xFF8A8A).opacity(0.9)),
+                        style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
+                    )
+                }
+            }
+        }
+    }
+
+    private func point(_ seat: Int) -> CGPoint? {
+        guard let item = seats.first(where: { $0.seat == seat }) else { return nil }
+        let n = max(seats.count, 1)
+        let idx = ((item.seat - mySeat) % n + n) % n
+        let angle = (90.0 + 360.0 * Double(idx) / Double(n)) * .pi / 180
+        return CGPoint(
+            x: center.x + radius * CGFloat(cos(angle)),
+            y: center.y + radius * CGFloat(sin(angle))
+        )
+    }
+}
+
+/// 剩最后一张牌时座位上方那枚会呼吸的 UNO 标。
+struct UnoBadge: View {
+    @State private var pulse = false
+
+    var body: some View {
+        Text("UNO!")
+            .font(.system(size: 9, weight: .heavy, design: .rounded))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(Capsule().fill(Color(hex: 0xE15454)))
+            .overlay(Capsule().strokeBorder(.white.opacity(0.4), lineWidth: 1))
+            .scaleEffect(pulse ? 1.10 : 0.94)
+            .shadow(color: Color(hex: 0xE15454).opacity(pulse ? 0.75 : 0.2), radius: pulse ? 9 : 2)
+            .onAppear {
+                withAnimation(.easeInOut(duration: 0.62).repeatForever(autoreverses: true)) {
+                    pulse = true
+                }
+            }
     }
 }
 
@@ -76,8 +264,14 @@ struct SeatBadge: View {
     var isSelf: Bool
     var isSpeaking: Bool
     var size: CGFloat
+    /// 刚结算完余额：数字弹一下。
+    var flash: Bool = false
+    /// 本阶段是否公开票数（投票揭晓后、结算页为 true）。
+    var showTally: Bool = false
 
     private var ringColor: Color {
+        // 正在说话的人统一用红色，比"我是谁/谁是房主"更醒目。
+        if isSpeaking { return Color(hex: 0xFF5C5C) }
         if dot.host { return Color(hex: 0xE8B34B) }
         if isSelf { return Color(hex: 0x58A6FF) }
         return Color(hex: 0x7C8AA0)
@@ -103,24 +297,31 @@ struct SeatBadge: View {
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(.white.opacity(0.32))
                 } else {
-                    Text(initial)
-                        .font(.system(size: 20, weight: .semibold, design: .rounded))
-                        .foregroundStyle(ringColor)
+                    Text(avatar)
+                        .font(.system(size: 26))
                 }
-                if dot.tally > 0 {
+                if showsTally {
                     Text("\(dot.tally)")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .monospacedDigit()
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color(hex: 0xFF5C5C), in: Capsule())
-                        .offset(x: size * 0.32, y: -size * 0.30)
+                        .frame(minWidth: 20, minHeight: 20)
+                        .background(
+                            Circle().fill(dot.tally > 0 ? Color(hex: 0xFF5C5C) : Color(hex: 0x3A4757))
+                        )
+                        .overlay(Circle().strokeBorder(Color(hex: 0x0E141B), lineWidth: 1.5))
+                        .offset(x: size * 0.34, y: size * 0.28)
                 }
                 if dot.isAuto {
                     Image(systemName: "clock.badge.exclamationmark")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(Color(hex: 0xB98CFF))
                         .offset(x: -size * 0.32, y: -size * 0.30)
+                }
+                if dot.uno && dot.alive {
+                    UnoBadge()
+                        .offset(y: -size * 0.56)
+                        .allowsHitTesting(false)
                 }
             }
             .frame(width: size, height: size)
@@ -136,25 +337,48 @@ struct SeatBadge: View {
                 .lineLimit(1)
                 .frame(maxWidth: size + 26)
 
+            if let count = dot.count {
+                Text("🂠 \(count)")
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+
             if let credits = dot.credits {
                 Text("\(credits)")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(Color(hex: 0xE8B34B))
+                    .font(.system(size: flash ? 15 : 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(flash ? Color.white : Color(hex: 0xE8B34B))
                     .monospacedDigit()
+                    .padding(.horizontal, flash ? 6 : 0)
+                    .background(
+                        Capsule().fill(flash ? Color(hex: 0xE8B34B).opacity(0.85) : .clear)
+                    )
+                    .scaleEffect(flash ? 1.12 : 1)
+                    .animation(.spring(response: 0.28, dampingFraction: 0.55), value: flash)
             }
         }
         .opacity(dot.online ? 1 : 0.55)
     }
 
-    private var initial: String {
-        String(dot.name.prefix(1))
+    /// 有没有公开的票：由上层通过 `dot.tally` 之外的信息决定，
+    /// 这里用 `showTally` 这个显式开关，避免常态显示一排 0。
+    private var showsTally: Bool { showTally }
+
+    /// 按座位取头像：座位唯一，所以一桌人不会撞脸，各端看到的同一个人也一致。
+    private var avatar: String {
+        let pool = ["🦊", "🐼", "🐨", "🐯", "🦁", "🐸", "🐙", "🦉", "🐷", "🐵", "🐰", "🐻"]
+        return pool[dot.seat % pool.count]
     }
 
     private var label: String {
         var parts: [String] = []
         if dot.host { parts.append("房主") }
         if isSelf { parts.append("我") }
-        if dot.revealedRole == "Undercover" { parts.append("卧底") }
+        switch dot.revealedRole?.lowercased() {
+        case "undercover": parts.append("卧底")
+        case "blank": parts.append("白板")
+        default: break
+        }
         if !parts.isEmpty { return dot.name + "·" + parts.joined(separator: "/") }
         return dot.name
     }
@@ -182,7 +406,16 @@ struct GameRoomView: View {
     @State private var manualAddress = ""
     @State private var showManual = false
     @State private var pickedSeat: SeatDot?
+    /// 房主点名：点了谁的头像。
+    @State private var pickedSpeaker: SeatDot?
     @State private var showQuit = false
+    /// 两个数字输入框各自一个焦点，共用 Bool 会让键盘在两者间切换时收不起来。
+    private enum CreditField: Hashable { case purse, stake }
+    @FocusState private var creditFocus: CreditField?
+    /// 结算动画：余额是否已切到新值、小费牌在飞、哪些座位在闪。
+    @State private var settleBalanceNew = false
+    @State private var settleFlying = false
+    @State private var settleFlash: Set<Int> = []
 
     private var anim: Animation? {
         PowerMode.saverActive ? nil : .easeInOut(duration: 0.22)
@@ -198,12 +431,29 @@ struct GameRoomView: View {
                 )
                 .ignoresSafeArea()
 
+                // 键盘弹出时垫一层透明感应区：点任何空白处都能收键盘，
+                // 而输入框、按钮仍先拿到自己的点击。
+                if creditFocus != nil {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { creditFocus = nil }
+                }
+
                 content
                     .padding(.horizontal, 18)
             }
             .navigationTitle(navTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Button("上一个") { creditFocus = .purse }
+                        .disabled(creditFocus == .purse)
+                    Button("下一个") { creditFocus = .stake }
+                        .disabled(creditFocus == .stake)
+                    Spacer()
+                    Button("完成") { creditFocus = nil }
+                        .fontWeight(.semibold)
+                }
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") {
                         if game.inRoom { showQuit = true } else { dismiss() }
@@ -252,14 +502,36 @@ struct GameRoomView: View {
         } message: {
             Text("一票定生死，投出去就改不了。")
         }
+        .confirmationDialog(
+            pickedSpeaker.map { "\($0.name)" } ?? "发言人",
+            isPresented: Binding(
+                get: { pickedSpeaker != nil },
+                set: { if !$0 { pickedSpeaker = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let dot = pickedSpeaker {
+                Button("让 \(dot.name) 接着说") {
+                    game.setSpeaker(dot.seat)
+                    pickedSpeaker = nil
+                }
+            }
+            if let sp = game.view?.phase.speaker, sp != game.mySeat {
+                Button("结束当前发言") {
+                    game.endSpeaker()
+                    pickedSpeaker = nil
+                }
+            }
+            Button("取消", role: .cancel) { pickedSpeaker = nil }
+        }
         .onDisappear { game.leave() }
     }
 
     private var navTitle: String {
         switch game.mode {
         case .idle: return "局域网聚会"
-        case .hosting: return game.playing ? "谁是卧底" : "我的房间"
-        case .joined: return game.playing ? "谁是卧底" : "房间 \(game.code)"
+        case .hosting: return game.playing ? (game.game?.name ?? "聚会") : "我的房间"
+        case .joined: return game.playing ? (game.game?.name ?? "聚会") : "房间 \(game.code)"
         }
     }
 
@@ -267,8 +539,14 @@ struct GameRoomView: View {
     private var content: some View {
         if game.mode == .idle {
             entry
+        } else if let shed = game.shed {
+            unoTable(shed)
         } else if let outcome = game.outcome {
-            resultView(outcome)
+            if game.view != nil {
+                settlement(outcome)
+            } else {
+                resultView(outcome)
+            }
         } else if game.playing, let view = game.view {
             table(view)
         } else {
@@ -278,6 +556,7 @@ struct GameRoomView: View {
 
     // MARK: 入口
     @State private var creditsText = ""
+    @State private var purseText = ""
 
     private var entry: some View {
         ScrollView {
@@ -416,16 +695,11 @@ struct GameRoomView: View {
     }
 
     /// 房主换玩法。列表来自内核内置表，切换后整房同步（客户端只读）。
+    /// 不用 Menu：菜单项在自定义背景的房间里偶尔点了不触发 action，换成自绘底部弹层。
     private var gamePicker: some View {
         let current = game.game
-        return Menu {
-            ForEach(game.games) { item in
-                Button {
-                    game.selectGame(item.id)
-                } label: {
-                    Text(item.playable ? item.name : "\(item.name)（开发中）")
-                }
-            }
+        return Button {
+            showPicker = true
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: "rectangle.stack.fill")
@@ -448,6 +722,127 @@ struct GameRoomView: View {
             .padding(.vertical, 11)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
         }
+        .buttonStyle(.plain)
+        .sheet(isPresented: $showPicker) { pickerSheet }
+    }
+
+    /// 玩法底部弹层：一项一行，点了立刻切，切换结果直接反映在房间里。
+    private var pickerSheet: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("选个玩法")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button("关闭") { showPicker = false }
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color(hex: 0x58A6FF))
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
+
+            ScrollView {
+                VStack(spacing: 10) {
+                    ForEach(game.games) { item in
+                        let chosen = game.game?.id == item.id
+                        Button {
+                            showPicker = false
+                            game.selectGame(item.id)
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.name)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text(item.subtitle.isEmpty ? "\(item.min)–\(item.max) 人" : "\(item.subtitle) · \(item.min)–\(item.max) 人")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.white.opacity(0.5))
+                                }
+                                Spacer()
+                                if chosen {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(Color(hex: 0x3DDC97))
+                                } else if !item.playable {
+                                    Text("开发中")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.white.opacity(0.35))
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14)
+                                    .fill(Color.white.opacity(chosen ? 0.13 : 0.06))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14)
+                                    .strokeBorder(Color(hex: 0x3DDC97).opacity(chosen ? 0.5 : 0), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 24)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .background(Color(hex: 0x1B2430))
+        .presentationDetents([.height(340)])
+        .presentationDragIndicator(.hidden)
+    }
+
+    /// 牌桌左上角「?」：随时能翻玩法说明，不用退出这一局。
+    private var rulesSheet: some View {
+        let info = game.game
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(info?.name ?? "玩法")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.white)
+                if let one = info?.oneLine, !one.isEmpty {
+                    Text(one)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.75))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let steps = info?.steps, !steps.isEmpty {
+                    VStack(alignment: .leading, spacing: 9) {
+                        ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                            HStack(alignment: .top, spacing: 9) {
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                                    .foregroundStyle(Color(hex: 0xE8B34B))
+                                    .frame(width: 16, alignment: .leading)
+                                Text(step)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+                if let tips = info?.tips, !tips.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("小提示")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.4))
+                        ForEach(Array(tips.enumerated()), id: \.offset) { _, tip in
+                            Text("· \(tip)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.6))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
+        .background(Color(hex: 0x1B2430))
+        .presentationDetents([.medium, .large])
     }
 
     /// 一款玩法都还没下载：别让人对着一个点不动的开始按钮猜。
@@ -513,36 +908,65 @@ struct GameRoomView: View {
         }
     }
 
-    /// 分数池：0 表示按玩法默认（卧底是每人 30 分）。开局后平分，散桌清零。
-    /// 分数池：房主直接在房里填，留空=不计分。客人只读。
+    /// 计分设置：每人初始积分 + 每局底分。底分留空 = 这局不计分。
+    /// 积分在房间里累计，散桌清零。
     private func creditsField(players: Int) -> some View {
-        let total = game.roomTotal
-        let isOff = total < 0
-        return HStack(spacing: 8) {
-            Image(systemName: isOff ? "minus.circle" : "circle.hexagongrid.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(isOff ? Color.white.opacity(0.4) : Color(hex: 0xE8B34B))
+        let stake = game.roomTotal
+        let purse = game.startCredits
+        let isOff = stake <= 0
+        return VStack(spacing: 8) {
             if game.isHost {
-                TextField("总分数，留空=不计分", text: $creditsText)
-                    .keyboardType(.numberPad)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .onAppear { creditsText = total > 0 ? String(total) : "" }
-                    .onChange(of: creditsText) { _, text in
-                        let n = Int(text.trimmingCharacters(in: .whitespaces)) ?? 0
-                        game.setRoomTotal(n > 0 ? n : -1)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("每人初始积分")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.5))
+                        TextField("0", text: $purseText)
+                            .keyboardType(.numberPad)
+                            .focused($creditFocus, equals: .purse)
+                            .font(.system(size: 15, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Color(hex: 0x3DDC97))
+                            .onAppear { purseText = purse > 0 ? String(purse) : "" }
+                            .onChange(of: purseText) { _, text in
+                                let n = Int(text.trimmingCharacters(in: .whitespaces)) ?? 0
+                                game.setStartCredits(n)
+                            }
                     }
-                if !isOff {
-                    Text("每人约 \(total / max(players, 1))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.45))
+                    Rectangle()
+                        .fill(Color.white.opacity(0.08))
+                        .frame(width: 1, height: 26)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("每局底分")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.5))
+                        TextField("0", text: $creditsText)
+                            .keyboardType(.numberPad)
+                            .focused($creditFocus, equals: .stake)
+                            .font(.system(size: 15, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Color(hex: 0xE8B34B))
+                            .onAppear { creditsText = stake > 0 ? String(stake) : "" }
+                            .onChange(of: creditsText) { _, text in
+                                let n = Int(text.trimmingCharacters(in: .whitespaces)) ?? 0
+                                game.setStake(n)
+                            }
+                    }
+                    Spacer()
+                    Image(systemName: isOff ? "minus.circle" : "circle.hexagongrid.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isOff ? Color.white.opacity(0.4) : Color(hex: 0xE8B34B))
                 }
+                Text(isOff ? "底分填 0 = 这局不计分" : "开局每人 \(purse) 分，输家每局付 \(stake) 分给赢家")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Text(isOff ? "这局不计分" : "分数池 · 共 \(total)（每人约 \(total / max(players, 1))）")
+                Text(isOff
+                     ? "这局不计分"
+                     : "每人 \(purse) 分起 · 每局底分 \(stake)")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white.opacity(0.75))
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer()
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -708,8 +1132,19 @@ struct GameRoomView: View {
             }
             .padding(.horizontal, 4)
 
-            SeatRing(seats: dots, mySeat: view.seat, speaking: view.phase.speaker) {
-                centerPanel(view)
+            ZStack {
+                SeatRing(seats: dots, mySeat: view.seat, speaking: view.phase.speaker, onTap: { dot in
+                    // 房主在描述阶段点人头：让他接着说 / 替他收尾。
+                    guard game.isHost, view.phase.kind == "speak", dot.seat != 0 else { return }
+                    pickedSpeaker = dot
+                }, ballots: view.phase.kind == "vote" ? [] : view.ballots,
+                   showTally: !view.tally.isEmpty) {
+                    centerPanel(view)
+                }
+
+                if showVoteBoard(view) {
+                    voteBoard(view)
+                }
             }
             .frame(maxHeight: .infinity)
 
@@ -717,6 +1152,46 @@ struct GameRoomView: View {
         }
         .padding(.top, 6)
         .padding(.bottom, 10)
+    }
+
+    private func showVoteBoard(_ view: GameView) -> Bool {
+        view.phase.kind == "vote" && !view.me.voted && view.alive.contains(view.seat)
+    }
+
+    /// 投票名单放在屏幕正中：环上的座位离得太远，指头够不着。
+    private func voteBoard(_ view: GameView) -> some View {
+        let targets = view.seats.filter { $0.alive && $0.seat != view.seat }
+        return VStack(spacing: 10) {
+            Text(view.phase.revote ? "平票，重投一次" : "投票给谁")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.9))
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
+                      spacing: 8) {
+                ForEach(targets) { s in
+                    Button {
+                        pickedSeat = SeatDot(seat: s.seat, name: s.name, host: s.host, online: s.online)
+                    } label: {
+                        Text(s.name)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color(hex: 0x58A6FF).opacity(0.26), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(Color(hex: 0x58A6FF).opacity(0.5), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Text("一票定生死，投出去就改不了")
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.45))
+        }
+        .padding(16)
+        .frame(maxWidth: 250)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
     }
 
     private func centerPanel(_ view: GameView) -> some View {
@@ -801,28 +1276,9 @@ struct GameRoomView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(.white.opacity(0.5))
                 } else {
-                    // 手动列出可投对象，避免点小了打不中。
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(view.seats.filter { $0.alive && $0.seat != view.seat }) { s in
-                                Button {
-                                    pickedSeat = SeatDot(seat: s.seat, name: s.name, host: s.host,
-                                                         online: s.online)
-                                } label: {
-                                    Text(s.name)
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 9)
-                                        .background(Color(hex: 0x58A6FF).opacity(0.22), in: Capsule())
-                                        .overlay(Capsule().strokeBorder(Color(hex: 0x58A6FF).opacity(0.5), lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.horizontal, 2)
-                    }
-                    .frame(height: 40)
+                    Text("在中间的名单里点一个人")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.55))
                 }
             default:
                 EmptyView()
@@ -856,12 +1312,457 @@ struct GameRoomView: View {
 
     // MARK: 结算
 
+    // MARK: 出牌类（UNO）
+
+    @State private var showPicker = false
+    @State private var showRules = false
+    @State private var unoFlying = false
+    @State private var unoFlash: Set<Int> = []
+    @State private var unoBalanceNew = false
+    @State private var pickedCard: String?
+    @State private var wildPick: ShedCard?
+
+    private func unoColor(_ name: String) -> Color {
+        switch name {
+        case "red": return Color(hex: 0xE15454)
+        case "yellow": return Color(hex: 0xE8B34B)
+        case "green": return Color(hex: 0x3DDC97)
+        case "blue": return Color(hex: 0x58A6FF)
+        case "wild": return Color(hex: 0x8A8F98)
+        default: return Color.white.opacity(0.18)
+        }
+    }
+
+    private func unoName(_ seat: Int, in s: ShedView) -> String {
+        if seat == s.seat { return "我" }
+        return game.seats.first { $0.seat == seat }?.name ?? "座位\(seat)"
+    }
+
+    private func unoTable(_ s: ShedView) -> some View {
+        let names = Dictionary(uniqueKeysWithValues: game.seats.map { ($0.seat, $0) })
+        let seats = ([s.seat] + s.others.keys.sorted())
+        let deltas = game.lastDeltas
+        let moves = creditTransfers(deltas)
+        let dots = seats.map { seat -> SeatDot in
+            let info = names[seat]
+            let count = seat == s.seat ? s.hand.count : (s.others[seat] ?? 0)
+            // 结算时余额按老值显示，飞完再跳新值（和卧底那套一致）。
+            let fresh = s.credits.indices.contains(seat) ? s.credits[seat] : nil
+            let shown = unoBalanceNew ? fresh : fresh.map { $0 - (deltas[seat] ?? 0) }
+            return SeatDot(
+                seat: seat,
+                name: info?.name ?? "座位\(seat)",
+                host: info?.host ?? (seat == 0),
+                online: info?.online ?? true,
+                count: count,
+                credits: shown,
+                uno: s.outcome == nil && count == 1
+            )
+        }
+
+        return VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Button { showRules = true } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "questionmark.circle")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(s.outcome == nil ? "UNO" : "本局结束")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(.white.opacity(0.8))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.07), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Text("牌堆 \(s.deck)")
+                    .font(.system(size: 11, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.5))
+                Text(s.dir > 0 ? "顺时针" : "逆时针")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color(hex: 0x58A6FF).opacity(0.85))
+            }
+            .padding(.horizontal, 6)
+
+            if let o = s.outcome {
+                unoBanner(o, s)
+            }
+
+            SeatRing(
+                seats: dots,
+                mySeat: s.seat,
+                speaking: s.outcome == nil ? s.turn : nil,
+                transfers: unoFlying ? moves : [],
+                flashSeats: unoFlash
+            ) {
+                unoCenter(s)
+            }
+            .frame(maxHeight: .infinity)
+
+            if let o = s.outcome {
+                unoResult(o, s)
+            } else {
+                unoHand(s)
+            }
+        }
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        .task(id: "uno-\(s.outcome?.winner ?? -1)-\(s.credits)") {
+            guard s.outcome != nil else {
+                unoFlying = false
+                unoFlash = []
+                unoBalanceNew = false
+                return
+            }
+            // 和卧底结算同一套节奏：先飞分，余额再跳，最后闪一下。
+            unoBalanceNew = false
+            unoFlash = []
+            unoFlying = !moves.isEmpty
+            guard unoFlying else {
+                unoBalanceNew = true
+                return
+            }
+            try? await Task.sleep(nanoseconds: 820_000_000)
+            withAnimation(.easeOut(duration: 0.26)) {
+                unoBalanceNew = true
+                unoFlying = false
+            }
+            try? await Task.sleep(nanoseconds: 170_000_000)
+            unoFlash = Set(deltas.filter { $0.value != 0 }.keys)
+            try? await Task.sleep(nanoseconds: 620_000_000)
+            withAnimation(.easeOut(duration: 0.3)) { unoFlash = [] }
+        }
+        .sheet(isPresented: $showRules) { rulesSheet }
+        .confirmationDialog(
+            "这张牌要什么颜色",
+            isPresented: Binding(get: { wildPick != nil }, set: { if !$0 { wildPick = nil } }),
+            presenting: wildPick
+        ) { card in
+            ForEach(["red", "yellow", "green", "blue"], id: \.self) { color in
+                Button(color == "red" ? "红" : color == "yellow" ? "黄" : color == "green" ? "绿" : "蓝") {
+                    game.playCard(card.id, suit: color)
+                    wildPick = nil
+                    pickedCard = nil
+                }
+            }
+            Button("取消", role: .cancel) { wildPick = nil }
+        }
+        .onChange(of: s.turn) { _, _ in pickedCard = nil }
+    }
+
+    private func unoCenter(_ s: ShedView) -> some View {
+        VStack(spacing: 7) {
+            if let top = s.top {
+                VStack(spacing: 2) {
+                    Text(top.label)
+                        .font(.system(size: 30, weight: .heavy, design: .rounded))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 78, height: 108)
+                .background(unoColor(top.isWild ? "wild" : top.color), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.25), lineWidth: 1))
+                .rotationEffect(.degrees(Double.random(in: -4...4)))
+            }
+            HStack(spacing: 5) {
+                Circle().fill(unoColor(s.suit)).frame(width: 10, height: 10)
+                Text("要跟 \(s.suit == "red" ? "红" : s.suit == "yellow" ? "黄" : s.suit == "green" ? "绿" : "蓝")")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+            if s.outcome == nil {
+                Text(s.myTurn ? "轮到你" : "等 \(unoName(s.turn, in: s)) 出牌")
+                    .font(.system(size: 11))
+                    .foregroundStyle(s.myTurn ? Color(hex: 0x3DDC97) : .white.opacity(0.45))
+            }
+        }
+    }
+
+    private func unoHand(_ s: ShedView) -> some View {
+        VStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(s.hand) { card in
+                        let ok = s.myTurn && s.legal.contains(card.id)
+                        Button {
+                            guard s.myTurn, ok else { return }
+                            pickedCard = pickedCard == card.id ? nil : card.id
+                        } label: {
+                            unoCardFace(card, dim: !ok, picked: pickedCard == card.id)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 14)
+            }
+            .frame(height: 118)
+
+            HStack(spacing: 10) {
+                if s.myTurn {
+                    primaryButton(title: "摸一张", enabled: s.canDraw, tint: Color(hex: 0x7C8AA0)) {
+                        game.drawCard()
+                        pickedCard = nil
+                    }
+                    .frame(width: 110)
+                    if let id = pickedCard, let card = s.hand.first(where: { $0.id == id }), s.legal.contains(id) {
+                        primaryButton(title: card.isWild ? "选色出牌" : "出这张", enabled: true,
+                                      tint: unoColor(card.isWild ? "wild" : card.color)) {
+                            if card.isWild {
+                                wildPick = card
+                            } else {
+                                game.playCard(card.id)
+                                pickedCard = nil
+                            }
+                        }
+                    } else {
+                        Text("选一张能出的牌")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.4))
+                            .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    Text("等 \(unoName(s.turn, in: s)) 出牌…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+    }
+
+    private func unoCardFace(_ card: ShedCard, dim: Bool, picked: Bool) -> some View {
+        Text(card.label)
+            .font(.system(size: 24, weight: .heavy, design: .rounded))
+            .foregroundStyle(.white)
+            .frame(width: 58, height: 84)
+            .background(unoColor(card.isWild ? "wild" : card.color), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(picked ? Color.white : Color.white.opacity(0.2),
+                                  lineWidth: picked ? 2.5 : 1)
+            )
+            .offset(y: picked ? -8 : 0)
+            .opacity(dim ? 0.45 : 1)
+            .animation(.easeOut(duration: 0.15), value: picked)
+    }
+
+    /// 结算横幅：谁先出完、底分、分数增减一行。
+    private func unoBanner(_ o: ShedOutcome, _ s: ShedView) -> some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 8) {
+                Text("\(unoName(o.winner, in: s)) 先出完牌")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(Color(hex: 0xE8B34B))
+                if game.roomTotal > 0 {
+                    Text("底分 \(game.roomTotal)")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color(hex: 0xE8B34B))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color(hex: 0xE8B34B).opacity(0.15), in: Capsule())
+                }
+            }
+            if !game.lastDeltas.isEmpty {
+                Text(unoDeltaLine(s))
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.7))
+            } else if game.roomTotal > 0 {
+                Text("这局没有产生分数变化")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            } else {
+                Text("纯玩局 · 不计分")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 7)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 6)
+    }
+
+    private func unoDeltaLine(_ s: ShedView) -> String {
+        game.lastDeltas
+            .filter { $0.value != 0 }
+            .sorted { $0.key < $1.key }
+            .map { "\(unoName($0.key, in: s)) \($0.value > 0 ? "+" : "") \($0.value)" }
+            .joined(separator: " · ")
+    }
+
+    private func unoResult(_ o: ShedOutcome, _ s: ShedView) -> some View {
+        VStack(spacing: 6) {
+            Text(seatBalances)
+                .font(.system(size: 11, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.6))
+            if game.isHost {
+                primaryButton(title: "再来一局", enabled: true) { game.restart() }
+                    .padding(.top, 4)
+            } else {
+                Text("等房主再开一局")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+        }
+        .padding(.horizontal, 6)
+    }
+
+    // MARK: 结算（仍是一张牌桌）
+
+    /// 结算页：牌桌不动，顶上盖一条结果横幅，分从输家飞到赢家，最后余额闪一下。
+    private func settlement(_ outcome: GameOutcome) -> some View {
+        let v = game.view
+        let balances = (v?.credits.isEmpty == false) ? v!.credits : game.credits
+        let transfers = creditTransfers(outcome.deltas)
+        let moneyMoves = outcome.stake > 0 && !transfers.isEmpty
+
+        let dots: [SeatDot] = (v?.seats ?? []).map { s in
+            let fresh = balances.indices.contains(s.seat) ? balances[s.seat] : nil
+            let shown = settleBalanceNew ? fresh : fresh.map { $0 - (outcome.deltas[s.seat] ?? 0) }
+            return SeatDot(seat: s.seat, name: s.name, host: s.host, online: s.online, alive: s.alive,
+                           tally: v?.tally[s.seat] ?? 0,
+                           revealedRole: v?.revealed[s.seat],
+                           credits: shown)
+        }
+
+        return VStack(spacing: 8) {
+            settlementBanner(outcome)
+
+            SeatRing(
+                seats: dots,
+                mySeat: v?.seat ?? game.mySeat,
+                speaking: nil,
+                ballots: v?.ballots ?? [],
+                transfers: settleFlying ? transfers : [],
+                flashSeats: settleFlash,
+                showTally: !(v?.tally.isEmpty ?? true)
+            ) {
+                settlementCenter(outcome)
+            }
+            .frame(maxHeight: .infinity)
+
+            if game.isHost {
+                primaryButton(title: "再来一局", enabled: true) {
+                    game.restart()
+                }
+            } else {
+                Text("等房主再开一局")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+            }
+        }
+        .padding(.top, 4)
+        .padding(.bottom, 6)
+        .task(id: "\(outcome.pairA)|\(outcome.pairB)|\(outcome.rounds)|\(outcome.deltaLine)") {
+            settleBalanceNew = false
+            settleFlying = moneyMoves
+            settleFlash = []
+            guard moneyMoves else {
+                settleBalanceNew = true
+                return
+            }
+            try? await Task.sleep(nanoseconds: 820_000_000)
+            withAnimation(.easeOut(duration: 0.26)) {
+                settleBalanceNew = true
+                settleFlying = false
+            }
+            try? await Task.sleep(nanoseconds: 170_000_000)
+            settleFlash = Set(outcome.deltas.filter { $0.value != 0 }.keys)
+            try? await Task.sleep(nanoseconds: 620_000_000)
+            withAnimation(.easeOut(duration: 0.3)) { settleFlash = [] }
+        }
+    }
+
+    private func settlementBanner(_ o: GameOutcome) -> some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 8) {
+                Text(o.title)
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(o.isUndercoverWin ? Color(hex: 0xB98CFF) : Color(hex: 0x3DDC97))
+                if o.stake > 0 {
+                    Text("底分 \(o.stake)")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color(hex: 0xE8B34B))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color(hex: 0xE8B34B).opacity(0.15), in: Capsule())
+                }
+            }
+            Text("平民词「\(o.pairA)」 · 卧底词「\(o.pairB)」")
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.72))
+            Text("共 \(o.rounds) 轮 · 平民 \(o.civilians) 人 · 卧底 \(o.undercovers) 人")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+        }
+        .multilineTextAlignment(.center)
+        .padding(.vertical, 9)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func settlementCenter(_ outcome: GameOutcome) -> some View {
+        VStack(spacing: 5) {
+            if outcome.stake > 0, !outcome.deltas.isEmpty {
+                Text(outcome.isUndercoverWin ? "卧底阵营收分" : "平民阵营收分")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.6))
+                Text(outcome.deltaLine)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(Color(hex: 0xE8B34B))
+                    .multilineTextAlignment(.center)
+            } else if outcome.stake > 0 {
+                Text("这局没有产生分数变化")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            } else {
+                Text("纯玩局 · 不计分")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .padding(.horizontal, 8)
+    }
+
+    /// 把"每个座位的增减"拆成"谁付给谁多少"，用来画飞的金额牌。
+    /// 与内核一致：输家按座位顺序出钱，赢家按顺序收满自己的额度。
+    private func creditTransfers(_ deltas: [Int: Int]) -> [CreditTransfer] {
+        let losers = deltas.filter { $0.value < 0 }.sorted { $0.key < $1.key }
+        let winners = deltas.filter { $0.value > 0 }.sorted { $0.key < $1.key }
+        guard !losers.isEmpty, !winners.isEmpty else { return [] }
+        var remaining = winners.map { $0.value }
+        var out: [CreditTransfer] = []
+        var wi = 0
+        for (seat, d) in losers {
+            var pay = -d
+            while pay > 0 && wi < winners.count {
+                let take = min(pay, remaining[wi])
+                if take > 0 {
+                    out.append(CreditTransfer(from: seat, to: winners[wi].key, amount: take))
+                    remaining[wi] -= take
+                    pay -= take
+                }
+                if remaining[wi] == 0 { wi += 1 }
+            }
+        }
+        return out
+    }
+
     private func resultView(_ outcome: GameOutcome) -> some View {
         VStack(spacing: 18) {
             Spacer()
             Text(outcome.title)
                 .font(.system(size: 30, weight: .bold))
-                .foregroundStyle(outcome.winner == "Undercover" ? Color(hex: 0xB98CFF) : Color(hex: 0x3DDC97))
+                .foregroundStyle(outcome.isUndercoverWin ? Color(hex: 0xB98CFF) : Color(hex: 0x3DDC97))
             Text("平民词「\(outcome.pairA)」· 卧底词「\(outcome.pairB)」")
                 .font(.system(size: 14))
                 .foregroundStyle(.white.opacity(0.8))
@@ -870,12 +1771,31 @@ struct GameRoomView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.white.opacity(0.5))
 
+            if outcome.stake > 0 {
+                Text("每局底分 \(outcome.stake)")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color(hex: 0xE8B34B).opacity(0.85))
+            }
+
+            if !game.credits.isEmpty {
+                // 剩余积分：每人还剩多少，一眼看出谁快输光了。
+                Text(seatBalances)
+                    .font(.system(size: 12, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.6))
+                    .multilineTextAlignment(.center)
+            }
+
             if !outcome.deltas.isEmpty {
                 Text(outcome.deltaLine)
-                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .font(.system(size: 13, weight: .medium, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(.white.opacity(0.8))
                     .multilineTextAlignment(.center)
+            } else if outcome.stake > 0 {
+                Text("这局没有产生分数变化")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
             }
 
             if game.isHost {
@@ -890,6 +1810,16 @@ struct GameRoomView: View {
             Spacer()
         }
         .padding(20)
+    }
+
+    /// "房主 120 · 小明 80 · 小红 100" 这种余额行。
+    private var seatBalances: String {
+        let list = game.seats.map { seat in
+            let name = seat.seat == game.mySeat ? "我" : seat.name
+            let value = game.credits.indices.contains(seat.seat) ? game.credits[seat.seat] : 0
+            return "\(name) \(value)"
+        }
+        return "剩余 · " + list.joined(separator: " · ")
     }
 
     // MARK: 小件

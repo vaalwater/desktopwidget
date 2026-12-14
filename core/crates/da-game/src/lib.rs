@@ -17,6 +17,7 @@ pub mod rng;
 pub mod room;
 pub mod table;
 pub mod schema_v2;
+pub mod shedding;
 
 pub use config::{DeductionParams, Family, GameConfig, Issue, WordPair};
 pub use deduction::DeductionKernel;

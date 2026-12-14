@@ -24,10 +24,18 @@ pub struct Card {
     pub suit: String,
     #[serde(default)]
     pub rank: i64,
+    /// 配置里牌面的原始属性（UNO 的 color / value 之类），不认识的字段一律留着。
+    #[serde(default)]
+    pub attrs: BTreeMap<String, Value>,
 }
 
 impl Card {
-    fn from_value(v: &Value) -> Option<Self> {
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let mut attrs = BTreeMap::new();
+        for (k, val) in obj {
+            attrs.insert(k.clone(), val.clone());
+        }
         Some(Card {
             id: v.get("id")?.as_str()?.to_string(),
             suit: v
@@ -36,7 +44,26 @@ impl Card {
                 .unwrap_or_default()
                 .to_string(),
             rank: v.get("rank").and_then(|r| r.as_i64()).unwrap_or(0),
+            attrs,
         })
+    }
+
+    /// 属性原样取值，没配就是空。
+    pub fn attr(&self, key: &str) -> Option<&Value> {
+        self.attrs.get(key)
+    }
+
+    pub fn attr_str(&self, key: &str) -> &str {
+        self.attr(key).and_then(|v| v.as_str()).unwrap_or("")
+    }
+
+    /// 面值统一成字符串：数字 7 与关键字 "wild" 放在一起比较。
+    pub fn face(&self) -> String {
+        match self.attr("value") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => self.rank.to_string(),
+        }
     }
 }
 
@@ -80,6 +107,8 @@ pub struct Table {
     stage: Stage,
     outcome: Option<Outcome>,
     rng: u64,
+    /// 走 shedding 规则时的那台引擎；有它的时候，上面这些 trick 字段都不参与。
+    shed: Option<crate::shedding::Shed>,
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -112,7 +141,12 @@ impl Table {
             outcome: None,
             rng: seed | 1,
             seats,
-            cfg,
+            cfg: cfg.clone(),
+            shed: if crate::shedding::is_shedding(&cfg) {
+                Some(crate::shedding::Shed::new(cfg, seats, seed))
+            } else {
+                None
+            },
         }
     }
 
@@ -139,6 +173,11 @@ impl Table {
 
     /// 按 `deal` 洗牌发牌，然后进入第一个阶段。
     pub fn start(&mut self) -> Result<(), String> {
+        if let Some(s) = self.shed.as_mut() {
+            s.start()?;
+            self.stage = s.stage();
+            return Ok(());
+        }
         let mut deck: Vec<Card> = self
             .cfg
             .cards
@@ -230,22 +269,37 @@ impl Table {
     }
 
     pub fn stage(&self) -> Stage {
-        self.stage
+        match &self.shed {
+            Some(s) => s.stage(),
+            None => self.stage,
+        }
     }
 
     pub fn outcome(&self) -> Option<&Outcome> {
-        self.outcome.as_ref()
+        match &self.shed {
+            Some(s) => s.outcome(),
+            None => self.outcome.as_ref(),
+        }
     }
 
     pub fn hand(&self, seat: u8) -> &[Card] {
+        if self.shed.is_some() {
+            return &[];
+        }
         self.hands.get(seat as usize).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
     pub fn hand_count(&self, seat: u8) -> usize {
-        self.hand(seat).len()
+        match &self.shed {
+            Some(s) => s.hand_count(seat),
+            None => self.hand(seat).len(),
+        }
     }
 
     pub fn phase_id(&self) -> &str {
+        if let Some(s) = &self.shed {
+            return s.phase_id();
+        }
         self.cfg
             .phases
             .get(self.phase)
@@ -254,7 +308,10 @@ impl Table {
     }
 
     pub fn turn(&self) -> u8 {
-        self.turn
+        match &self.shed {
+            Some(s) => s.turn(),
+            None => self.turn,
+        }
     }
 
     pub fn landlord(&self) -> Option<u8> {
@@ -262,19 +319,25 @@ impl Table {
     }
 
     pub fn last_play(&self) -> Option<&Play> {
+        if self.shed.is_some() {
+            return None;
+        }
         self.trick.as_ref()
     }
 
     /// 当前这一手该谁接：允许出牌/过牌的人。
     pub fn current(&self) -> Option<u8> {
-        if self.stage != Stage::Playing {
+        if self.stage() != Stage::Playing {
             return None;
         }
-        Some(self.turn)
+        Some(self.turn())
     }
 
     /// 当前阶段的秒数，给 Room 算超时用。
     pub fn phase_sec(&self) -> u32 {
+        if let Some(s) = &self.shed {
+            return s.phase_sec();
+        }
         self.cfg.phases.get(self.phase).map(|p| p.sec).unwrap_or(0)
     }
 
@@ -289,6 +352,10 @@ impl Table {
 
     /// 看门狗：超时也打不出合法动作时，硬轮到下一家，别让整局卡死。
     pub fn force_skip(&mut self) {
+        if let Some(s) = self.shed.as_mut() {
+            s.force_skip();
+            return;
+        }
         self.passes = self.passes.saturating_add(1);
         let others = (self.seats as u8).saturating_sub(1);
         if self.passes >= others {
@@ -310,14 +377,37 @@ impl Table {
 
     /// 当前阶段允许的动作 id（给客户端画按钮、给测试挑动作）。
     pub fn allowed_actions(&self) -> Vec<String> {
+        if let Some(s) = &self.shed {
+            return s.allowed_actions();
+        }
         let Some(phase) = self.cfg.phases.get(self.phase) else {
             return Vec::new();
         };
         phase.open.clone()
     }
 
+    /// 托管出招：只有 shedding 这套引擎能自己决定"出哪张"。
+    /// 返回 `("skip", _, _)` 表示这一回合确实没法动，交给上层硬跳。
+    pub fn auto_move(&self) -> Option<(String, Vec<String>, Value)> {
+        self.shed.as_ref().and_then(|s| s.auto_move())
+    }
+
     /// 出牌或过牌。`cards` 是选中的牌 id；过牌传空。
     pub fn act(&mut self, seat: u8, action: &str, cards: &[String]) -> Result<(), String> {
+        self.act_opt(seat, action, cards, &Value::Null)
+    }
+
+    /// 带玩法附加参数的版本：UNO 出 wild 时要用 `{"suit":"red"}` 指定颜色。
+    pub fn act_opt(
+        &mut self,
+        seat: u8,
+        action: &str,
+        cards: &[String],
+        opts: &Value,
+    ) -> Result<(), String> {
+        if let Some(s) = self.shed.as_mut() {
+            return s.act(seat, action, cards, opts);
+        }
         if self.stage != Stage::Playing {
             return Err("这一局已经结束了".into());
         }
@@ -475,6 +565,9 @@ impl Table {
 
     /// 给某个座位看的快照。别人的手牌只给张数。
     pub fn view(&self, seat: u8) -> Value {
+        if let Some(s) = &self.shed {
+            return s.view(seat);
+        }
         let others: Vec<Value> = (0..self.seats)
             .map(|s| {
                 json!({
@@ -693,6 +786,7 @@ mod tests {
             id: id.into(),
             suit: "spade".into(),
             rank,
+            attrs: BTreeMap::new(),
         };
         let single = classify(&cfg, vec![c("S7", 7)]).unwrap();
         assert_eq!(single.pattern, "single");
@@ -729,6 +823,7 @@ mod tests {
             id: id.into(),
             suit: "s".into(),
             rank,
+            attrs: BTreeMap::new(),
         };
         let p7 = classify(&cfg, vec![c("S7", 7)]).unwrap();
         let p9 = classify(&cfg, vec![c("S9", 9)]).unwrap();

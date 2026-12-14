@@ -137,6 +137,8 @@ enum HostCmd {
     Ready(bool),
     Start,
     Reset,
+    /// 每人初始积分。
+    StartCredits(i64),
     /// 设定房间总分（开房/大厅阶段生效）。
     Credits(i64),
     /// 大厅里换玩法。
@@ -214,6 +216,11 @@ impl Host {
 
     pub fn set_credits(&self, total: i64) {
         let _ = self.cmd.send(HostCmd::Credits(total));
+    }
+
+    /// 每人初始积分：开局按这个发，之后每局按底分流动。
+    pub fn set_start_credits(&self, credits: i64) {
+        let _ = self.cmd.send(HostCmd::StartCredits(credits));
     }
 
     pub fn reset_room(&self) {
@@ -438,6 +445,10 @@ fn host_loop(
                 },
                 Ok(HostCmd::Credits(total)) => {
                     room.set_room_total(total);
+                    room.broadcast_lobby();
+                }
+                Ok(HostCmd::StartCredits(amount)) => {
+                    room.set_start_credits(amount);
                     room.broadcast_lobby();
                 }
                 Ok(HostCmd::Reset) => {

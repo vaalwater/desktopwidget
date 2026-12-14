@@ -18,7 +18,10 @@ use crate::table::{Stage as TableStage, Table};
 
 /// 出牌类玩法里，表引擎已经认识的动作。
 pub fn cards_action_known(id: &str) -> bool {
-    matches!(id, "bid" | "play_cards" | "pass_turn")
+    matches!(
+        id,
+        "bid" | "play_cards" | "pass_turn" | "play_card" | "draw_one" | "call_uno"
+    )
 }
 
 /// 这款玩法现在能不能开：有牌型、且动作都在支持范围里（卧底另算，走 v1 内核）。
@@ -145,8 +148,10 @@ pub struct Room {
     settle_reported: bool,
     /// 座位分数（与 members 同下标）。只在房间内存在，散桌即丢。
     credits: Vec<i64>,
-    /// 房主设定的房间总额；0 表示按 `stake × 人数 × 3` 自动算。
+    /// 每局底分：输家每人付这么多给赢家。负数 = 这局不计分。
     room_total: i64,
+    /// 每人开局时的初始积分（房间内累计，散桌清零）。
+    start_credits: i64,
     score: Option<ScoreBook>,
     /// 上一局的分数增减，给结算页用。
     last_deltas: Vec<(u8, i64)>,
@@ -156,6 +161,8 @@ pub struct Room {
     game_id: String,
     /// 这台设备手上真有的玩法（= 配置目录里已安装的）。空表示还没下过任何玩法。
     games: Vec<(String, crate::schema_v2::V2Config)>,
+    /// 上一次被拒的操作说了什么。界面拿它当 toast，别再让"点了没反应"复现。
+    pub notice: Option<String>,
 }
 
 impl Room {
@@ -187,20 +194,39 @@ impl Room {
             events: Vec::new(),
             settle_reported: false,
             credits: Vec::new(),
-            // 默认不计分：房主开房时明确设了总分才发牌分池。
+            // 默认不计分：房主开房时明确设了底分才记账。
             room_total: -1,
+            start_credits: 0,
             score,
             last_deltas: Vec::new(),
             last_pair: None,
             game_id: "undercover".to_string(),
             // 一款都不内置：玩法表只由配置目录灌进来。
             games: Vec::new(),
+            notice: None,
         }
     }
 
-    /// 开房时设定房间总分；0 表示用配置默认（`stake × 人数 × 3`），负数表示这局不计分。
+    /// 开房时设定「每局基础分」：输家每人付这么多给赢家。0/负数 = 这局不计分。
+    ///
+    /// 早期版本这里是「房间总分池、开局平分」，熟人局里一人输一把就没了，
+    /// 改成每局结算的底分，账本只累计净输赢（可以为负）。
     pub fn set_room_total(&mut self, total: i64) {
-        self.room_total = if total < 0 { -1 } else { total };
+        self.room_total = if total <= 0 { -1 } else { total };
+    }
+
+    /// 每局基础分；0 表示不计分。
+    pub fn stake(&self) -> i64 {
+        self.room_total.max(0)
+    }
+
+    /// 每人初始积分（开局按这个发，之后每局按底分流动）。
+    pub fn set_start_credits(&mut self, credits: i64) {
+        self.start_credits = credits.max(0);
+    }
+
+    pub fn start_credits(&self) -> i64 {
+        self.start_credits
     }
 
     /// 本局开局要分的池子。房主没设就用 `stake × 人数 × 3`。
@@ -273,6 +299,14 @@ impl Room {
         // 空表不清 game_id：房间还得能进人，只是开局会被 start() 挡住。
         // 哪些玩法上桌由清单决定，这里不再过滤。
         let empty = games.is_empty();
+        // 同一批玩法重灌（每次切换都会调一次）：内容没变就别重建、别广播，
+        // 否则大厅会跟着抖一下，看起来像"点了没反应"。
+        if !empty
+            && games.len() == self.games.len()
+            && games.iter().zip(self.games.iter()).all(|((a, _), (b, _))| a == b)
+        {
+            return;
+        }
         self.games = games;
         if !empty && !self.games.iter().any(|(id, _)| *id == self.game_id) {
             self.game_id = self.games[0].0.clone();
@@ -355,14 +389,24 @@ impl Room {
 
     /// 大厅里换玩法。局中不许换，开局前随便换。
     pub fn select_game(&mut self, id: &str) -> Result<(), String> {
-        if self.is_playing() {
-            return Err("本局还没结束，打完再换".into());
+        let r = self.select_game_inner(id);
+        match &r {
+            Ok(()) => self.notice = None,
+            Err(e) => self.notice = Some(e.clone()),
         }
+        r
+    }
+
+    fn select_game_inner(&mut self, id: &str) -> Result<(), String> {
         if !self.games.iter().any(|(gid, _)| gid == id) {
             return Err(format!("没有这个玩法：{id}"));
         }
         if self.game_id == id {
             return Ok(());
+        }
+        // 局中换玩法：先把这一局收掉回大厅再换，别让人对着点不动的菜单。
+        if self.is_playing() {
+            self.back_to_lobby();
         }
         self.game_id = id.to_string();
         self.broadcast_lobby();
@@ -427,6 +471,13 @@ impl Room {
             down_since: None,
             auto: false,
         });
+        // 房间已经在记账：新来的补一份初始分，别让他一进来就是 0。
+        if !self.credits.is_empty() {
+            self.credits.resize(self.members.len(), 0);
+            if self.credits[seat as usize] == 0 {
+                self.credits[seat as usize] = self.start_credits;
+            }
+        }
         self.broadcast_lobby();
         Ok(seat)
     }
@@ -490,12 +541,16 @@ impl Room {
             .collect();
         if !before.is_empty() {
             let mut compacted: Vec<Option<Member>> = Vec::new();
-            for m in self.members.drain(..) {
+            let mut purse: Vec<i64> = Vec::new();
+            let old_credits = std::mem::take(&mut self.credits);
+            for (i, m) in self.members.drain(..).enumerate() {
                 if m.is_some() {
                     compacted.push(m);
+                    purse.push(old_credits.get(i).copied().unwrap_or(0));
                 }
             }
             self.members = compacted;
+            self.credits = purse;
             for (old_seat, new_seat) in before {
                 self.push(Some(old_seat), Msg::Reseat { seat: new_seat });
             }
@@ -539,15 +594,7 @@ impl Room {
                 bytes.copy_from_slice(&seed[..8]);
                 let mut t = Table::new(cfg, n as usize, u64::from_le_bytes(bytes));
                 t.start()?;
-                // 出牌类：没设总分就不计分，设了就按人头平分（余数给房主）。
-                if self.room_total > 0 {
-                    let total = self.room_total;
-                    self.split_pool(total, n as usize);
-                } else {
-                    self.credits.clear();
-                    self.last_deltas.clear();
-                    self.settle_reported = true;
-                }
+                self.prime_credits();
                 self.deadline_ms = now + self.cards_secs() * 1000;
                 self.state = None;
                 self.cards = Some(t);
@@ -577,25 +624,7 @@ impl Room {
                         .map_err(|e| e.to_string())?;
                 }
                 self.last_pair = Some(st.pair.clone());
-                if let Some(book) = &self.score {
-                    if self.room_total < 0 {
-                        // 房主选了"不计分"：这一局完全不发分。
-                        self.credits.clear();
-                        self.last_deltas.clear();
-                        self.settle_reported = true;
-                    } else {
-                        let total = self.pool_total(n as usize);
-                        let mut wallet = book.init(total, self.members.len(), 0);
-                        // 空座位对应 0 分，保持与 members 同长
-                        wallet.resize(self.members.len(), 0);
-                        for (i, m) in self.members.iter().enumerate() {
-                            if m.is_none() {
-                                wallet[i] = 0;
-                            }
-                        }
-                        self.credits = wallet;
-                    }
-                }
+                self.prime_credits();
                 self.deadline_ms = now + self.phase_secs("reveal", 8) * 1000;
                 self.cards = None;
                 self.state = Some(st);
@@ -612,6 +641,26 @@ impl Room {
         self.broadcast_state();
         self.broadcast_lobby();
         Ok(())
+    }
+
+    /// 开局发伞下的分：第一局每人一份初始积分，之后沿用房间账本，
+    /// 只有新搬进来的座位补一份。没设底分就完全不计分。
+    fn prime_credits(&mut self) {
+        if self.room_total > 0 {
+            let start = self.start_credits;
+            self.credits.resize(self.members.len(), start);
+            for (i, m) in self.members.iter().enumerate() {
+                if m.is_none() {
+                    self.credits[i] = 0;
+                }
+            }
+            self.last_deltas.clear();
+            self.settle_reported = false;
+        } else {
+            self.credits.clear();
+            self.last_deltas.clear();
+            self.settle_reported = true;
+        }
     }
 
     /// 按人头平分房主设的总额，余数给房主（下标 0）。
@@ -639,14 +688,7 @@ impl Room {
 
     /// 一局打完回大厅：清掉牌局，保留座位与准备状态（都是刚打完的人，不必再点一遍）。
     pub fn back_to_lobby(&mut self) {
-        let keep = self
-            .score
-            .as_ref()
-            .map(|b| b.keep_across_rounds)
-            .unwrap_or(false);
-        if !keep {
-            self.credits.clear();
-        }
+        // 房间账本跨局保留：熟人连打几局，积分要累着看，散桌才清零。
         self.last_deltas.clear();
         self.state = None;
         self.cards = None;
@@ -688,7 +730,7 @@ impl Room {
                         .collect()
                 })
                 .unwrap_or_default();
-            t.act(seat, &id, &cards)?;
+            t.act_opt(seat, &id, &cards, &act)?;
             let left = t.hand_count(seat);
             let over = t.stage() == TableStage::Over;
             if let Some(m) = self.members.get_mut(seat as usize).and_then(|m| m.as_mut()) {
@@ -900,13 +942,24 @@ impl Room {
             }
             let Some(t) = self.cards.as_ref() else { return };
             let seat = t.turn();
+            let auto = t.auto_move();
             let has_trick = t.last_play().is_some();
             let first = t.hand(seat).first().map(|c| c.id.clone());
             let playing = t.stage() == TableStage::Playing;
             if !playing {
                 return;
             }
-            let ok = if has_trick {
+            let ok = if let Some((id, cards, opts)) = auto {
+                if id == "skip" {
+                    false
+                } else {
+                    let mut act = json!({"act": id, "cards": cards});
+                    if let Some(suit) = opts.get("suit").and_then(|v| v.as_str()) {
+                        act["suit"] = json!(suit);
+                    }
+                    self.action(seat, act, now).is_ok()
+                }
+            } else if has_trick {
                 self.action(seat, json!({"act":"pass_turn"}), now).is_ok()
             } else {
                 match first {
@@ -947,8 +1000,14 @@ impl Room {
                 }
             }
             Phase::Speak => {
-                if let Some(sp) = st.speaker() {
-                    let _ = self.action(sp, json!({"act":"speak_done"}), now);
+                let sp = st.speaker();
+                let ok = sp
+                    .map(|s| self.action(s, json!({"act":"speak_done"}), now).is_ok())
+                    .unwrap_or(false);
+                if !ok {
+                    // 说话人掉线后内核会拒收他的动作，这里硬跳一位，
+                    // 否则整桌人在「听某人描述」上无限等下去。
+                    self.force_skip_speaker(now);
                 }
             }
             Phase::Vote => {
@@ -1002,8 +1061,77 @@ impl Room {
                 }
                 self.start(now)
             }
+            "set_speaker" => self.set_speaker(seat, act, now),
+            "end_speak" => self.end_speak(seat, now),
             _ => self.action(seat, act, now),
         }
+    }
+
+    /// 房主手动指定下一位发言人：面对面局里常有人抢话、有人走神，
+    /// 与其等 45 秒超时，不如房主点了名就换。
+    fn set_speaker(&mut self, seat: u8, act: Value, now: i64) -> Result<(), String> {
+        if seat != 0 {
+            return Err("只有房主能指定发言人".into());
+        }
+        let target = act
+            .get("target")
+            .and_then(Value::as_u64)
+            .ok_or("缺少 target")? as u8;
+        let secs = self.phase_secs("speak", 45);
+        let st = self.state.as_mut().ok_or("还没开局")?;
+        if st.phase != Phase::Speak {
+            return Err("现在不是描述阶段".into());
+        }
+        if !st.alive().contains(&target) {
+            return Err("这个人已经出局".into());
+        }
+        let idx = st
+            .order
+            .iter()
+            .position(|s| *s == target)
+            .ok_or("没有这个座位")?;
+        st.turn_idx = idx;
+        self.rev += 1;
+        self.deadline_ms = now + secs * 1000;
+        self.broadcast_state();
+        Ok(())
+    }
+
+    /// 房主替当前发言人收尾（"说完了"）。
+    fn end_speak(&mut self, seat: u8, now: i64) -> Result<(), String> {
+        if seat != 0 {
+            return Err("只有房主能结束发言".into());
+        }
+        let sp = self
+            .state
+            .as_ref()
+            .and_then(|s| s.speaker())
+            .ok_or("现在不是描述阶段")?;
+        self.action(sp, json!({"act":"speak_done"}), now)
+    }
+
+    /// 说话人已经说不出来（掉线 / 内核拒收）时，硬把他跳过，别把一桌人锁死。
+    fn force_skip_speaker(&mut self, now: i64) {
+        let evs = {
+            let Some(st) = self.state.as_mut() else { return };
+            crate::deduction::skip_speaker(st)
+        };
+        if evs.is_empty() {
+            return;
+        }
+        self.rev += 1;
+        for ev in &evs {
+            self.events.push(json!(ev));
+            self.push(
+                None,
+                Msg::Event {
+                    rev: self.rev,
+                    ev: json!(ev),
+                },
+            );
+        }
+        self.after_change(now);
+        self.broadcast_state();
     }
 
     pub fn outcome_json(&self) -> Option<Value> {
@@ -1019,12 +1147,17 @@ impl Room {
             "winner": outcome.winner,
             "pair": {"a": outcome.pair.a, "b": outcome.pair.b},
             "rounds": outcome.rounds,
+            // 名单留给揭晓用，人数单列一份，前端不用数数组。
             "civilians": outcome.civilians,
             "undercovers": outcome.undercovers,
+            "civilian_count": outcome.civilians.len(),
+            "undercover_count": outcome.undercovers.len(),
         }))
     }
 
-    /// 把这一局的输赢换成分数变化：赢的一方收，输的一方付，零和。
+    /// 把这一局的输赢换成分数变化：每个输家付 `stake`，总额平分给赢家。
+    ///
+    /// 熟人局不做余额上限，账本允许为负；赢家不止一个时按人头均分，余数给第一个赢家。
     fn apply_settlement(&mut self) {
         let Some(st) = self.state.as_ref() else {
             return;
@@ -1032,10 +1165,6 @@ impl Room {
         let Some(outcome) = st.outcome.clone() else {
             return;
         };
-        let Some(book) = &self.score else { return };
-        if self.credits.len() != self.members.len() {
-            return;
-        }
         let winner_side = outcome.winner;
         let mut losers = Vec::new();
         let mut winners = Vec::new();
@@ -1053,42 +1182,64 @@ impl Room {
                 losers.push(i as u8);
             }
         }
-        let formula = self
-            .cfg
-            .params
-            .get("scoring_formula")
-            .and_then(Value::as_str)
-            .unwrap_or("stake");
-        let amount = book.amount(formula, 1, 0, 0).unwrap_or(book.stake);
-        self.last_deltas = book.settle(amount, &losers, &winners, &mut self.credits);
+        self.settle_zero_sum(&winners, &losers);
     }
 
-    /// 出牌类结算：赢家从每个还在桌上的人手里收 `stake × 倍数`，余额不足就收到 0 为止。
+    /// 零和结算：输家每人 −stake，赢家均分（余数给第一个赢家）。
+    fn settle_zero_sum(&mut self, winners: &[u8], losers: &[u8]) {
+        self.last_deltas.clear();
+        let stake = self.stake();
+        if stake <= 0 || winners.is_empty() || losers.is_empty() {
+            return;
+        }
+        if self.credits.len() != self.members.len() {
+            self.credits = vec![0; self.members.len()];
+        }
+        let mut deltas: Vec<(u8, i64)> = Vec::new();
+        let mut pot_actual = 0i64;
+        for &l in losers {
+            if let Some(c) = self.credits.get_mut(l as usize) {
+                // 输光为止：有初始分就不再透支，输家付得起多少付多少。
+                let pay = stake.min((*c).max(0));
+                if pay <= 0 {
+                    continue;
+                }
+                *c -= pay;
+                pot_actual += pay;
+                deltas.push((l, -pay));
+            }
+        }
+        if pot_actual <= 0 {
+            return;
+        }
+        let share = pot_actual / winners.len() as i64;
+        let rest = pot_actual - share * winners.len() as i64;
+        for (i, &w) in winners.iter().enumerate() {
+            let d = share + if i == 0 { rest } else { 0 };
+            if let Some(c) = self.credits.get_mut(w as usize) {
+                *c += d;
+                deltas.push((w, d));
+            }
+        }
+        deltas.sort_by_key(|(s, _)| *s);
+        self.last_deltas = deltas;
+    }
+
+    /// 出牌类结算：其余每人都付 `stake × 倍数` 给赢家。
     fn apply_cards_settlement(&mut self) {
         let Some(t) = &self.cards else { return };
         let Some(o) = t.outcome() else { return };
-        if self.credits.len() != self.members.len() {
-            return;
-        }
-        let amount = t.stake().max(0) * t.field("multiplier").max(1);
+        let stake = self.stake().max(0) * t.field("multiplier").max(1);
         let winner = o.winner as usize;
-        if winner >= self.members.len() {
+        if stake <= 0 || winner >= self.members.len() {
+            self.last_deltas.clear();
             return;
         }
-        let mut deltas = Vec::new();
-        let mut won = 0;
-        for i in 0..self.members.len() {
-            if i == winner || self.members[i].is_none() {
-                continue;
-            }
-            let pay = self.credits[i].clamp(0, amount);
-            self.credits[i] -= pay;
-            won += pay;
-            deltas.push((i as u8, -pay));
-        }
-        self.credits[winner] += won;
-        deltas.push((winner as u8, won));
-        self.last_deltas = deltas;
+        let losers: Vec<u8> = (0..self.members.len())
+            .filter(|i| *i != winner && self.members[*i].is_some())
+            .map(|i| i as u8)
+            .collect();
+        self.settle_zero_sum(&[winner as u8], &losers);
     }
 
     /// 结算只上报一次，避免房主轮询时刷屏。
@@ -1145,9 +1296,16 @@ impl Room {
             "deadline_ms": self.deadline_ms,
             "game": self.game_info(),
             "credits": self.credits,
-            "last_deltas": self.last_deltas,
+            "last_deltas": self
+                .last_deltas
+                .iter()
+                .map(|(s, d)| json!({"seat": s, "delta": d}))
+                .collect::<Vec<_>>(),
             "room_total": self.room_total,
+            "stake": self.stake(),
+            "start_credits": self.start_credits,
             "rev": self.rev,
+            "notice": self.notice,
         })
     }
 
@@ -1231,6 +1389,66 @@ mod tests {
     fn cfg() -> GameConfig {
         let v2 = crate::fixtures::v2("undercover");
         GameConfig::from_v2(&v2).unwrap()
+    }
+
+    #[test]
+    fn host_undercover_rate_is_fair() {
+        let mut room = new_room("111111");
+        for i in 1..=3u8 {
+            room.join(&format!("客{i}"), 1_000).unwrap();
+        }
+        let mut count = 0;
+        let mut rounds = 0;
+        for i in 0..200i64 {
+            let now = 1_700_000_000_000 + i * 977;
+            if room.start(now).is_err() {
+                break;
+            }
+            if room
+                .state
+                .as_ref()
+                .map(|s| s.roles[0] == Role::Undercover)
+                .unwrap_or(false)
+            {
+                count += 1;
+            }
+            rounds += 1;
+            room.back_to_lobby();
+        }
+        println!("房主当卧底 {count}/{rounds}");
+        assert!(rounds > 50, "样本太少");
+        assert!(count > 15 && count * 2 < rounds, "房主角色偏差太大");
+    }
+
+    /// 说话人掉线后到点必须自动跳过，不能把一桌人锁死。
+    #[test]
+    fn speak_timeout_skips_offline_speaker() {
+        let mut room = new_room("654321");
+        for i in 1..=4u8 {
+            room.join(&format!("客{i}"), 1_000).unwrap();
+        }
+        let mut now = 10_000;
+        room.start(now).unwrap();
+        for seat in 0..=4u8 {
+            let _ = room.action(seat, serde_json::json!({"act":"seen"}), now);
+        }
+        // 让 0..3 依次说完，轮到 4。
+        for _ in 0..5 {
+            let sp = room.state.as_ref().and_then(|s| s.speaker());
+            let Some(sp) = sp else { break };
+            if sp == 4 {
+                break;
+            }
+            room.action(sp, serde_json::json!({"act":"speak_done"}), now)
+                .unwrap();
+        }
+        assert_eq!(room.state.as_ref().and_then(|s| s.speaker()), Some(4));
+        // 4 号掉线（局中退出只是标离线）
+        room.leave(4);
+        now += 60_000;
+        room.tick(now);
+        let phase = room.state.as_ref().map(|s| s.phase.clone());
+        assert_ne!(phase, Some(Phase::Speak), "掉线的说话人应该被跳过");
     }
 
     /// 大厅里装上仓库那两份：卧底（能玩）+ 斗地主（出牌类）。
@@ -1344,22 +1562,85 @@ mod tests {
     }
 
     #[test]
-    fn credits_are_split_on_start_and_survive_rematch() {
+    fn credits_start_from_host_set_purse() {
         let mut room = new_room("123456");
         room.join("甲", 1).unwrap();
         room.join("乙", 2).unwrap();
         room.ready(1, true, 3).unwrap();
         room.ready(2, true, 3).unwrap();
-        // 房主设总额 300
-        room.set_room_total(300);
+        // 房主设「每人初始 100、每局底分 10」
+        room.set_room_total(10);
+        room.set_start_credits(100);
         room.start(10).unwrap();
-        let c = room.credits().to_vec();
-        assert_eq!(c, vec![100, 100, 100], "平分，余数给房主");
-        assert_eq!(c.iter().sum::<i64>(), 300);
+        assert_eq!(room.credits(), &[100, 100, 100], "开局每人一份初始积分");
 
-        // 再来一局：配置是 lobby_return=keep，分数带进下一局
+        // 再来一局：账本留在房间里，不重新发
         room.back_to_lobby();
         assert_eq!(room.credits(), &[100, 100, 100]);
+    }
+
+    #[test]
+    fn loser_never_pays_more_than_they_have() {
+        let mut room = new_room("123456");
+        room.join("甲", 1).unwrap();
+        room.join("乙", 2).unwrap();
+        room.set_room_total(50);
+        room.set_start_credits(20);
+        room.start(10).unwrap();
+        assert_eq!(room.credits(), &[20, 20, 20]);
+        // 底分比余额还大：按余额付，不出现负分
+        let w: Vec<u8> = vec![0];
+        let l: Vec<u8> = vec![1, 2];
+        let mut winners = vec![];
+        let mut losers = vec![];
+        let st = room.state.as_ref().unwrap();
+        for s in 0..3u8 {
+            if st.roles[s as usize].is_undercover_side() {
+                winners.push(s);
+            } else {
+                losers.push(s);
+            }
+        }
+        let _ = (w, l);
+        room.settle_zero_sum(&winners, &losers);
+        let credits = room.credits().to_vec();
+        assert!(credits.iter().all(|c| *c >= 0), "不该出现负分");
+        assert_eq!(credits.iter().sum::<i64>(), 60, "总分守恒");
+    }
+
+    #[test]
+    fn settlement_moves_stake_from_losers_to_winners() {
+        let mut room = new_room("123456");
+        room.join("甲", 1).unwrap();
+        room.join("乙", 2).unwrap();
+        room.set_room_total(10);
+        room.set_start_credits(100);
+        room.start(10).unwrap();
+        // 这一局谁赢由角色决定：按角色把输赢双方算清楚再对账。
+        let st = room.state.as_ref().unwrap();
+        let winners: Vec<u8> = (0..3u8)
+            .filter(|s| st.roles[*s as usize].is_undercover_side())
+            .collect();
+        let losers: Vec<u8> = (0..3u8)
+            .filter(|s| !st.roles[*s as usize].is_undercover_side())
+            .collect();
+        // 相遇就结束这一局，让结算只跑一次
+        room.state.as_mut().unwrap().outcome = Some(crate::model::Outcome {
+            winner: crate::model::Side::Undercover,
+            pair: st.pair.clone(),
+            rounds: 1,
+            civilians: losers.clone(),
+            undercovers: winners.clone(),
+        });
+        let _ = room.settled_view();
+        let credits = room.credits().to_vec();
+        assert_eq!(credits.iter().sum::<i64>(), 300, "零和：总分守恒");
+        for s in &losers {
+            assert_eq!(credits[*s as usize], 100 - 10);
+        }
+        for s in &winners {
+            assert_eq!(credits[*s as usize], 100 + 10 * losers.len() as i64);
+        }
     }
 
     #[test]
@@ -1375,7 +1656,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_zero_means_stake_times_seats_times_three() {
+    fn explicit_zero_means_no_scoring() {
         let mut room = new_room("123456");
         room.join("甲", 1).unwrap();
         room.join("乙", 2).unwrap();
@@ -1383,8 +1664,8 @@ mod tests {
         room.ready(2, true, 3).unwrap();
         room.set_room_total(0);
         room.start(10).unwrap();
-        // 显式设 0 = 按玩法默认：stake 10 × 3 人 × 3 局 = 90，平分正好 30
-        assert_eq!(room.credits(), &[30, 30, 30]);
+        // 显式设 0 = 不计分
+        assert!(room.credits().is_empty());
     }
 
     #[test]
@@ -1469,5 +1750,59 @@ mod tests {
         // 人到齐就够了，不需要谁点"准备"。
         room.start(0).unwrap();
         assert!(room.is_playing());
+    }
+}
+
+#[cfg(test)]
+mod uno_room_tests {
+    use super::*;
+
+    fn room_with_uno() -> Room {
+        let cfg = GameConfig::from_v2(&crate::fixtures::v2("undercover")).unwrap();
+        let mut room = Room::new(cfg, "654321".into(), "房主", 0);
+        room.set_games(crate::fixtures::v2_games(&["uno"]));
+        room.join("甲", 2).unwrap();
+        room.join("乙", 3).unwrap();
+        room.join("丙", 4).unwrap();
+        room.select_game("uno").unwrap();
+        room
+    }
+
+    #[test]
+    fn uno_room_plays_to_settlement() {
+        let mut room = room_with_uno();
+        room.set_start_credits(100);
+        room.set_room_total(10);
+        room.start(0).unwrap();
+
+        for seat in 0..4u8 {
+            let v = room.view_for(seat).unwrap();
+            assert_eq!(v["hand"].as_array().unwrap().len(), 7, "座位 {seat}");
+            assert!(v["table"]["top"].is_object());
+            assert!(!v["table"]["suit"].as_str().unwrap().is_empty());
+        }
+
+        for _ in 0..6000 {
+            let Some(v) = room.view_for(0) else { break };
+            if v["outcome"].is_object() {
+                break;
+            }
+            let turn = v["phase"]["turn"].as_u64().unwrap() as u8;
+            let tv = room.view_for(turn).unwrap();
+            let legal = tv["legal"].as_array().cloned().unwrap_or_default();
+            if legal.is_empty() {
+                room.action(turn, json!({"act":"draw_one"}), 1).ok();
+            } else {
+                let card = legal[0].as_str().unwrap().to_string();
+                room.action(turn, json!({"act":"play_card","cards":[card],"suit":"red"}), 1)
+                    .ok();
+            }
+        }
+
+        let snapshot = room.snapshot();
+        assert!(snapshot["outcome"].is_object(), "UNO 应该能打到结算");
+        assert!(room.settled_view().is_some(), "结算只上报一次");
+        let credits = room.credits().to_vec();
+        assert_eq!(credits.iter().sum::<i64>(), 400, "底分只在桌上流动，总分守恒");
     }
 }

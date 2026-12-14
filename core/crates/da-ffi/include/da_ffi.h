@@ -327,8 +327,10 @@ DaGameHost *da_game_host_new(const char *name, uint16_t port);
 void da_game_host_free(DaGameHost *host);
 /// 实际监听端口（发现包用）。
 uint16_t da_game_host_port(DaGameHost *host);
-/// 房间总分（credits）；0 = 按玩法默认（stake × 人数 × 3）。大厅阶段设置，开局锁定。
+/// 每局底分：输家每人付这么多给赢家。0 = 不计分。大厅阶段设置。
 void da_game_host_set_credits(DaGameHost *host, int64_t total);
+/// 每人初始积分：开局按这个发，之后按底分流动。大厅阶段设置。
+void da_game_host_set_start_credits(DaGameHost *host, int64_t credits);
 
 /// 按配置目录刷新房主的玩法表（装完/回滚后调）。返回本机玩法数量，-1 参数错。
 int32_t da_game_host_load_games(DaGameHost *host);

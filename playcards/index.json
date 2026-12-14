@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "rev": 2,
+  "rev": 3,
   "items": [
     {
       "id": "undercover",
@@ -27,7 +27,7 @@
       "url": "uno.json",
       "min_abi": 20,
       "revoked": false,
-      "show": false
+      "show": true
     },
     {
       "id": "holdem",

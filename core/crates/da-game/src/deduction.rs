@@ -93,6 +93,7 @@ impl DeductionKernel {
             pending: vec![None; n],
             revote: false,
             tally: None,
+            ballots: Vec::new(),
             eliminated: Vec::new(),
             revealed: Vec::new(),
             outcome: None,
@@ -204,6 +205,11 @@ impl DeductionKernel {
                 ev.push(Event::Voted { seat, votes_in });
                 let alive = st.alive();
                 if votes_in as usize == alive.len() {
+                    // 票都进来了：把谁投给谁记下来，供各端画箭头、算票数。
+                    st.ballots = alive
+                        .iter()
+                        .filter_map(|s| st.pending[*s as usize].map(|t| (*s, t)))
+                        .collect();
                     let tally = tally_votes(st, &alive);
                     ev.push(Event::VotesRevealed {
                         tally: tally.clone(),
@@ -304,8 +310,17 @@ impl DeductionKernel {
                 alive,
                 spoken,
                 tally: st.tally.clone(),
+                ballots: st.ballots.clone(),
                 eliminated: st.eliminated.clone(),
-                revealed: st.revealed.clone(),
+                // 结算了就把所有人的身份摊开，牌桌上能直接看到谁是卧底、谁是白板。
+                revealed: if st.outcome.is_some() {
+                    st.seats
+                        .iter()
+                        .map(|s| (s.seat, st.roles[s.seat as usize]))
+                        .collect()
+                } else {
+                    st.revealed.clone()
+                },
             },
         }
     }
@@ -355,6 +370,7 @@ fn begin_vote(st: &mut DeductionState, revote: bool, ev: &mut Vec<Event>) {
     st.revote = revote;
     st.pending = vec![None; st.n()];
     st.tally = None;
+    st.ballots.clear();
     ev.push(Event::VoteStart {
         round: st.round,
         revote,
@@ -431,6 +447,28 @@ fn next_round(cfg: &GameConfig, st: &mut DeductionState, after: Option<u8>, ev: 
             speaker,
         });
     }
+}
+
+/// 把一个说不了话的人跳过：顺序指针往前挪一位，越界就进投票。
+///
+/// 说话人掉线后客户端不会再回 `SpeakDone`，内核也会拒收他的动作，
+/// 房主侧只能直接改状态，否则整桌人在「听某人描述」上无限等下去。
+pub fn skip_speaker(st: &mut DeductionState) -> Vec<Event> {
+    let mut ev = Vec::new();
+    if st.phase != Phase::Speak {
+        return ev;
+    }
+    st.turn_idx += 1;
+    if st.turn_idx >= st.order.len() {
+        begin_vote(st, false, &mut ev);
+    } else {
+        let speaker = st.order[st.turn_idx];
+        ev.push(Event::SpeakStart {
+            round: st.round,
+            speaker,
+        });
+    }
+    ev
 }
 
 fn finish(st: &mut DeductionState, winner: Side, ev: &mut Vec<Event>) {

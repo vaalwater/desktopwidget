@@ -131,6 +131,9 @@ pub struct DeductionState {
     pub pending: Vec<Option<u8>>,
     pub revote: bool,
     pub tally: Option<Vec<(u8, u8)>>,
+    /// 上一轮公开的票：`(投票人, 被投人)`。留到下一轮开始投票为止，用来在桌面画箭头。
+    #[serde(default)]
+    pub ballots: Vec<(u8, u8)>,
     pub eliminated: Vec<u8>,
     pub revealed: Vec<(u8, Role)>,
     pub outcome: Option<Outcome>,
@@ -220,6 +223,9 @@ pub struct TableView {
     pub alive: Vec<u8>,
     pub spoken: Vec<u8>,
     pub tally: Option<Vec<(u8, u8)>>,
+    /// 刚揭晓的票：谁投了谁，客户端据此画箭头。
+    #[serde(default)]
+    pub ballots: Vec<(u8, u8)>,
     pub eliminated: Vec<u8>,
     pub revealed: Vec<(u8, Role)>,
 }

@@ -135,6 +135,9 @@ struct Pointer {
 pub struct ConfigStore {
     root: PathBuf,
     abi: u16,
+    /// 正文解析结果。切换玩法时 `list()` 会被连着调几次，108 张牌的 JSON
+    /// 每调一次重解析一遍，界面上就是几百毫秒的"点了没反应"。按 id+sha 缓存。
+    cache: std::sync::Mutex<std::collections::HashMap<(String, String), V2Config>>,
 }
 
 impl ConfigStore {
@@ -142,6 +145,7 @@ impl ConfigStore {
         Self {
             root: root.into(),
             abi,
+            cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -267,10 +271,21 @@ impl ConfigStore {
     /// 只用缓存，不回落。缓存坏了顺手清掉指针，下次直接走内置。
     pub fn cached(&self, id: &str) -> Option<V2Config> {
         let sha = self.current_sha(id)?;
+        let key = (id.to_string(), sha.clone());
+        if let Ok(c) = self.cache.lock() {
+            if let Some(hit) = c.get(&key) {
+                return Some(hit.clone());
+            }
+        }
         let path = self.body_path(id, &sha);
         let text = fs::read_to_string(&path).ok()?;
         match V2Config::parse(&text) {
-            Ok(c) if c.id == id => Some(c),
+            Ok(c) if c.id == id => {
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.insert(key, c.clone());
+                }
+                Some(c)
+            }
             _ => {
                 let _ = fs::remove_file(self.dir(id).join("current"));
                 None
