@@ -468,6 +468,7 @@ struct CloudMapSheet: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var radar = RadarProvider.shared
     @StateObject private var satellite = FY4BProvider.shared
+    @ObservedObject private var env = EnvEngine.shared
     @State private var hours: [WeatherHour] = []
     @State private var mode: CloudLayerMode
     @State private var frameIndex = 0
@@ -540,6 +541,10 @@ struct CloudMapSheet: View {
                         playing = true
                         if mode == .satellite { satellite.load() }
                     }
+                    HStack {
+                        Spacer(minLength: 0)
+                        windBadge
+                    }
                     Spacer()
                 }
                 .padding(.horizontal, 14)
@@ -594,12 +599,12 @@ struct CloudMapSheet: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Text("数据来源：雷达 RainViewer · 风云 FY-4B/NSMC · 预报 Open-Meteo · 底图 Apple 地图")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.62))
+                        .font(.system(size: 9))
+                        .foregroundStyle(.white.opacity(0.55))
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Text("历史帧之后按风场/雷达外推，只表示移动方向，不是定量预报。")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.5))
+                        .font(.system(size: 9))
+                        .foregroundStyle(.white.opacity(0.42))
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(12)
@@ -636,6 +641,40 @@ struct CloudMapSheet: View {
             if mode == .satellite { frameIndex = 0; playing = count > 1 }
         }
         .preferredColorScheme(.dark)
+    }
+
+    /// 云图上的实时风场标注：箭头指向风的去向，文字给出来向、风级与风速。
+    private var windBadge: some View {
+        HStack(spacing: 6) {
+            ZStack {
+                Circle()
+                    .fill(.white.opacity(0.10))
+                    .frame(width: 22, height: 22)
+                if env.windSummary.isEmpty {
+                    Image(systemName: "wind")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                } else {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(Color(red: 0.55, green: 0.88, blue: 0.98))
+                        .rotationEffect(.degrees(env.windDirectionDeg + 180))
+                }
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                Text(env.windSummary.isEmpty ? "风力 —" : env.windSummary)
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .monospacedDigit()
+                Text("风向 · 风力")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.5))
     }
 
     private func legend(colorFrom: Color, colorTo: Color, text: String) -> some View {

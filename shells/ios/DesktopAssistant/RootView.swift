@@ -474,12 +474,6 @@ struct EnvironmentView: View {
                     .lineLimit(2)
                     .frame(width: 54, alignment: .leading)
             }
-
-            if env.showCloudMap {
-                Image(systemName: "map")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.45))
-            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)

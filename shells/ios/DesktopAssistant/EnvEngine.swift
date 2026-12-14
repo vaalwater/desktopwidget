@@ -13,8 +13,12 @@ final class EnvEngine: ObservableObject {
     @Published private(set) var attached = false
     @Published private(set) var weatherText = "天气 —"
     @Published private(set) var weatherDetail = ""
-    @Published private(set) var weatherIcon = "cloud"
+    @Published private(set) var weatherIcon = "cloud.fill"
     @Published private(set) var temperature = "--"
+    /// 实时风速（km/h）与风向（度的来向），用于云图上的风力/风向标注。
+    @Published private(set) var windSpeedKmh: Double = 0
+    @Published private(set) var windDirectionDeg: Double = 0
+    @Published private(set) var windSummary = ""
     @Published private(set) var placeName = ""
     @Published private(set) var isMuted = false
     /// 天气卡片点开后的云图开关；关闭后卡片只刷新天气，不打开云图。
@@ -253,19 +257,28 @@ final class EnvEngine: ObservableObject {
         case .locating:
             weatherText = "定位中"
             weatherDetail = "正在获取天气"
-            weatherIcon = "location"
+            weatherIcon = "location.fill"
             temperature = "--"
+            windSpeedKmh = 0
+            windDirectionDeg = 0
+            windSummary = ""
         case .denied, .unauthorized:
             weatherText = "天气 —"
             weatherDetail = "允许定位后显示实时天气"
-            weatherIcon = "cloud"
+            weatherIcon = "cloud.fill"
             temperature = "--"
+            windSpeedKmh = 0
+            windDirectionDeg = 0
+            windSummary = ""
         case .ready:
             guard let now = service.now else {
                 weatherText = "天气 —"
                 weatherDetail = service.lastError ?? "暂时取不到天气"
-                weatherIcon = "cloud"
+                weatherIcon = "cloud.fill"
                 temperature = "--"
+                windSpeedKmh = 0
+                windDirectionDeg = 0
+                windSummary = ""
                 return
             }
             let text = weatherConditionText(code: now.code, windKmh: now.wind)
@@ -273,6 +286,9 @@ final class EnvEngine: ObservableObject {
             weatherIcon = weatherIconName(code: now.code, windKmh: now.wind)
             temperature = "\(Int(now.temp.rounded()))°"
             weatherDetail = placeName.isEmpty ? "实时天气" : placeName
+            windSpeedKmh = now.wind
+            windDirectionDeg = now.windDir
+            windSummary = "\(windDirectionText(now.windDir)) \(beaufortLevel(kmh: now.wind))级 · \(Int(now.wind.rounded())) km/h"
             if let shell, lastWeatherCode != now.code {
                 lastWeatherCode = now.code
                 da_shell_set_weather_code(shell, UInt32(now.code), Float(now.wind))

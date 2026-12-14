@@ -82,18 +82,36 @@ func weatherConditionText(code: Int, windKmh: Double = 0) -> String {
     }
 }
 
-/// WMO 天气码 → 彩色贴图图标（Resources/weather/*.png，菜单预报用）。
+/// WMO 天气码 → SF Symbol 名称（iOS 没有彩色贴图资源，直接用系统符号）。
 func weatherIconName(code: Int, windKmh: Double = 0) -> String {
     if windKmh >= 38, code <= 3 { return "wind" }
     switch code {
-    case 0, 1: return "sun"
-    case 2: return "partly"
-    case 3, 45, 48: return "cloud"
+    case 0, 1: return "sun.max.fill"
+    case 2: return "cloud.sun.fill"
+    case 3, 45, 48: return "cloud.fill"
     case 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99:
-        return "rain"
-    case 71, 73, 75, 77, 85, 86: return "snow"
-    default: return "partly"
+        return "cloud.rain.fill"
+    case 71, 73, 75, 77, 85, 86: return "cloud.snow.fill"
+    default: return "cloud.sun.fill"
     }
+}
+
+/// 蒲福风级（km/h → 0…12 级），用于云图上的风力标注。
+func beaufortLevel(kmh: Double) -> Int {
+    let thresholds: [Double] = [1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118]
+    for (index, upper) in thresholds.enumerated() where kmh < upper {
+        return index
+    }
+    return 12
+}
+
+/// 风向（度的来向）→ 中文八方位，例如 0° = 北风。
+func windDirectionText(_ degrees: Double) -> String {
+    let names = ["北风", "东北风", "东风", "东南风", "南风", "西南风", "西风", "西北风"]
+    let normalized = (degrees.truncatingRemainder(dividingBy: 360) + 360)
+        .truncatingRemainder(dividingBy: 360)
+    let index = Int(((normalized + 22.5) / 45).rounded(.down)) % names.count
+    return names[index]
 }
 
 struct WeatherPlace {
