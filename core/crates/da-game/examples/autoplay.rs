@@ -140,7 +140,79 @@ fn decide_shed(seat: u8, view: &Value) -> Option<Value> {
     Some(act)
 }
 
+/// 斗地主：只会叫分和出单张/对子/三张，压不过就过。
+/// 够了——假人只负责把一局推到底，牌技不重要。
+fn decide_trick(seat: u8, view: &Value) -> Option<Value> {
+    let _ = seat;
+    if view.get("over").map(|o| !o.is_null()).unwrap_or(false) {
+        return None;
+    }
+    if view.get("my_turn").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let phase = view.get("phase").and_then(Value::as_str).unwrap_or("");
+    let hand: Vec<Value> = view
+        .get("hand")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if hand.is_empty() {
+        return None;
+    }
+    if phase == "bid" {
+        let top = view
+            .get("bids")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_i64).max().unwrap_or(0))
+            .unwrap_or(0);
+        // 没人叫就 1 分接盘，否则不叫，别让三个人全抢。
+        let score = if top == 0 { 1 } else { 0 };
+        return Some(serde_json::json!({"act":"bid","score":score}));
+    }
+    if phase != "play" {
+        return None;
+    }
+    let mut cards: Vec<(i64, String)> = hand
+        .iter()
+        .filter_map(|c| {
+            Some((
+                c.get("rank")?.as_i64()?,
+                c.get("id")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    cards.sort_by_key(|(r, _)| *r);
+
+    let last = view.get("last").filter(|l| !l.is_null());
+    let Some(l) = last else {
+        // 领出：最小的一张。
+        return Some(serde_json::json!({"act":"play_cards","cards":[cards[0].1.clone()]}));
+    };
+    let pattern = l.get("pattern").and_then(Value::as_str).unwrap_or("");
+    let key = l.get("key").and_then(Value::as_i64).unwrap_or(0);
+    let need = match pattern {
+        "single" => 1,
+        "pair" => 2,
+        "triple" => 3,
+        _ => 0,
+    };
+    if need > 0 {
+        let mut by_rank: std::collections::BTreeMap<i64, Vec<String>> = Default::default();
+        for (r, id) in &cards {
+            by_rank.entry(*r).or_default().push(id.clone());
+        }
+        if let Some((_, ids)) = by_rank.iter().find(|(r, ids)| **r > key && ids.len() >= need) {
+            let pick = ids[..need].to_vec();
+            return Some(serde_json::json!({"act":"play_cards","cards":pick}));
+        }
+    }
+    Some(serde_json::json!({"act":"pass_turn"}))
+}
+
 fn decide(seat: u8, view: &Value) -> Option<Value> {
+    if view.get("kind").and_then(Value::as_str) == Some("trick") {
+        return decide_trick(seat, view);
+    }
     // 出牌类的视图带 others；卧底那套没有。
     if view.get("others").is_some() {
         return decide_shed(seat, view);

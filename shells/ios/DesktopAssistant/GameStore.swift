@@ -115,6 +115,76 @@ struct ShedView: Equatable {
     var credits: [Int]
 }
 
+/// 斗地主（trick 引擎）里的一张牌。
+struct DdzCard: Identifiable, Equatable {
+    var id: String
+    var suit: String
+    var rank: Int
+    var label: String
+}
+
+/// 桌面上正等着被压的那一手。
+struct DdzPlay: Equatable {
+    var pattern: String
+    var key: Int
+    var seat: Int?
+    var cards: [String]
+}
+
+/// 出牌类里 trick 引擎（斗地主）的视图。
+struct DdzView: Equatable {
+    var seat: Int
+    var phase: String
+    var turn: Int
+    var myTurn: Bool
+    var hand: [DdzCard]
+    var counts: [Int: Int]
+    var landlord: Int?
+    var kitty: [DdzCard]
+    var bids: [Int]
+    var last: DdzPlay?
+    var multiplier: Int
+    var winner: Int?
+    var side: String?
+    var credits: [Int]
+
+    /// 手牌按点数、花色排好——叠着显示时右边那张会盖住左边的，顺序乱了会看不清。
+    var ddzSortedHand: [DdzCard] {
+        let suitOrder = ["spade": 0, "heart": 1, "club": 2, "diamond": 3, "joker": 4]
+        return hand.sorted {
+            $0.rank == $1.rank
+                ? (suitOrder[$0.suit] ?? 9) < (suitOrder[$1.suit] ?? 9)
+                : $0.rank < $1.rank
+        }
+    }
+
+    var playing: Bool { phase == "play" }
+    var bidding: Bool { phase == "bid" }
+    var over: Bool { winner != nil }
+
+    static func rankLabel(_ r: Int) -> String {
+        switch r {
+        case 11: return "J"
+        case 12: return "Q"
+        case 13: return "K"
+        case 14: return "A"
+        case 15: return "2"
+        case 16: return "小"
+        case 17: return "大"
+        default: return String(r)
+        }
+    }
+
+    /// 这一手是地主赢还是农民赢。
+    var winnerTitle: String {
+        switch side {
+        case "landlord": return "地主获胜"
+        case "farmer": return "农民获胜"
+        default: return "本局结束"
+        }
+    }
+}
+
 struct ShedOutcome: Equatable {
     var winner: Int
     var reason: String
@@ -216,6 +286,8 @@ final class GameStore: ObservableObject {
     @Published private(set) var tableSeats: [GameSeatPublic] = []
     /// 出牌类玩法的桌面（UNO）；有它的时候界面走另一套布局。
     @Published private(set) var shed: ShedView?
+    /// 斗地主牌桌（trick 引擎）。
+    @Published private(set) var ddz: DdzView?
     @Published private(set) var view: GameView?
     @Published private(set) var outcome: GameOutcome?
     @Published private(set) var code = ""
@@ -664,6 +736,11 @@ final class GameStore: ObservableObject {
 
     private func apply(viewJSON v: [String: Any]) {
         guard let seat = v["seat"] as? Int else { return }
+        // 斗地主是 trick 引擎，牌桌形状和 UNO 也不同，先按 kind 摘出去。
+        if v["kind"] as? String == "trick" {
+            applyDdz(v, seat: seat)
+            return
+        }
         // 出牌类的视图带 `others`（别人只剩几张），和卧底那套不是一种形状。
         if v["others"] != nil {
             applyShed(v, seat: seat)
@@ -736,6 +813,50 @@ final class GameStore: ObservableObject {
         return ShedCard(id: id, color: d["color"] as? String ?? "", value: value)
     }
 
+    /// 斗地主：手牌可多选，别人只给张数，桌面留着上一手和底牌。
+    private func applyDdz(_ v: [String: Any], seat: Int) {
+        func card(_ d: [String: Any]) -> DdzCard? {
+            guard let id = d["id"] as? String else { return nil }
+            let rank = d["rank"] as? Int ?? 0
+            return DdzCard(id: id, suit: d["suit"] as? String ?? "", rank: rank, label: DdzView.rankLabel(rank))
+        }
+        let hand = (v["hand"] as? [[String: Any]] ?? []).compactMap(card)
+        var counts: [Int: Int] = [:]
+        for row in v["seats"] as? [[String: Any]] ?? [] {
+            if let s = row["seat"] as? Int, let c = row["count"] as? Int { counts[s] = c }
+        }
+        counts[seat] = hand.count
+
+        var last: DdzPlay?
+        if let l = v["last"] as? [String: Any], let pattern = l["pattern"] as? String {
+            last = DdzPlay(pattern: pattern, key: l["key"] as? Int ?? 0,
+                           seat: l["seat"] as? Int, cards: l["cards"] as? [String] ?? [])
+        }
+        var winner: Int?
+        var side: String?
+        if let o = v["over"] as? [String: Any] {
+            winner = o["winner"] as? Int
+            side = o["side"] as? String
+        }
+
+        ddz = DdzView(
+            seat: seat,
+            phase: v["phase"] as? String ?? "",
+            turn: v["turn"] as? Int ?? 0,
+            myTurn: v["my_turn"] as? Bool ?? false,
+            hand: hand,
+            counts: counts,
+            landlord: v["landlord"] as? Int,
+            kitty: (v["kitty"] as? [[String: Any]] ?? []).compactMap(card),
+            bids: v["bids"] as? [Int] ?? [],
+            last: last,
+            multiplier: max(1, v["multiplier"] as? Int ?? 1),
+            winner: winner,
+            side: side,
+            credits: v["credits"] as? [Int] ?? []
+        )
+    }
+
     private func applyShed(_ v: [String: Any], seat: Int) {
         let phase = v["phase"] as? [String: Any] ?? [:]
         let table = v["table"] as? [String: Any] ?? [:]
@@ -774,6 +895,11 @@ final class GameStore: ObservableObject {
     }
 
     func drawCard() { send(["act": "draw_one"]) }
+
+    /// 斗地主：出选中的这几张，过牌，或叫分。
+    func playDdz(_ ids: [String]) { send(["act": "play_cards", "cards": ids]) }
+    func passDdz() { send(["act": "pass_turn"]) }
+    func bidDdz(_ score: Int) { send(["act": "bid", "score": score]) }
 
     private func readString(_ body: (UnsafeMutablePointer<CChar>, Int) -> Int32) -> String {
         var buf = [CChar](repeating: 0, count: GameStore.bufSize)

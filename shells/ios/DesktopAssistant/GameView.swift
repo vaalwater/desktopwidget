@@ -14,6 +14,8 @@ struct SeatDot: Identifiable {
     var tally: Int = 0
     var revealedRole: String?
     var isAuto: Bool = false
+    /// 头像上挂的小标签（斗地主的「地主」）。
+    var tag: String?
     /// 出牌类玩法里手上还剩几张；nil 表示这个玩法不显示张数。
     var count: Int?
     /// 房间分数；nil 表示这局不计分。
@@ -318,6 +320,16 @@ struct SeatBadge: View {
                         .foregroundStyle(Color(hex: 0xB98CFF))
                         .offset(x: -size * 0.32, y: -size * 0.30)
                 }
+                if let tag = dot.tag, dot.alive {
+                    Text(tag)
+                        .font(.system(size: 9, weight: .heavy))
+                        .foregroundStyle(Color(hex: 0x0E141B))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color(hex: 0xE8B34B), in: Capsule())
+                        .offset(y: size * 0.36)
+                        .allowsHitTesting(false)
+                }
                 if dot.uno && dot.alive {
                     UnoBadge()
                         .offset(y: -size * 0.56)
@@ -539,6 +551,8 @@ struct GameRoomView: View {
     private var content: some View {
         if game.mode == .idle {
             entry
+        } else if let d = game.ddz {
+            ddzTable(d)
         } else if let shed = game.shed {
             unoTable(shed)
         } else if let outcome = game.outcome {
@@ -1320,6 +1334,10 @@ struct GameRoomView: View {
     @State private var unoFlash: Set<Int> = []
     @State private var unoBalanceNew = false
     @State private var pickedCard: String?
+    @State private var ddzPicked: Set<String> = []
+    @State private var ddzFlying = false
+    @State private var ddzFlash: Set<Int> = []
+    @State private var ddzBalanceNew = false
     @State private var wildPick: ShedCard?
 
     private func unoColor(_ name: String) -> Color {
@@ -1600,6 +1618,488 @@ struct GameRoomView: View {
                 .font(.system(size: 11, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(.white.opacity(0.6))
+            if game.isHost {
+                primaryButton(title: "再来一局", enabled: true) { game.restart() }
+                    .padding(.top, 4)
+            } else {
+                Text("等房主再开一局")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+        }
+        .padding(.horizontal, 6)
+    }
+
+    // MARK: 斗地主
+
+    private func ddzName(_ seat: Int) -> String {
+        if seat == game.ddz?.seat { return "我" }
+        return game.seats.first { $0.seat == seat }?.name ?? "座位\(seat)"
+    }
+
+    private func ddzPatternName(_ key: String) -> String {
+        switch key {
+        case "single": return "单张"
+        case "pair": return "对子"
+        case "triple": return "三张"
+        case "triple_one": return "三带一"
+        case "triple_two": return "三带二"
+        case "straight": return "顺子"
+        case "pairs_run": return "连对"
+        case "plane": return "飞机"
+        case "bomb": return "炸弹"
+        case "rocket": return "王炸"
+        default: return key
+        }
+    }
+
+    private func ddzSuitGlyph(_ suit: String) -> String {
+        switch suit {
+        case "spade": return "♠"
+        case "heart": return "♥"
+        case "club": return "♣"
+        case "diamond": return "♦"
+        default: return ""
+        }
+    }
+
+    private func ddzTable(_ d: DdzView) -> some View {
+        let names = Dictionary(uniqueKeysWithValues: game.seats.map { ($0.seat, $0) })
+        let seats = [d.seat] + d.counts.keys.filter { $0 != d.seat }.sorted()
+        let deltas = game.lastDeltas
+        let moves = creditTransfers(deltas)
+        let dots = seats.map { seat -> SeatDot in
+            let info = names[seat]
+            let fresh = d.credits.indices.contains(seat) ? d.credits[seat] : nil
+            // 结算时先按老余额显示，飞完再跳到新值。
+            let shown = ddzBalanceNew ? fresh : fresh.map { $0 - (deltas[seat] ?? 0) }
+            return SeatDot(
+                seat: seat,
+                name: info?.name ?? "座位\(seat)",
+                host: info?.host ?? (seat == 0),
+                online: info?.online ?? true,
+                tag: seat == d.landlord ? "地主" : nil,
+                count: d.counts[seat],
+                credits: game.roomTotal > 0 ? shown : nil
+            )
+        }
+
+        return GeometryReader { geo in
+            // 横屏：牌桌摆左边，手牌和按钮摆右边，牌面能开得更大。
+            let wide = geo.size.width > geo.size.height
+            Group {
+                if wide {
+                    HStack(spacing: 6) {
+                        ddzRing(d, dots: dots, moves: moves)
+                            .frame(width: geo.size.width * 0.42)
+                        VStack(spacing: 6) {
+                            ddzTopBar(d, wide: true) { toggleLandscape(false) }
+                            if d.over { ddzBanner(d) }
+                            Spacer(minLength: 0)
+                            if d.over { ddzResult(d) } else { ddzHand(d) }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    VStack(spacing: 8) {
+                        ddzTopBar(d, wide: false) { toggleLandscape(true) }
+                        if d.over { ddzBanner(d) }
+                        ddzRing(d, dots: dots, moves: moves)
+                            .frame(maxHeight: .infinity)
+                        if d.over { ddzResult(d) } else { ddzHand(d) }
+                    }
+                }
+            }
+            .padding(.top, 2)
+            .padding(.bottom, 4)
+            .padding(.horizontal, wide ? 2 : 0)
+        }
+        .task(id: "ddz-\(d.winner ?? -1)-\(d.credits)") {
+            guard d.winner != nil else {
+                ddzFlying = false
+                ddzFlash = []
+                ddzBalanceNew = false
+                return
+            }
+            ddzBalanceNew = false
+            ddzFlash = []
+            ddzFlying = !moves.isEmpty
+            guard ddzFlying else {
+                ddzBalanceNew = true
+                return
+            }
+            try? await Task.sleep(nanoseconds: 820_000_000)
+            withAnimation(.easeOut(duration: 0.26)) {
+                ddzBalanceNew = true
+                ddzFlying = false
+            }
+            try? await Task.sleep(nanoseconds: 170_000_000)
+            ddzFlash = Set(deltas.filter { $0.value != 0 }.keys)
+            try? await Task.sleep(nanoseconds: 620_000_000)
+            withAnimation(.easeOut(duration: 0.3)) { ddzFlash = [] }
+        }
+        .sheet(isPresented: $showRules) { rulesSheet }
+        .onChange(of: d.turn) { _, _ in ddzPicked = [] }
+        .onChange(of: d.phase) { _, _ in ddzPicked = [] }
+        .onDisappear { restorePortrait() }
+    }
+
+    /// 顶栏：玩法说明、倍数、底牌，右边一个横竖屏切换。
+    private func ddzTopBar(_ d: DdzView, wide: Bool, rotate: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Button { showRules = true } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(d.over ? "本局结束" : "斗地主")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.white.opacity(0.8))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.07), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            if let landlord = d.landlord {
+                let meLandlord = landlord == d.seat
+                Text(meLandlord ? "我是地主" : "我是农民")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(meLandlord ? Color(hex: 0xE8B34B) : Color(hex: 0x3DDC97))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        (meLandlord ? Color(hex: 0xE8B34B) : Color(hex: 0x3DDC97)).opacity(0.15),
+                        in: Capsule()
+                    )
+            }
+            if d.multiplier > 1 {
+                Text("倍数 ×\(d.multiplier)")
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color(hex: 0xE8B34B))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color(hex: 0xE8B34B).opacity(0.15), in: Capsule())
+            }
+            Spacer()
+            if !d.kitty.isEmpty {
+                HStack(spacing: 3) {
+                    Text("底")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.4))
+                    ForEach(d.kitty) { c in ddzMiniCard(c) }
+                }
+            }
+            Button(action: rotate) {
+                Image(systemName: wide ? "rectangle.portrait" : "rectangle")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .padding(6)
+                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 6)
+    }
+
+    /// 座位环（含桌面中央）。
+    private func ddzRing(_ d: DdzView, dots: [SeatDot], moves: [CreditTransfer]) -> some View {
+        SeatRing(
+            seats: dots,
+            mySeat: d.seat,
+            speaking: d.over ? nil : d.turn,
+            transfers: ddzFlying ? moves : [],
+            flashSeats: ddzFlash
+        ) {
+            ddzCenter(d)
+        }
+    }
+
+    private func toggleLandscape(_ toLandscape: Bool) {
+        // 先把允许的方向改掉，再请求旋转，否则系统会把请求顶回来。
+        AppOrientation.landscape = toLandscape
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first
+        else { return }
+        let prefs = UIWindowScene.GeometryPreferences.iOS(
+            interfaceOrientations: toLandscape ? .landscapeRight : .portrait
+        )
+        scene.requestGeometryUpdate(prefs) { err in
+            NSLog("rotate failed: \(err)")
+        }
+        UIViewController.attemptRotationToDeviceOrientation()
+    }
+
+    /// 离开牌桌时把方向放回竖屏——不然退出去还横着，别的页面也没法转回来。
+    private func restorePortrait() {
+        guard AppOrientation.landscape else { return }
+        toggleLandscape(false)
+    }
+
+    /// 桌面中央：上一手牌是什么，谁出的，等谁出。
+    private func ddzCenter(_ d: DdzView) -> some View {
+        VStack(spacing: 8) {
+            if let last = d.last, !last.cards.isEmpty {
+                HStack(spacing: 3) {
+                    ForEach(last.cards, id: \.self) { id in
+                        if let c = d.hand.first(where: { $0.id == id }) {
+                            ddzMiniCard(c)
+                        } else {
+                            // 别人出的牌本地没有实体，按 id 反推个样子出来。
+                            ddzGhostCard(id)
+                        }
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text(ddzPatternName(last.pattern))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color(hex: 0xE8B34B))
+                    if let seat = last.seat {
+                        Text("\(ddzName(seat)) 出的")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                }
+            } else if d.playing {
+                Text("新一轮，随便出")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.45))
+            } else if d.bidding {
+                VStack(spacing: 4) {
+                    Text("叫分")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                    Text("最高 \(d.bids.max() ?? 0) 分")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.45))
+                }
+            }
+            if !d.over {
+                Text(d.myTurn ? "轮到你" : "等 \(ddzName(d.turn)) \(d.bidding ? "叫分" : "出牌")")
+                    .font(.system(size: 11))
+                    .foregroundStyle(d.myTurn ? Color(hex: 0x3DDC97) : .white.opacity(0.45))
+            }
+        }
+    }
+
+    /// 自己的手牌：可多选，选中的抬起来。
+    private func ddzHand(_ d: DdzView) -> some View {
+        VStack(spacing: 8) {
+            // 17~20 张一屏放不下，按真实牌桌那样叠着排：
+            // 每张只露左侧一条，选中的抬起来盖住右边。
+            GeometryReader { geo in
+                let cards = d.ddzSortedHand
+                let width = max(geo.size.width - 24, 120)
+                let step = cards.count > 1
+                    ? max(16, min(52, (width - 52) / CGFloat(cards.count - 1)))
+                    : 52
+                ZStack(alignment: .topLeading) {
+                    ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
+                        let picked = ddzPicked.contains(card.id)
+                        Button {
+                            guard d.myTurn, d.playing else { return }
+                            if picked {
+                                ddzPicked.remove(card.id)
+                            } else {
+                                ddzPicked.insert(card.id)
+                            }
+                        } label: {
+                            ddzCardFace(card, picked: picked, dim: false)
+                        }
+                        .buttonStyle(.plain)
+                        .offset(x: CGFloat(index) * step + 12, y: picked ? 0 : 10)
+                        .zIndex(picked ? 100 : Double(index))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: 102)
+
+            HStack(spacing: 10) {
+                if !d.myTurn {
+                    Text("等 \(ddzName(d.turn)) \(d.bidding ? "叫分" : "出牌")…")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .frame(maxWidth: .infinity)
+                } else if d.bidding {
+                    let top = d.bids.max() ?? 0
+                    Button {
+                        game.bidDdz(0)
+                    } label: {
+                        ddzActionLabel("不叫", tint: Color(hex: 0x7C8AA0))
+                    }
+                    .buttonStyle(.plain)
+                    ForEach(1...3, id: \.self) { score in
+                        if score > top {
+                            Button {
+                                game.bidDdz(score)
+                            } label: {
+                                ddzActionLabel("\(score) 分", tint: Color(hex: 0x3DDC97))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                } else {
+                    if d.last != nil {
+                        Button {
+                            game.passDdz()
+                            ddzPicked = []
+                        } label: {
+                            ddzActionLabel("不要", tint: Color(hex: 0x7C8AA0))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Button {
+                        game.playDdz(Array(ddzPicked))
+                        ddzPicked = []
+                    } label: {
+                        ddzActionLabel(ddzPicked.isEmpty ? "选牌" : "出 \(ddzPicked.count) 张",
+                                       tint: Color(hex: 0x3DDC97), enabled: !ddzPicked.isEmpty)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(ddzPicked.isEmpty)
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+    }
+
+    private func ddzActionLabel(_ title: String, tint: Color, enabled: Bool = true) -> some View {
+        Text(title)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(enabled ? Color(hex: 0x0E1116) : .white.opacity(0.35))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 11)
+            .background(enabled ? tint : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func ddzCardFace(_ card: DdzCard, picked: Bool, dim: Bool) -> some View {
+        let red = card.suit == "heart" || card.suit == "diamond" || card.rank == 17
+        // 叠牌只露左侧一条，所以点数花色全挤在左上角。
+        return ZStack(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(card.label)
+                    .font(.system(size: card.rank > 15 ? 13 : 16, weight: .heavy, design: .rounded))
+                if card.suit == "joker" {
+                    Text(card.rank == 17 ? "JOKER" : "joker")
+                        .font(.system(size: 6, weight: .semibold))
+                } else {
+                    Text(ddzSuitGlyph(card.suit))
+                        .font(.system(size: 15))
+                }
+            }
+            .padding(.leading, 4)
+            .padding(.top, 3)
+
+            if card.suit == "joker" {
+                Image(systemName: "theatermasks.fill")
+                    .font(.system(size: 24))
+                    .foregroundStyle(
+                        card.rank == 17
+                            ? AnyShapeStyle(LinearGradient(
+                                colors: [Color(hex: 0xE8B34B), Color(hex: 0xD6403C)],
+                                startPoint: .topLeading, endPoint: .bottomTrailing))
+                            : AnyShapeStyle(Color(hex: 0x1B1D22))
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(.trailing, 4)
+                    .padding(.bottom, 5)
+                    .opacity(dim ? 0.5 : 0.9)
+            }
+        }
+        .foregroundStyle(red ? Color(hex: 0xD6403C) : Color(hex: 0x1B1D22))
+        .frame(width: 52, height: 76, alignment: .topLeading)
+        .background(Color(hex: 0xF4F1E8), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(picked ? Color(hex: 0x3DDC97) : Color.black.opacity(0.12),
+                              lineWidth: picked ? 2 : 0.5)
+        )
+        .offset(y: picked ? -8 : 0)
+        .opacity(dim ? 0.5 : 1)
+        .animation(.easeOut(duration: 0.14), value: picked)
+    }
+
+    private func ddzMiniCard(_ card: DdzCard) -> some View {
+        let red = card.suit == "heart" || card.suit == "diamond" || card.rank == 17
+        return VStack(spacing: 0) {
+            Text(card.label)
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+            if card.suit != "joker" {
+                Text(ddzSuitGlyph(card.suit)).font(.system(size: 9))
+            } else {
+                Image(systemName: "theatermasks.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(
+                        card.rank == 17
+                            ? AnyShapeStyle(LinearGradient(
+                                colors: [Color(hex: 0xE8B34B), Color(hex: 0xD6403C)],
+                                startPoint: .top, endPoint: .bottom))
+                            : AnyShapeStyle(Color(hex: 0x1B1D22))
+                    )
+            }
+        }
+        .foregroundStyle(red ? Color(hex: 0xD6403C) : Color(hex: 0x1B1D22))
+        .frame(width: 30, height: 42)
+        .background(Color(hex: 0xF4F1E8), in: RoundedRectangle(cornerRadius: 5))
+    }
+
+    private func ddzGhostCard(_ id: String) -> some View {
+        let suits = ["S": "spade", "H": "heart", "C": "club", "D": "diamond"]
+        let head = String(id.prefix(1))
+        let rank = Int(id.dropFirst()) ?? 0
+        return ddzMiniCard(DdzCard(id: id, suit: suits[head] ?? "joker", rank: rank,
+                                   label: DdzView.rankLabel(rank)))
+    }
+
+    /// 结算横幅：地主赢还是农民赢、底分、一行增减。
+    private func ddzBanner(_ d: DdzView) -> some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 8) {
+                Text(d.winnerTitle)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(d.side == "farmer" ? Color(hex: 0x3DDC97) : Color(hex: 0xE8B34B))
+                if d.multiplier > 1 {
+                    Text("×\(d.multiplier)")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color(hex: 0xE8B34B))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color(hex: 0xE8B34B).opacity(0.15), in: Capsule())
+                }
+            }
+            if !game.lastDeltas.isEmpty {
+                Text(game.lastDeltas.filter { $0.value != 0 }.sorted { $0.key < $1.key }
+                    .map { "\(ddzName($0.key)) \($0.value > 0 ? "+" : "") \($0.value)" }
+                    .joined(separator: " · "))
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.7))
+            } else if game.roomTotal > 0 {
+                Text("这局没有产生分数变化")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            } else {
+                Text("纯玩局 · 不计分")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 7)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 6)
+    }
+
+    private func ddzResult(_ d: DdzView) -> some View {
+        VStack(spacing: 6) {
+            if game.roomTotal > 0 {
+                Text(seatBalances)
+                    .font(.system(size: 11, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.6))
+            }
             if game.isHost {
                 primaryButton(title: "再来一局", enabled: true) { game.restart() }
                     .padding(.top, 4)

@@ -233,6 +233,7 @@ impl Shed {
     fn finish(&mut self, winner: u8, reason: &str) {
         self.stage = Stage::Over;
         self.outcome = Some(Outcome {
+            side: None,
             winner,
             reason: reason.to_string(),
         });

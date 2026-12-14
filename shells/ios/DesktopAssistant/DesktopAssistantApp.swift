@@ -1,8 +1,24 @@
 import SwiftUI
 import UIKit
 
+/// 方向锁：只有斗地主牌桌点开横屏按钮时才允许横屏，别的页面一律竖屏。
+/// 之前只改了 Info.plist，退出牌桌后系统还跟着手机姿态转，回不来。
+enum AppOrientation {
+    static var landscape = false
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        AppOrientation.landscape ? .landscapeRight : .portrait
+    }
+}
+
 @main
 struct DesktopAssistantApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = TransferStore()
     @Environment(\.scenePhase) private var scenePhase
 

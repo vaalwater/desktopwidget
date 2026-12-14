@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "rev": 3,
+  "rev": 4,
   "items": [
     {
       "id": "undercover",
@@ -18,7 +18,7 @@
       "url": "doudizhu.json",
       "min_abi": 20,
       "revoked": false,
-      "show": false
+      "show": true
     },
     {
       "id": "uno",

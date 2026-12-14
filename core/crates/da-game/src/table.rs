@@ -88,6 +88,8 @@ pub enum Stage {
 pub struct Outcome {
     pub winner: u8,
     pub reason: String,
+    /// 赢的是哪一边（斗地主 "landlord"/"farmer"）。没有阵营的玩法留空。
+    pub side: Option<String>,
 }
 
 pub struct Table {
@@ -109,6 +111,10 @@ pub struct Table {
     rng: u64,
     /// 走 shedding 规则时的那台引擎；有它的时候，上面这些 trick 字段都不参与。
     shed: Option<crate::shedding::Shed>,
+    /// 叫分阶段每人叫的分数（0 = 不叫）。
+    bids: Vec<i64>,
+    /// 亮出来的三张底牌（叫完地主就固定，结算页还要给观众看）。
+    kitty_shown: Vec<Value>,
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -147,6 +153,8 @@ impl Table {
             } else {
                 None
             },
+            bids: Vec::new(),
+            kitty_shown: Vec::new(),
         }
     }
 
@@ -386,10 +394,94 @@ impl Table {
         phase.open.clone()
     }
 
-    /// 托管出招：只有 shedding 这套引擎能自己决定"出哪张"。
-    /// 返回 `("skip", _, _)` 表示这一回合确实没法动，交给上层硬跳。
+    /// 托管出招。返回 `("skip", _, _)` 表示这一回合确实没法动，交给上层硬跳。
     pub fn auto_move(&self) -> Option<(String, Vec<String>, Value)> {
-        self.shed.as_ref().and_then(|s| s.auto_move())
+        if let Some(s) = &self.shed {
+            return s.auto_move();
+        }
+        let phase = self.cfg.phases.get(self.phase)?;
+        // 叫分：没人叫就叫 1 分，已经有人叫了就过（不抢）。
+        if phase.open.iter().any(|a| a == "bid") {
+            let called = self.bids.iter().copied().max().unwrap_or(0);
+            let score = if called == 0 { 1 } else { 0 };
+            return Some(("bid".into(), Vec::new(), json!({"score": score})));
+        }
+        if !phase.open.iter().any(|a| a == "play_cards") {
+            return None;
+        }
+        let seat = self.turn as usize;
+        let hand = self.hands[seat].clone();
+        let mut by_rank: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+        for c in &hand {
+            by_rank.entry(c.rank).or_default().push(c.id.clone());
+        }
+        // 手里有王炸就先记一笔。
+        let rocket: Vec<String> = ["joker_small", "joker_big"]
+            .iter()
+            .filter(|id| hand.iter().any(|c| c.id == **id))
+            .map(|id| id.to_string())
+            .collect();
+
+        let Some(last) = self.trick.as_ref() else {
+            // 自己领出：出最小的单张，别一上来就拆炸弹。
+            let (_, ids) = by_rank.iter().next()?;
+            return Some(("play_cards".into(), vec![ids[0].clone()], Value::Null));
+        };
+
+        let need = match last.pattern.as_str() {
+            "single" => 1,
+            "pair" => 2,
+            "triple" => 3,
+            "triple_one" => 3,
+            "triple_two" => 3,
+            "bomb" => 4,
+            _ => 0,
+        };
+        if need > 0 {
+            for (rank, ids) in &by_rank {
+                if *rank <= last.key || ids.len() < need {
+                    continue;
+                }
+                if *rank >= 16 {
+                    continue; // 王不当普通牌出
+                }
+                if need == 4 && ids.len() < 4 {
+                    continue;
+                }
+                let cards: Vec<String> = ids[..need].to_vec();
+                // 三带：从剩下的最小牌里补一张/一对。
+                let mut out = cards;
+                if last.pattern == "triple_one" || last.pattern == "triple_two" {
+                    let want = if last.pattern == "triple_one" { 1 } else { 2 };
+                    let mut kicker: Vec<String> = Vec::new();
+                    for (r2, ids2) in &by_rank {
+                        if r2 == rank || ids2.len() < want {
+                            continue;
+                        }
+                        kicker = ids2[..want].to_vec();
+                        break;
+                    }
+                    if kicker.is_empty() {
+                        continue;
+                    }
+                    out.extend(kicker);
+                }
+                return Some(("play_cards".into(), out, Value::Null));
+            }
+        }
+        // 同型压不过：拿炸弹或王炸。
+        for (_, ids) in &by_rank {
+            if ids.len() == 4 && !last.trump {
+                return Some(("play_cards".into(), ids.clone(), Value::Null));
+            }
+        }
+        if rocket.len() == 2 && last.pattern != "rocket" {
+            return Some(("play_cards".into(), rocket, Value::Null));
+        }
+        if phase.open.iter().any(|a| a == "pass_turn") {
+            return Some(("pass_turn".into(), Vec::new(), Value::Null));
+        }
+        None
     }
 
     /// 出牌或过牌。`cards` 是选中的牌 id；过牌传空。
@@ -427,7 +519,7 @@ impl Table {
         match action {
             "play_cards" => self.play(seat, cards)?,
             "pass_turn" => self.pass(seat)?,
-            "bid" => self.bid(seat)?,
+            "bid" => self.bid(seat, opts)?,
             other => return Err(format!("执行器还不认识动作 {other}")),
         }
         let _ = act;
@@ -463,6 +555,11 @@ impl Table {
                 return Err(format!("压不过上一手（{}）", last.pattern));
             }
         }
+        if play.trump {
+            // 炸弹、王炸翻倍：底倍 × 2。
+            let m = self.field("multiplier").max(1);
+            self.fields.insert("multiplier".into(), m * 2);
+        }
         self.zones
             .entry("discard".into())
             .or_default()
@@ -494,15 +591,58 @@ impl Table {
         Ok(())
     }
 
-    fn bid(&mut self, seat: u8) -> Result<(), String> {
-        // 叫分：按配置的简化口径，谁叫谁当（后叫的盖前面），倍数加一。
-        self.landlord = Some(seat);
-        let m = *self.fields.entry("multiplier".into()).or_insert(1);
-        self.fields.insert("multiplier".into(), m + 1);
+    /// 叫分：0 = 不叫，1/2/3 = 叫几分（同时也是这一局的底倍）。
+    /// 三个人都叫过一次才定地主，最高的当地主，同分时先叫的优先。
+    fn bid(&mut self, seat: u8, opts: &Value) -> Result<(), String> {
+        if self.landlord.is_some() {
+            return Err("已经定完地主了".into());
+        }
+        if self.bids.len() != self.seats {
+            self.bids = vec![0; self.seats];
+        }
+        let score = opts
+            .get("score")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1)
+            .clamp(0, 3);
+        let idx = seat as usize;
+        if score != 0 && score <= self.bids.iter().copied().max().unwrap_or(0) {
+            return Err("叫分要比前面高".into());
+        }
+        self.bids[idx] = score;
+        self.acted[idx] = true;
+
+        if !self.acted.iter().all(|a| *a) {
+            self.next_seat();
+            while self.acted[self.turn as usize] {
+                self.next_seat();
+            }
+            return Ok(());
+        }
+
+        // 定地主：最高分；都叫 0 就按第一个座位当地主、底倍 1，别让牌局卡死。
+        let best = self
+            .bids
+            .iter()
+            .copied()
+            .enumerate()
+            .fold((0usize, 0i64), |acc, (i, v)| if v > acc.1 { (i, v) } else { acc });
+        let (landlord, mult) = if best.1 > 0 {
+            (best.0, best.1)
+        } else {
+            (0usize, 1i64)
+        };
+        self.landlord = Some(landlord as u8);
+        self.fields.insert("multiplier".into(), mult);
+        // 底牌只给地主，且只给一次；牌面留一份给界面展示。
         let mut kitty = self.zones.remove("kitty").unwrap_or_default();
-        self.hands[seat as usize].append(&mut kitty);
-        self.hands[seat as usize].sort_by(|a, b| (a.rank, &a.suit).cmp(&(b.rank, &b.suit)));
-        self.next_seat();
+        self.kitty_shown = kitty
+            .iter()
+            .map(|c| json!({"id": c.id, "suit": c.suit, "rank": c.rank}))
+            .collect();
+        self.hands[landlord].append(&mut kitty);
+        self.hands[landlord].sort_by(|a, b| (a.rank, &a.suit).cmp(&(b.rank, &b.suit)));
+        self.goto_phase(self.phase + 1);
         Ok(())
     }
 
@@ -513,10 +653,14 @@ impl Table {
     fn check_win(&mut self) {
         for seat in 0..self.seats {
             if self.hands[seat].is_empty() {
+                let is_landlord = self.landlord == Some(seat as u8);
                 self.stage = Stage::Over;
                 self.outcome = Some(Outcome {
                     winner: seat as u8,
                     reason: "hand_empty".into(),
+                    side: self.landlord.map(|_| {
+                        if is_landlord { "landlord".to_string() } else { "farmer".to_string() }
+                    }),
                 });
                 return;
             }
@@ -532,12 +676,7 @@ impl Table {
             return;
         };
         match phase.kind.as_str() {
-            "vote" => {
-                // 每个座位叫过一次就算这一阶段结束。
-                if self.turn == 0 {
-                    self.goto_phase(self.phase + 1);
-                }
-            }
+            // 叫分由 `bid` 自己收口（要比较三个人叫了多少），这里不再按轮次猜。
             _ => {}
         }
     }
@@ -583,20 +722,30 @@ impl Table {
             .map(|c| json!({"id": c.id, "suit": c.suit, "rank": c.rank}))
             .collect();
         json!({
+            // 界面按 kind 分派：出牌类里 trick 和 shedding 是两种牌桌。
+            "kind": "trick",
             "seat": seat,
             "phase": self.phase_id(),
             "turn": self.turn,
             "my_turn": seat == self.turn && self.stage == Stage::Playing,
             "hand": hand,
             "seats": others,
+            "landlord": self.landlord,
+            "kitty": self.kitty_shown,
+            "bids": self.bids,
             "last": self.trick.as_ref().map(|p| json!({
                 "pattern": p.pattern,
                 "key": p.key,
                 "len": p.len,
+                "seat": self.trick_owner,
                 "cards": p.cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
             })),
             "multiplier": self.field("multiplier"),
-            "over": self.outcome.as_ref().map(|o| json!({"winner": o.winner, "reason": o.reason})),
+            "over": self.outcome.as_ref().map(|o| json!({
+                "winner": o.winner,
+                "reason": o.reason,
+                "side": o.side,
+            })),
         })
     }
 }
@@ -780,6 +929,31 @@ mod tests {
     }
 
     #[test]
+    fn doudizhu_auto_plays_to_a_winner_with_a_side() {
+        let mut t = table();
+        let mut steps = 0;
+        while t.stage() == Stage::Playing && steps < 4000 {
+            steps += 1;
+            let Some((act, cards, opts)) = t.auto_move() else {
+                break;
+            };
+            let seat = t.turn();
+            if t.act_opt(seat, &act, &cards, &opts).is_err() {
+                // 托管挑错了牌型就过一手，别卡在同一个选择上。
+                if t.act_opt(seat, "pass_turn", &[], &Value::Null).is_err() {
+                    break;
+                }
+            }
+        }
+        let o = t.outcome().expect("托管要能打到一个结局");
+        assert!(
+            matches!(o.side.as_deref(), Some("landlord") | Some("farmer")),
+            "斗地主得判出阵营：{:?}",
+            o.side
+        );
+    }
+
+    #[test]
     fn classify_recognises_common_shapes() {
         let cfg = doudizhu();
         let c = |id: &str, rank: i64| Card {
@@ -843,10 +1017,12 @@ mod tests {
     fn a_full_hand_can_be_played_out() {
         // 三个座位轮流挑"能出的最小牌型"，只看两件事：不会卡死、不会判错赢。
         let mut t = table();
-        // 先把叫分阶段走完（每人叫一次）。
-        for _ in 0..3 {
+        // 先把叫分阶段走完：第一家叫 3 分，另外两家不叫。
+        let first = t.turn();
+        t.act_opt(first, "bid", &[], &serde_json::json!({"score": 3})).unwrap();
+        for _ in 0..2 {
             let seat = t.turn();
-            t.act(seat, "bid", &[]).unwrap();
+            t.act_opt(seat, "bid", &[], &serde_json::json!({"score": 0})).unwrap();
         }
         assert_eq!(t.phase_id(), "play", "叫完该进出牌");
 

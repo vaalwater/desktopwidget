@@ -953,9 +953,12 @@ impl Room {
                 if id == "skip" {
                     false
                 } else {
+                    // 托管给的附加参数（UNO 的选色、斗地主的叫分）要原样带给引擎。
                     let mut act = json!({"act": id, "cards": cards});
-                    if let Some(suit) = opts.get("suit").and_then(|v| v.as_str()) {
-                        act["suit"] = json!(suit);
+                    if let (Some(src), Some(dst)) = (opts.as_object(), act.as_object_mut()) {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
                     }
                     self.action(seat, act, now).is_ok()
                 }
@@ -1137,9 +1140,12 @@ impl Room {
     pub fn outcome_json(&self) -> Option<Value> {
         if let Some(t) = &self.cards {
             let o = t.outcome()?;
+            // side 是斗地主这类分阵营玩法的胜负归属（landlord / farmer），
+            // 出牌类结算要靠它决定谁付谁收。
             return Some(json!({
                 "winner": o.winner,
                 "reason": o.reason,
+                "side": o.side,
             }));
         }
         let outcome = self.state.as_ref()?.outcome.clone()?;
@@ -1186,6 +1192,7 @@ impl Room {
     }
 
     /// 零和结算：输家每人 −stake，赢家均分（余数给第一个赢家）。
+    /// `losers` 里同一个座位可以出现两次（斗地主里地主一个人付两家的钱）。
     fn settle_zero_sum(&mut self, winners: &[u8], losers: &[u8]) {
         self.last_deltas.clear();
         let stake = self.stake();
@@ -1195,7 +1202,8 @@ impl Room {
         if self.credits.len() != self.members.len() {
             self.credits = vec![0; self.members.len()];
         }
-        let mut deltas: Vec<(u8, i64)> = Vec::new();
+        // 同一个座位付多次（地主一付二）要合并成一行，客户端按座位建字典，重复 key 会炸。
+        let mut acc: std::collections::BTreeMap<u8, i64> = std::collections::BTreeMap::new();
         let mut pot_actual = 0i64;
         for &l in losers {
             if let Some(c) = self.credits.get_mut(l as usize) {
@@ -1206,7 +1214,7 @@ impl Room {
                 }
                 *c -= pay;
                 pot_actual += pay;
-                deltas.push((l, -pay));
+                *acc.entry(l).or_insert(0) -= pay;
             }
         }
         if pot_actual <= 0 {
@@ -1218,28 +1226,66 @@ impl Room {
             let d = share + if i == 0 { rest } else { 0 };
             if let Some(c) = self.credits.get_mut(w as usize) {
                 *c += d;
-                deltas.push((w, d));
+                *acc.entry(w).or_insert(0) += d;
             }
         }
-        deltas.sort_by_key(|(s, _)| *s);
-        self.last_deltas = deltas;
+        self.last_deltas = acc.into_iter().filter(|(_, d)| *d != 0).collect();
     }
 
-    /// 出牌类结算：其余每人都付 `stake × 倍数` 给赢家。
+    /// 出牌类结算：按阵营分钱。
+    /// - 没有阵营（UNO）：其余每人都付 `stake × 倍数` 给赢家。
+    /// - 斗地主地主赢：两个农民各付一份；农民赢：地主付两份，两个农民平分。
     fn apply_cards_settlement(&mut self) {
         let Some(t) = &self.cards else { return };
         let Some(o) = t.outcome() else { return };
         let stake = self.stake().max(0) * t.field("multiplier").max(1);
-        let winner = o.winner as usize;
-        if stake <= 0 || winner >= self.members.len() {
+        if stake <= 0 {
             self.last_deltas.clear();
             return;
         }
-        let losers: Vec<u8> = (0..self.members.len())
-            .filter(|i| *i != winner && self.members[*i].is_some())
-            .map(|i| i as u8)
-            .collect();
-        self.settle_zero_sum(&[winner as u8], &losers);
+        let seats = self.members.len();
+        let landlord = t.landlord().map(|s| s as usize);
+        let (winners, losers): (Vec<u8>, Vec<u8>) = match o.side.as_deref() {
+            Some("landlord") => {
+                let l = landlord.unwrap_or(o.winner as usize);
+                (
+                    vec![l as u8],
+                    (0..seats)
+                        .filter(|i| *i != l && self.members[*i].is_some())
+                        .map(|i| i as u8)
+                        .collect(),
+                )
+            }
+            Some("farmer") => {
+                let Some(l) = landlord else {
+                    self.last_deltas.clear();
+                    return;
+                };
+                (
+                    (0..seats)
+                        .filter(|i| *i != l && self.members[*i].is_some())
+                        .map(|i| i as u8)
+                        .collect(),
+                    // 地主一个人付两份。
+                    vec![l as u8, l as u8],
+                )
+            }
+            _ => {
+                let winner = o.winner as usize;
+                if winner >= seats {
+                    self.last_deltas.clear();
+                    return;
+                }
+                (
+                    vec![winner as u8],
+                    (0..seats)
+                        .filter(|i| *i != winner && self.members[*i].is_some())
+                        .map(|i| i as u8)
+                        .collect(),
+                )
+            }
+        };
+        self.settle_zero_sum(&winners, &losers);
     }
 
     /// 结算只上报一次，避免房主轮询时刷屏。
@@ -1669,6 +1715,63 @@ mod tests {
     }
 
     #[test]
+    fn doudizhu_room_auto_runs_to_settlement() {
+        // 三个人都不操作，只靠超时托管，也要能打到底并结账。
+        let mut room = new_room("777781");
+        room.join("甲", 1).unwrap();
+        room.join("乙", 2).unwrap();
+        room.set_start_credits(100);
+        room.set_room_total(10);
+        room.select_game("doudizhu").unwrap();
+        let mut now = 1_000i64;
+        room.start(now).unwrap();
+        let mut settled = None;
+        for _ in 0..3000 {
+            now += 21_000;
+            room.tick(now);
+            if let Some(v) = room.settled_view() {
+                settled = Some(v);
+                break;
+            }
+        }
+        let v = settled.expect("托管要能把一局斗地主打到结算");
+        assert!(v.get("winner").is_some(), "结算里要有赢家：{v}");
+        assert!(v.get("side").is_some(), "结算里要说明地主还是农民赢：{v}");
+        assert_eq!(room.credits.iter().sum::<i64>(), 300, "结账后总分不变");
+        assert!(room.credits.iter().any(|c| *c != 100), "得真的转账：{:?}", room.credits);
+    }
+
+    #[test]
+    fn farmers_win_charges_the_landlord_twice() {
+        // 农民赢：地主一个人付两份底分，两个农民平分；账本里每个座位只出现一行。
+        let mut room = new_room("777777");
+        room.join("甲", 1).unwrap();
+        room.join("乙", 2).unwrap();
+        room.set_start_credits(100);
+        room.set_room_total(10);
+        room.prime_credits();
+        room.settle_zero_sum(&[1, 2], &[0, 0]);
+        assert_eq!(room.credits, vec![80, 110, 110]);
+        let seats: Vec<u8> = room.last_deltas.iter().map(|(s, _)| *s).collect();
+        let mut uniq = seats.clone();
+        uniq.dedup();
+        assert_eq!(seats, uniq, "同一座位只能有一行增减");
+        assert_eq!(room.credits.iter().sum::<i64>(), 300);
+    }
+
+    #[test]
+    fn landlord_win_collects_one_stake_from_each_farmer() {
+        let mut room = new_room("777778");
+        room.join("甲", 1).unwrap();
+        room.join("乙", 2).unwrap();
+        room.set_start_credits(100);
+        room.set_room_total(10);
+        room.prime_credits();
+        room.settle_zero_sum(&[0], &[1, 2]);
+        assert_eq!(room.credits, vec![120, 90, 90]);
+    }
+
+    #[test]
     fn doudizhu_room_deals_and_enforces_turns() {
         let mut room = new_room("888888");
         room.join("甲", 1).unwrap();
@@ -1676,10 +1779,12 @@ mod tests {
         room.select_game("doudizhu").unwrap();
         room.start(0).unwrap();
 
-        // 叫分：三家轮流叫一次，之后进入出牌。
-        for _ in 0..3 {
+        // 叫分：第一家叫 3 分，另外两家不叫，之后进入出牌。
+        let first = room.view_for(0).unwrap()["turn"].as_u64().unwrap() as u8;
+        room.action(first, json!({"act":"bid","score":3}), 1).unwrap();
+        for _ in 0..2 {
             let turn = room.view_for(0).unwrap()["turn"].as_u64().unwrap() as u8;
-            room.action(turn, json!({"act":"bid"}), 1).unwrap();
+            room.action(turn, json!({"act":"bid","score":0}), 1).unwrap();
         }
         let v0 = room.view_for(0).unwrap();
         assert_eq!(v0["phase"], "play", "叫完该进出牌");
