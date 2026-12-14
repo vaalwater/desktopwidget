@@ -76,16 +76,56 @@ private func palette(for job: TransferJob, scheme: ColorScheme) -> BubblePalette
 
 struct TextBubble: View {
     let job: TransferJob
+    var onJoinInvite: ((PartyInvite.Payload) -> Void)?
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let p = palette(for: job, scheme: scheme)
-        Text(job.text ?? "")
-            .font(.system(size: 15))
+        if let invite = PartyInvite.parse(job.text) {
+            inviteBubble(invite, palette: p)
+        } else {
+            Text(job.text ?? "")
+                .font(.system(size: 15))
+                .foregroundStyle(p.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(p.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+    }
+
+    /// 邀请消息不用纯文本：一眼能看出是「进房邀请」，点一下直接加入。
+    private func inviteBubble(_ invite: PartyInvite.Payload, palette p: BubblePalette) -> some View {
+        Button {
+            onJoinInvite?(invite)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.3.fill").font(.system(size: 13, weight: .semibold))
+                    Text("聚会邀请").font(.system(size: 14, weight: .semibold))
+                }
+                Text("\(invite.from) 开了个房间")
+                    .font(.system(size: 12))
+                    .opacity(0.8)
+                HStack(spacing: 6) {
+                    Text("房间 \(invite.code)")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                    Spacer(minLength: 6)
+                    Text("加入")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.white.opacity(job.isOutgoing ? 0.22 : 0.18),
+                                    in: Capsule())
+                }
+            }
             .foregroundStyle(p.primary)
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.vertical, 10)
+            .frame(width: 210, alignment: .leading)
             .background(p.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -180,6 +220,7 @@ struct MessageRow: View {
     var onOpen: (() -> Void)?
     var onRetry: (() -> Void)?
     var onFavorite: (() -> Void)?
+    var onJoinInvite: ((PartyInvite.Payload) -> Void)?
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 7) {
@@ -189,7 +230,7 @@ struct MessageRow: View {
                 HStack(alignment: .center, spacing: 7) {
                     // 状态已经写在气泡下面的「已送达 / 发送中」里，不再额外挂小方块。
                     if job.isText {
-                        TextBubble(job: job)
+                        TextBubble(job: job, onJoinInvite: onJoinInvite)
                     } else if job.isImage {
                         ImageBubble(job: job, thumbnail: thumbnail, onOpen: onOpen)
                     } else {

@@ -799,7 +799,7 @@ struct NearbyView: View {
 
     @State private var selectedPeer: Peer?
     @State private var showScanner = false
-    @State private var showGame = false
+    @ObservedObject private var party = PartyRouter.shared
     @State private var isProbing = false
     @State private var showSentList = false
     /// 侧滑删除设备前的确认：会连这台设备的消息一起删，得说清楚。
@@ -853,7 +853,7 @@ struct NearbyView: View {
         }
         .accessibilityLabel("刷新在线状态")
         .padding(.trailing, 8)
-        Button { showGame = true } label: {
+        Button { PartyRouter.shared.open() } label: {
             Image(systemName: "person.3.fill")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(.white)
@@ -928,8 +928,12 @@ struct NearbyView: View {
                 ChatView(peer: peer)
             }
         }
-        .fullScreenCover(isPresented: $showGame) {
+        .fullScreenCover(isPresented: $party.showGame) {
             GameRoomView().environmentObject(store)
+        }
+        // 聊天里点了邀请：等聊天页收起再开聚会页，不然两个 cover 会互相顶掉。
+        .onChange(of: selectedPeer) { _, peer in
+            if peer == nil { PartyRouter.shared.openIfPending() }
         }
         .sheet(isPresented: $showSentList) {
             SentNoticesSheet().environmentObject(store)

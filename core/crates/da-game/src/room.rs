@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{GameConfig, WordPair};
+use crate::board::{BoardGame, Stage as BoardStage};
 use crate::deduction::DeductionKernel;
 use crate::engine::ScoreBook;
 use crate::model::*;
@@ -35,6 +36,8 @@ enum Kind {
     Undercover,
     /// 出牌类：表引擎，规则全部来自配置。
     Cards(V2Config),
+    /// 棋盘类（海战棋…）：棋盘引擎，规则全部来自配置的 `board` 段。
+    Board(V2Config),
 }
 
 pub const HEARTBEAT_MS: i64 = 5_000;
@@ -121,6 +124,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Member {
     name: String,
     ready: bool,
@@ -140,6 +144,8 @@ pub struct Room {
     state: Option<DeductionState>,
     /// 出牌类玩法的这一局。和 `state` 二选一：谁在跑由 `kind()` 决定。
     cards: Option<Table>,
+    /// 棋盘类玩法的这一局。三者互斥。
+    board: Option<BoardGame>,
     rev: u64,
     deadline_ms: i64,
     out: Vec<(Option<u8>, Msg)>,
@@ -165,7 +171,97 @@ pub struct Room {
     pub notice: Option<String>,
 }
 
+/// 落盘用的房间快照：够把「正在打的那一局」原样接回来。
+/// 不含网络连接（成员一律先按掉线处理，回来按名字认领原座位）。
+#[derive(Serialize, Deserialize)]
+pub struct RoomSnap {
+    pub code: String,
+    pub game_id: String,
+    pub members: Vec<Option<Member>>,
+    pub credits: Vec<i64>,
+    pub room_total: i64,
+    pub start_credits: i64,
+    pub rev: u64,
+    pub deadline_ms: i64,
+    pub settle_reported: bool,
+    pub match_seq: u32,
+    pub last_deltas: Vec<(u8, i64)>,
+    pub last_pair: Option<WordPair>,
+    pub state: Option<DeductionState>,
+    pub cards: Option<Table>,
+    pub board: Option<crate::board::BoardGame>,
+    pub score: Option<ScoreBook>,
+    pub events: Vec<Value>,
+}
+
 impl Room {
+    /// 打一份快照（房主 app 被系统杀掉后靠它恢复）。
+    pub fn dump(&self) -> Value {
+        let snap = RoomSnap {
+            code: self.code.clone(),
+            game_id: self.game_id.clone(),
+            members: self.members.clone(),
+            credits: self.credits.clone(),
+            room_total: self.room_total,
+            start_credits: self.start_credits,
+            rev: self.rev,
+            deadline_ms: self.deadline_ms,
+            settle_reported: self.settle_reported,
+            match_seq: self.match_seq,
+            last_deltas: self.last_deltas.clone(),
+            last_pair: self.last_pair.clone(),
+            state: self.state.clone(),
+            cards: self.cards.clone(),
+            board: self.board.clone(),
+            score: self.score.clone(),
+            events: self.events.clone(),
+        };
+        serde_json::to_value(snap).unwrap_or(Value::Null)
+    }
+
+    /// 用快照接回房间：房间码、玩法、每个座位的分数与正在打的那一局全部还原。
+    /// 恢复出来的成员先算掉线，谁回来按名字认领座位。
+    pub fn restore(cfg: GameConfig, snap: Value, host_name: &str, now: i64) -> Result<Self, String> {
+        let snap: RoomSnap =
+            serde_json::from_value(snap).map_err(|e| format!("房间快照读不懂：{e}"))?;
+        let mut room = Room::new(cfg, snap.code.clone(), host_name, now);
+        room.code = snap.code;
+        room.game_id = snap.game_id;
+        room.credits = snap.credits;
+        room.room_total = snap.room_total;
+        room.start_credits = snap.start_credits;
+        room.rev = snap.rev;
+        room.deadline_ms = snap.deadline_ms;
+        room.settle_reported = snap.settle_reported;
+        room.match_seq = snap.match_seq;
+        room.last_deltas = snap.last_deltas;
+        room.last_pair = snap.last_pair;
+        room.state = snap.state;
+        room.cards = snap.cards;
+        room.board = snap.board;
+        room.score = snap.score;
+        room.events = snap.events;
+        // 座位：房主自己算在线，其余先按掉线处理，30 秒后自动托管。
+        let mut members = snap.members;
+        // 只有开了分数池的房间才有每人分数，别给临时的局凭空造出积分。
+        if !room.credits.is_empty() && members.len() > room.credits.len() {
+            room.credits.resize(members.len(), room.start_credits);
+        }
+        for (i, m) in members.iter_mut().enumerate() {
+            if let Some(m) = m {
+                m.online = i == 0;
+                m.down_since = if i == 0 { None } else { Some(now) };
+                m.last_seen = now;
+                m.auto = i != 0;
+                if i == 0 {
+                    m.name = host_name.to_string();
+                }
+            }
+        }
+        room.members = members;
+        Ok(room)
+    }
+
     pub fn new(cfg: GameConfig, code: String, host_name: &str, now: i64) -> Self {
         let hash = cfg.hash8();
         // 计分规则随当前玩法的 v2 配置来，开局时再取（见 `start`）。
@@ -187,6 +283,7 @@ impl Room {
             members,
             state: None,
             cards: None,
+            board: None,
             rev: 0,
             deadline_ms: 0,
             out: Vec::new(),
@@ -323,11 +420,18 @@ impl Room {
             .map(|(_, c)| c)
     }
 
-    /// 这一局该谁跑：出牌类走表引擎，卧底走 v1 内核，其余只有配置、开不了局。
+    /// 这一局该谁跑：出牌类走表引擎，棋盘类走棋盘引擎，卧底走 v1 内核，
+    /// 其余只有配置、开不了局。
     fn kind(&self) -> Result<Kind, String> {
         let Some(v2) = self.selected() else {
             return Err("还没有下载任何玩法".into());
         };
+        if v2.board.is_some() {
+            if !crate::board::board_playable(v2) {
+                return Err(format!("{} 里有引擎还不认识的动作", v2.name));
+            }
+            return Ok(Kind::Board(v2.clone()));
+        }
         if !v2.patterns.is_empty() {
             if let Some(bad) = v2
                 .actions
@@ -418,7 +522,7 @@ impl Room {
     }
 
     pub fn broadcast_lobby(&mut self) {
-        let phase = if self.state.is_some() {
+        let phase = if self.is_playing() {
             "playing"
         } else {
             "lobby"
@@ -598,6 +702,25 @@ impl Room {
                 self.deadline_ms = now + self.cards_secs() * 1000;
                 self.state = None;
                 self.cards = Some(t);
+                self.board = None;
+                self.push(
+                    None,
+                    Msg::Event {
+                        rev: self.rev,
+                        ev: json!({"ev":"deal","seats":n}),
+                    },
+                );
+            }
+            Kind::Board(cfg) => {
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&seed[..8]);
+                let mut b = BoardGame::new(cfg, n as usize, u64::from_le_bytes(bytes));
+                b.start()?;
+                self.prime_credits();
+                self.deadline_ms = now + b.phase_sec() as i64 * 1000;
+                self.state = None;
+                self.cards = None;
+                self.board = Some(b);
                 self.push(
                     None,
                     Msg::Event {
@@ -627,6 +750,7 @@ impl Room {
                 self.prime_credits();
                 self.deadline_ms = now + self.phase_secs("reveal", 8) * 1000;
                 self.cards = None;
+                self.board = None;
                 self.state = Some(st);
                 self.push(
                     None,
@@ -692,6 +816,7 @@ impl Room {
         self.last_deltas.clear();
         self.state = None;
         self.cards = None;
+        self.board = None;
         self.events.clear();
         self.settle_reported = false;
         self.deadline_ms = 0;
@@ -715,6 +840,55 @@ impl Room {
     }
 
     pub fn action(&mut self, seat: u8, act: Value, now: i64) -> Result<(), String> {
+        if self.board.is_some() {
+            let id = act
+                .get("act")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let (over, secs) = {
+                let b = self.board.as_mut().expect("刚查过");
+                match id.as_str() {
+                    // 布阵期两个便手：摆歪了清空重摆、懒得摆就一键铺。
+                    "reset_deploy" => b.reset_deploy(seat)?,
+                    "auto_deploy" => b.auto_deploy(seat)?,
+                    _ => b.act(seat, &act)?,
+                }
+                (b.stage() == BoardStage::Over, b.phase_sec() as i64)
+            };
+            if let Some(m) = self.members.get_mut(seat as usize).and_then(|m| m.as_mut()) {
+                m.last_seen = now;
+                m.auto = false;
+            }
+            self.rev += 1;
+            let ev = json!({"ev":"board","seat":seat,"act":id});
+            self.events.push(ev.clone());
+            self.push(
+                None,
+                Msg::Event {
+                    rev: self.rev,
+                    ev,
+                },
+            );
+            if over {
+                self.deadline_ms = 0;
+                let seats = self.lobby_seats();
+                let code = self.code.clone();
+                self.push(
+                    None,
+                    Msg::Lobby {
+                        seats,
+                        phase: "settle".into(),
+                        code,
+                        game: self.game_info(),
+                    },
+                );
+            } else {
+                self.deadline_ms = now + secs * 1000;
+            }
+            self.broadcast_state();
+            return Ok(());
+        }
         if let Some(t) = self.cards.as_mut() {
             let id = act
                 .get("act")
@@ -831,6 +1005,31 @@ impl Room {
     }
 
     pub fn broadcast_state(&mut self) {
+        if let Some(b) = self.board.as_ref() {
+            let rev = self.rev;
+            let deadline = self.deadline_ms;
+            let seats = self.occupied();
+            let credits = self.credits.clone();
+            let mut frames = Vec::new();
+            for seat in seats {
+                let mut view = b.view(seat);
+                if !credits.is_empty() {
+                    if let Some(obj) = view.as_object_mut() {
+                        obj.insert("credits".into(), json!(credits));
+                    }
+                }
+                frames.push((
+                    Some(seat),
+                    Msg::State {
+                        rev,
+                        view,
+                        deadline_ms: deadline,
+                    },
+                ));
+            }
+            self.out.extend(frames);
+            return;
+        }
         if let Some(t) = self.cards.as_ref() {
             let rev = self.rev;
             let deadline = self.deadline_ms;
@@ -935,8 +1134,37 @@ impl Room {
             self.leave(seat);
         }
 
+        if self.board.is_some() {
+            // 棋盘超时：并行阶段一跳代一个人，轮流阶段只代当前手。
+            if self.deadline_ms == 0 || now < self.deadline_ms {
+                return;
+            }
+            let (seat, act) = {
+                let b = self.board.as_ref().expect("刚查过");
+                (b.turn(), b.auto_move())
+            };
+            let Some(act) = act else {
+                self.deadline_ms = now + 5_000;
+                return;
+            };
+            let ok = self.action(seat, act, now).is_ok();
+            if let Some(b) = self.board.as_ref() {
+                if b.parallel() && b.stage() == BoardStage::Playing {
+                    // 布阵这种并行阶段：别让一桌人等满 180 秒，连着把剩下的补上。
+                    self.deadline_ms = now + if ok { 700 } else { 5_000 };
+                    if !ok {
+                        self.broadcast_state();
+                    }
+                    return;
+                }
+            }
+            if !ok {
+                self.deadline_ms = now + 5_000;
+            }
+            return;
+        }
+
         if self.cards.is_some() {
-            // 出牌类超时：有上一手就过，第一手就出最小的一张。
             if self.deadline_ms == 0 || now < self.deadline_ms {
                 return;
             }
@@ -1149,6 +1377,14 @@ impl Room {
     }
 
     pub fn outcome_json(&self) -> Option<Value> {
+        if let Some(b) = &self.board {
+            let o = b.outcome()?;
+            return Some(json!({
+                "winner": o.winner,
+                "reason": o.reason,
+                "side": Value::Null,
+            }));
+        }
         if let Some(t) = &self.cards {
             let o = t.outcome()?;
             // side 是斗地主这类分阵营玩法的胜负归属（landlord / farmer），
@@ -1243,6 +1479,25 @@ impl Room {
         self.last_deltas = acc.into_iter().filter(|(_, d)| *d != 0).collect();
     }
 
+    /// 棋盘类结算：只有一个赢家，其余每个座位各付一份底分。
+    fn apply_board_settlement(&mut self) {
+        let Some(b) = &self.board else { return };
+        let Some(o) = b.outcome() else { return };
+        if self.stake() <= 0 {
+            self.last_deltas.clear();
+            return;
+        }
+        let winner = o.winner;
+        let losers: Vec<u8> = (0..self.members.len() as u8)
+            .filter(|i| *i != winner && self.members[*i as usize].is_some())
+            .collect();
+        if losers.is_empty() {
+            self.last_deltas.clear();
+            return;
+        }
+        self.settle_zero_sum(&[winner], &losers);
+    }
+
     /// 出牌类结算：按阵营分钱。
     /// - 没有阵营（UNO）：其余每人都付 `stake × 倍数` 给赢家。
     /// - 斗地主地主赢：两个农民各付一份；农民赢：地主付两份，两个农民平分。
@@ -1301,6 +1556,26 @@ impl Room {
 
     /// 结算只上报一次，避免房主轮询时刷屏。
     pub fn settled_view(&mut self) -> Option<Value> {
+        if self.board.is_some() {
+            if self.settle_reported {
+                return None;
+            }
+            let mut v = self.outcome_json()?;
+            self.apply_board_settlement();
+            self.settle_reported = true;
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("credits".into(), json!(self.credits));
+                obj.insert(
+                    "deltas".into(),
+                    json!(self
+                        .last_deltas
+                        .iter()
+                        .map(|(s, d)| json!({"seat": s, "delta": d}))
+                        .collect::<Vec<_>>()),
+                );
+            }
+            return Some(v);
+        }
         if self.cards.is_some() {
             let mut v = self.outcome_json()?;
             if self.settle_reported {
@@ -1367,6 +1642,15 @@ impl Room {
     }
 
     pub fn view_for(&self, seat: u8) -> Option<Value> {
+        if let Some(b) = &self.board {
+            let mut v = b.view(seat);
+            if !self.credits.is_empty() {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("credits".into(), json!(self.credits));
+                }
+            }
+            return Some(v);
+        }
         if let Some(t) = &self.cards {
             let mut v = t.view(seat);
             if !self.credits.is_empty() {
@@ -1387,7 +1671,7 @@ impl Room {
     }
 
     pub fn phase(&self) -> Phase {
-        if self.cards.is_some() {
+        if self.cards.is_some() || self.board.is_some() {
             return Phase::Settle;
         }
         self.state
@@ -1409,7 +1693,7 @@ impl Room {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.state.is_some() || self.cards.is_some()
+        self.state.is_some() || self.cards.is_some() || self.board.is_some()
     }
 
     pub fn seats_json(&self) -> Value {
@@ -1920,5 +2204,130 @@ mod uno_room_tests {
         assert!(room.settled_view().is_some(), "结算只上报一次");
         let credits = room.credits().to_vec();
         assert_eq!(credits.iter().sum::<i64>(), 400, "底分只在桌上流动，总分守恒");
+    }
+}
+
+#[cfg(test)]
+mod board_room_tests {
+    use super::*;
+
+    fn room_with_board() -> Room {
+        let cfg = GameConfig::from_v2(&crate::fixtures::v2("undercover")).unwrap();
+        let mut room = Room::new(cfg, "246810".into(), "房主", 0);
+        room.set_games(crate::fixtures::v2_games(&["battleship"]));
+        room.join("甲", 2).unwrap();
+        room.select_game("battleship").unwrap();
+        room
+    }
+
+    #[test]
+    fn battleship_room_deploys_in_parallel_then_alternates() {
+        let mut room = room_with_board();
+        room.start(0).unwrap();
+        let v0 = room.view_for(0).unwrap();
+        assert_eq!(v0["kind"], "board");
+        assert_eq!(v0["phase"], "deploy");
+        assert_eq!(v0["parallel"], true);
+        assert_eq!(v0["my_turn"], true);
+        assert_eq!(v0["fleet"].as_array().unwrap().len(), 5);
+
+        // 1 号还没摆，0 号开炮要被拒
+        let err = room
+            .action(0, json!({"act":"fire","at":[0,0]}), 1)
+            .unwrap_err();
+        assert!(err.contains("布阵"), "{err}");
+
+        for (ship, r) in [("carrier", 0), ("battleship", 1), ("cruiser", 2), ("submarine", 3), ("destroyer", 4)] {
+            room.action(
+                0,
+                json!({"act":"deploy","ship":ship,"at":[r,0],"dir":"h"}),
+                1,
+            )
+            .unwrap();
+        }
+        // 0 号摆完了，1 号还没：阶段还是布阵
+        assert_eq!(room.view_for(0).unwrap()["phase"], "deploy");
+        assert_eq!(room.view_for(0).unwrap()["submitted"], true);
+        assert_eq!(room.view_for(1).unwrap()["submitted"], false);
+        assert!(room.view_for(1).unwrap()["grids"].as_array().unwrap().iter()
+            .find(|g| g["role"] == "own").unwrap()["cells"]
+            .as_array().unwrap().iter().all(|c| c.is_null()), "1 号自己的海域还是空的");
+
+        for (ship, r) in [("carrier", 5), ("battleship", 6), ("cruiser", 7), ("submarine", 8), ("destroyer", 9)] {
+            room.action(
+                1,
+                json!({"act":"deploy","ship":ship,"at":[r,0],"dir":"h"}),
+                1,
+            )
+            .unwrap();
+        }
+        let v = room.view_for(0).unwrap();
+        assert_eq!(v["phase"], "fire");
+        assert_eq!(v["turn"], 0);
+        // 轮流：1 号现在不能开炮
+        assert!(room.action(1, json!({"act":"fire","at":[5,5]}), 2).is_err());
+        room.action(0, json!({"act":"fire","at":[5,0]}), 2).unwrap();
+        assert_eq!(room.view_for(0).unwrap()["turn"], 1);
+    }
+
+    #[test]
+    fn battleship_room_auto_runs_to_settlement() {
+        // 两个人都不操作，只靠超时托管，也要能布阵、开炮、判胜负、结账。
+        let mut room = room_with_board();
+        room.set_start_credits(100);
+        room.set_room_total(10);
+        let mut now = 1_000i64;
+        room.start(now).unwrap();
+        let mut settled = None;
+        for _ in 0..40_000 {
+            now += 1_000;
+            room.tick(now);
+            if let Some(v) = room.settled_view() {
+                settled = Some(v);
+                break;
+            }
+        }
+        let v = settled.expect("托管要能把一局海战棋打到结算");
+        let winner = v["winner"].as_u64().unwrap() as usize;
+        assert!(winner < 2);
+        assert_eq!(room.credits.iter().sum::<i64>(), 200, "结账后总分不变");
+        assert_eq!(room.credits[winner], 110, "赢家收一份底分");
+        assert_eq!(room.credits[1 - winner], 90);
+    }
+
+    #[test]
+    fn room_snapshot_restores_the_running_match() {
+        use crate::board::BoardGame;
+        let cfg = crate::fixtures::v2("airplane");
+        let game = GameConfig::from_v2(&cfg).unwrap();
+        let mut room = Room::new(game.clone(), "456789".into(), "房主", 1000);
+        room.join("甲", 1100).unwrap();
+        room.set_room_total(30);
+        let mut bg = BoardGame::new(cfg.clone(), 2, 3);
+        bg.start().unwrap();
+        bg.act(0, &json!({"act":"deploy","ship":"plane","at":[1,1],"rot":0}))
+            .unwrap();
+        room.board = Some(bg);
+        let before = room.snapshot();
+        let credits_before = room.credits.clone();
+
+        let snap = room.dump();
+        let mut back = Room::restore(game, snap, "房主", 2000).unwrap();
+        assert_eq!(back.code(), "456789", "房间码要照搬，客人还得用原来的码进");
+        assert_eq!(back.credits, credits_before, "分数要一起回来");
+        let bg = back.board.as_mut().expect("棋盘要还原");
+        assert_eq!(bg.phase_id(), "deploy", "还在布阵期");
+        // 掉线的座位由房主托管打完，说明状态真的接上了。
+        bg.auto_deploy(1);
+        assert_eq!(bg.phase_id(), "fire", "两人都摆好后能开战");
+        // 房主座位在线、其余先算掉线。
+        let after = back.snapshot();
+        assert_eq!(after["phase"], before["phase"]);
+        assert!(back.members[0].as_ref().unwrap().online);
+        if let Some(m) = back.members.get(1) {
+            if let Some(m) = m {
+                assert!(!m.online);
+            }
+        }
     }
 }

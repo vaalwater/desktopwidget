@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use da_game::config_store::{ConfigStore, InstallError, ManifestItem};
-use da_game::{Client, GameConfig, Host, HostEvent, Msg};
+use da_game::room::now_ms;
+use da_game::{room::Room, Client, GameConfig, Host, HostEvent, Msg};
 use serde_json::Value;
 
 /// 房主会话（内部一个线程跑 `Host`）。
@@ -70,7 +71,9 @@ pub extern "C" fn da_game_games(out: *mut c_char, cap: usize) -> i32 {
                 "subtitle": cfg.subtitle,
                 "min": cfg.players.min,
                 "max": cfg.players.max,
-                "playable": id == "undercover" || da_game::room::cards_playable(&cfg),
+                "playable": id == "undercover"
+                    || da_game::room::cards_playable(&cfg)
+                    || da_game::board::board_playable(&cfg),
                 "intro": {
                     "one_line": cfg.intro.one_line,
                     "steps": cfg.intro.steps,
@@ -271,6 +274,68 @@ pub extern "C" fn da_game_host_new(name: *const c_char, port: u16) -> *mut DaGam
         }
         Err(e) => {
             log::warn!("开房失败: {e}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 把房间快照写到文件；房主 app 被杀前/关键变化时都调一次。
+#[no_mangle]
+pub extern "C" fn da_game_host_save(host: *mut DaGameHost, path: *const c_char) -> i32 {
+    let Some(h) = (unsafe { host.as_ref() }) else {
+        return -1;
+    };
+    let Some(path) = (unsafe { str_arg(path) }) else {
+        return -1;
+    };
+    h.host.save(path);
+    0
+}
+
+/// 从快照文件恢复房间，并在同一个端口上继续服务（房间码也照搬）。
+#[no_mangle]
+pub extern "C" fn da_game_host_restore(
+    name: *const c_char,
+    port: u16,
+    path: *const c_char,
+) -> *mut DaGameHost {
+    let Some(name) = (unsafe { str_arg(name) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(path) = (unsafe { str_arg(path) }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(snap) = serde_json::from_str::<Value>(&text) else {
+        return std::ptr::null_mut();
+    };
+    let cfg = config_store()
+        .and_then(|s| {
+            s.list()
+                .into_iter()
+                .find(|(id, c)| id == "undercover" && c.patterns.is_empty())
+        })
+        .and_then(|(_, v2)| GameConfig::from_v2(&v2).ok())
+        .unwrap_or_else(GameConfig::stub);
+    let room = match Room::restore(cfg, snap, name, now_ms()) {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("恢复房间失败: {e}");
+            return std::ptr::null_mut();
+        }
+    };
+    let addr = format!("0.0.0.0:{port}");
+    match Host::resume(room, &addr) {
+        Ok(host) => {
+            if let Some(store) = config_store() {
+                host.set_games(store.list());
+            }
+            Box::into_raw(Box::new(DaGameHost { host }))
+        }
+        Err(e) => {
+            log::warn!("恢复房间时端口没开起来: {e}");
             std::ptr::null_mut()
         }
     }

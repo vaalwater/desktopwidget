@@ -146,6 +146,8 @@ enum HostCmd {
     /// 换掉本机玩法表（配置装完/启动时灌）。
     Games(Vec<(String, crate::schema_v2::V2Config)>),
     Action(Value),
+    /// 把房间快照写到文件（app 被杀前/变化时都打一份）。
+    Save(std::path::PathBuf),
     Stop,
 }
 
@@ -168,12 +170,21 @@ pub struct Host {
 impl Host {
     /// `addr` 传 `0.0.0.0:0` 由系统分配端口。
     pub fn spawn(cfg: GameConfig, host_name: &str, addr: &str) -> std::io::Result<Host> {
+        let code = random_room_code();
+        let room = Room::new(cfg, code, host_name, now_ms());
+        Self::serve(room, addr)
+    }
+
+    /// 用一份恢复出来的房间重开服务（房主重启后接着上一局）。
+    pub fn resume(room: Room, addr: &str) -> std::io::Result<Host> {
+        Self::serve(room, addr)
+    }
+
+    fn serve(room: Room, addr: &str) -> std::io::Result<Host> {
         let listener = TcpListener::bind(addr)?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
-
-        let code = random_room_code();
-        let room = Room::new(cfg, code.clone(), host_name, now_ms());
+        let code = room.code().to_string();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let (in_tx, in_rx) = mpsc::channel::<Inbound>();
@@ -236,6 +247,11 @@ impl Host {
     }
 
     /// 房主自己的最新快照（含本座视图与结算）。
+    /// 把当前房间落盘（恢复时用同一份）。
+    pub fn save(&self, path: impl Into<std::path::PathBuf>) {
+        let _ = self.cmd.send(HostCmd::Save(path.into()));
+    }
+
     pub fn snapshot(&self) -> Value {
         self.snap.lock().map(|v| v.clone()).unwrap_or(Value::Null)
     }
@@ -465,6 +481,15 @@ fn host_loop(
                 Ok(HostCmd::Action(act)) => {
                     if let Err(e) = room.command(0, act, now_ms()) {
                         let _ = ev_tx.send(HostEvent::Error(e));
+                    }
+                }
+                Ok(HostCmd::Save(path)) => {
+                    let snap = room.dump();
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    if let Err(e) = std::fs::write(&path, snap.to_string()) {
+                        eprintln!("房间快照没写成：{e}");
                     }
                 }
                 Ok(HostCmd::Stop) => return,

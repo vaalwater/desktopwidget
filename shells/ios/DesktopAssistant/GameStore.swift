@@ -190,6 +190,155 @@ struct ShedOutcome: Equatable {
     var reason: String
 }
 
+// MARK: - 棋盘类（海战棋…）的视图
+
+/// 一块棋盘。`role` 由配置给：`own` 是自家的（舰队），`target` 是自己动过手的（射击记录）。
+struct BoardGrid: Equatable, Identifiable {
+    var id: String
+    var label: String
+    var role: String
+    /// 行优先的一维格子，`nil` 是空。
+    var cells: [String?]
+    var glyphs: [String: String]
+    /// 公共盘：每格是哪个座位的子（-1 空）。
+    var owners: [Int] = []
+
+    func ownerAt(_ r: Int, _ c: Int, cols: Int) -> Int {
+        let i = r * cols + c
+        guard i >= 0, i < owners.count else { return -1 }
+        return owners[i]
+    }
+
+    func at(_ r: Int, _ c: Int, cols: Int) -> String? {
+        let i = r * cols + c
+        guard i >= 0, i < cells.count else { return nil }
+        return cells[i]
+    }
+
+    /// 这个 token 怎么画：配置里有就照配置，没有就按 token 前缀兜底。
+    func glyph(_ token: String) -> String {
+        if let g = glyphs[token] { return g }
+        if token.hasPrefix("ship") { return "▮" }
+        if token == "hit" { return "✕" }
+        if token == "miss" { return "·" }
+        return "•"
+    }
+}
+
+struct BoardShip: Equatable, Identifiable {
+    var id: String
+    var label: String
+    var len: Int
+    var placed: Bool
+    /// 规范化的形状模板（相对锚点，最小行/列都是 0）。直线兵种是空数组。
+    var cells: [BoardCell] = []
+    var head: [BoardCell] = []
+    var sink: String = "all"
+
+    /// 按 90°×rot 顺时针转出来的形状。直线兵种靠 rot 的奇偶当横/竖。
+    func shapeCells(rot: Int) -> [BoardCell] {
+        guard !cells.isEmpty else {
+            let n = max(len, 1)
+            return (0..<n).map { BoardCell(r: rot % 2 == 1 ? $0 : 0, c: rot % 2 == 1 ? 0 : $0) }
+        }
+        var cur = cells
+        for _ in 0..<(rot % 4 + 4) % 4 {
+            let maxR = cur.map(\.r).max() ?? 0
+            cur = cur.map { BoardCell(r: $0.c, c: maxR - $0.r) }
+            let minR = cur.map(\.r).min() ?? 0
+            let minC = cur.map(\.c).min() ?? 0
+            cur = cur.map { BoardCell(r: $0.r - minR, c: $0.c - minC) }
+        }
+        return cur
+    }
+
+    var isShape: Bool { !cells.isEmpty }
+
+    /// 旋转后机头落在形状里的哪一格（相对锚点）；没声明机头就是锚点本身。
+    func headCell(rot: Int) -> BoardCell {
+        guard let h = head.first, isShape else { return BoardCell(r: 0, c: 0) }
+        // 和 shapeCells 用同一套旋转，保证机头跟着形状一起转。
+        var cur = cells
+        var target = h
+        for _ in 0..<(rot % 4 + 4) % 4 {
+            let maxR = cur.map(\.r).max() ?? 0
+            cur = cur.map { BoardCell(r: $0.c, c: maxR - $0.r) }
+            target = BoardCell(r: target.c, c: maxR - target.r)
+            let minR = cur.map(\.r).min() ?? 0
+            let minC = cur.map(\.c).min() ?? 0
+            cur = cur.map { BoardCell(r: $0.r - minR, c: $0.c - minC) }
+            target = BoardCell(r: target.r - minR, c: target.c - minC)
+        }
+        return target
+    }
+}
+
+struct BoardView: Equatable {
+    var seat: Int
+    var phase: String
+    var phaseLabel: String
+    var parallel: Bool
+    var turn: Int
+    var myTurn: Bool
+    var submitted: Bool
+    var rows: Int
+    var cols: Int
+    var style: String
+    var grids: [BoardGrid]
+    var fleet: [BoardShip]
+    var lastSeat: Int?
+    var lastAt: [Int]?
+    var lastHit: Bool
+    var winner: Int?
+    var reason: String
+    var credits: [Int]
+    /// 开战之后动过几手；为 0 表示还能退回重摆。
+    var acted: Int = 0
+    /// 其他人是不是都已交（布阵期用来提示"对手已摆好"）。
+    var othersSubmitted: [Bool] = []
+
+    var own: BoardGrid? { grids.first { $0.role == "own" } }
+    var target: BoardGrid? { grids.first { $0.role == "target" } }
+    /// 公共盘（五子棋这种）：没有"对手海域"这张射击记录盘。
+    var sharedBoard: Bool { target == nil }
+    /// 当前阶段可用的动作，界面按它决定按钮文案。
+    var actions: [String] = []
+    var actionId: String { actions.first ?? "fire" }
+    var actionLabel: String {
+        switch actionId {
+        case "place": return "落子"
+        case "fire": return "开炮"
+        case "deploy": return "确定"
+        default: return "确定"
+        }
+    }
+
+    /// 结算时公开出来的对手摆法。
+    var foe: BoardGrid? { grids.first { $0.role == "foe" } }
+    /// 别人都摆完了、就等我。
+    var waitingForMe: Bool { !othersSubmitted.isEmpty && othersSubmitted.allSatisfy { $0 } }
+    var deploying: Bool { phase == "deploy" }
+    var over: Bool { winner != nil }
+
+    /// 还剩几艘没摆。
+    var unplaced: [BoardShip] { fleet.filter { !$0.placed } }
+
+    /// 自己还剩几格船没有被击中（被打中的格子会变成 hit）。
+    var ownShipCellsLeft: Int {
+        (own?.cells ?? []).filter { ($0 ?? "").hasPrefix("ship") }.count
+    }
+
+    /// 自己打中了对方几次。
+    var hitCount: Int {
+        (target?.cells ?? []).filter { $0 == "hit" }.count
+    }
+
+    var shotCount: Int {
+        (target?.cells ?? []).filter { $0 != nil }.count
+    }
+}
+
+
 /// 一张公开的票：谁投给了谁。
 struct Vote: Equatable {
     var from: Int
@@ -288,6 +437,8 @@ final class GameStore: ObservableObject {
     @Published private(set) var shed: ShedView?
     /// 斗地主牌桌（trick 引擎）。
     @Published private(set) var ddz: DdzView?
+    /// 棋盘类玩法的桌面（海战棋等）。
+    @Published private(set) var board: BoardView?
     @Published private(set) var view: GameView?
     @Published private(set) var outcome: GameOutcome?
     @Published private(set) var code = ""
@@ -437,6 +588,65 @@ final class GameStore: ObservableObject {
     static let lastGameKey = "lastPlaycardId"
 
     /// 开房后把上次玩的那款接上，省得每局都要重选一次。
+    /// 有没打完的房间快照时，入口页显示「继续上一局」用的房间码。
+    @Published private(set) var resumableCode: String = ""
+
+    /// 每次刷新顺手把房间落盘（限流 2 秒一次，别把闪存写坏）。
+    private var lastSaveAt = Date.distantPast
+    private func persistRoom() {
+        guard let host else { return }
+        guard Date().timeIntervalSince(lastSaveAt) > 2 else { return }
+        lastSaveAt = Date()
+        UserDefaults.standard.set(code, forKey: GameStore.roomCodeKey)
+        UserDefaults.standard.set(Int(port), forKey: GameStore.roomPortKey)
+        GameStore.roomSnapPath.withCString { path in
+            _ = da_game_host_save(host, path)
+        }
+    }
+
+    /// 启动时看有没有能接回来的房间。
+    func refreshResumable() {
+        let saved = UserDefaults.standard.string(forKey: GameStore.roomCodeKey) ?? ""
+        let port = UserDefaults.standard.integer(forKey: GameStore.roomPortKey)
+        guard !saved.isEmpty, port > 0,
+              FileManager.default.fileExists(atPath: GameStore.roomSnapPath) else {
+            resumableCode = ""
+            return
+        }
+        resumableCode = saved
+    }
+
+    /// 把上次那间房接着开：同一房间码、同一端口、连正在打的那一局一起还原。
+    func resumeRoom(name: String) {
+        leave(keepSnapshot: true)
+        let port = UInt16(UserDefaults.standard.integer(forKey: GameStore.roomPortKey))
+        guard port > 0 else {
+            errors = "没有可恢复的房间"
+            return
+        }
+        let host = name.withCString { n in
+            GameStore.roomSnapPath.withCString { p in
+                da_game_host_restore(n, port, p)
+            }
+        }
+        guard let host else {
+            errors = "接不回上一局（端口可能被占）"
+            return
+        }
+        self.host = host
+        mode = .hosting
+        mySeat = 0
+        self.port = da_game_host_port(host)
+        code = readString { ptr, cap in da_game_host_code(host, ptr, cap) }
+        hostAddress = "\(GameStore.localIPv4() ?? "本机IP"):\(self.port)"
+        outcome = nil
+        notice = nil
+        errors = nil
+        loadGames(force: true)
+        startTimer()
+        refreshHost()
+    }
+
     private func restoreLastGame() {
         guard isHost else { return }
         let id = UserDefaults.standard.string(forKey: GameStore.lastGameKey) ?? ""
@@ -547,7 +757,25 @@ final class GameStore: ObservableObject {
     }
 
 
-    func leave() {
+    func leave() { leave(keepSnapshot: false) }
+
+    /// 入口页把「继续上一局」滑掉：等于进房再离开，快照、房间码、端口一起清掉。
+    func discardResumable() {
+        leave(keepSnapshot: false)
+        resumableCode = ""
+    }
+
+    /// 只是界面消失（切后台、被系统收掉）：房间要留个快照，别把没打完的局删了。
+    func pauseRoom() { leave(keepSnapshot: true) }
+
+    /// `keepSnapshot` 为真时不清落盘文件（接回房间途中会先 leave 一次）。
+    private func leave(keepSnapshot: Bool) {
+        if !keepSnapshot {
+            UserDefaults.standard.removeObject(forKey: GameStore.roomCodeKey)
+            UserDefaults.standard.removeObject(forKey: GameStore.roomPortKey)
+            try? FileManager.default.removeItem(atPath: GameStore.roomSnapPath)
+            resumableCode = ""
+        }
         timer?.invalidate()
         timer = nil
         if let host { da_game_host_free(host) }
@@ -561,6 +789,9 @@ final class GameStore: ObservableObject {
         seats = []
         tableSeats = []
         view = nil
+        shed = nil
+        ddz = nil
+        board = nil
         outcome = nil
         playing = false
         connected = false
@@ -619,10 +850,25 @@ final class GameStore: ObservableObject {
     func clearErrors() { errors = nil }
     func clearNotice() { notice = nil }
 
+    /// 本地提示（比如"先选一艘船"）：走和房主驳回同一条 toast，不额外造界面。
+    func hint(_ text: String) {
+        lastNoticeSeen = text
+        notice = text
+    }
+
     // MARK: 轮询
 
     private static let preferredPort: UInt16 = 47901
     private static let lastHostKey = "daGameLastHost"
+    /// 房主房间快照：app 被杀后靠它把那一局接回来。
+    static var roomSnapPath: String {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DesktopAssistant", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("room.json").path
+    }
+    private static let roomCodeKey = "daGameRoomCode"
+    private static let roomPortKey = "daGameRoomPort"
 
     private func startTimer() {
         timer?.invalidate()
@@ -641,6 +887,7 @@ final class GameStore: ObservableObject {
         let text = readString { ptr, cap in da_game_host_snapshot(host, ptr, cap) }
         guard let json = decode(text) else { return }
         apply(snapshot: json, isHost: true)
+        persistRoom()
     }
 
     private func pollClient() {
@@ -764,13 +1011,21 @@ final class GameStore: ObservableObject {
 
     private func apply(viewJSON v: [String: Any]) {
         guard let seat = v["seat"] as? Int else { return }
+        // 棋盘引擎的视图自带 grids/layers，形状和牌桌都不是一回事，先按 kind 摘出去。
+        if v["kind"] as? String == "board" {
+            applyBoard(v, seat: seat)
+            return
+        }
+        board = nil
         // 斗地主是 trick 引擎，牌桌形状和 UNO 也不同，先按 kind 摘出去。
         if v["kind"] as? String == "trick" {
             applyDdz(v, seat: seat)
+            shed = nil
             return
         }
         // 出牌类的视图带 `others`（别人只剩几张），和卧底那套不是一种形状。
         if v["others"] != nil {
+            ddz = nil
             applyShed(v, seat: seat)
             return
         }
@@ -840,6 +1095,102 @@ final class GameStore: ObservableObject {
         }
         return ShedCard(id: id, color: d["color"] as? String ?? "", value: value)
     }
+
+    /// 棋盘类：配置给几块盘就画几块，客户端不认棋种。
+    private func applyBoard(_ v: [String: Any], seat: Int) {
+        func cells(_ any: Any?) -> [String?] {
+            (any as? [Any] ?? []).map { $0 is NSNull ? nil : ($0 as? String) }
+        }
+        let grids: [BoardGrid] = (v["grids"] as? [[String: Any]] ?? []).map { g in
+            BoardGrid(
+                id: g["id"] as? String ?? "",
+                label: g["label"] as? String ?? "",
+                role: g["role"] as? String ?? "",
+                cells: cells(g["cells"]),
+                glyphs: g["glyphs"] as? [String: String] ?? [:],
+                owners: g["owners"] as? [Int] ?? []
+            )
+        }
+        let fleet: [BoardShip] = (v["fleet"] as? [[String: Any]] ?? []).compactMap { s in
+            guard let id = s["id"] as? String else { return nil }
+            return BoardShip(
+                id: id,
+                label: s["label"] as? String ?? id,
+                len: s["len"] as? Int ?? 0,
+                placed: s["placed"] as? Bool ?? false,
+                cells: (s["cells"] as? [[Int]] ?? []).compactMap {
+                    $0.count >= 2 ? BoardCell(r: $0[0], c: $0[1]) : nil
+                },
+                head: (s["head"] as? [[Int]] ?? []).compactMap {
+                    $0.count >= 2 ? BoardCell(r: $0[0], c: $0[1]) : nil
+                },
+                sink: s["sink"] as? String ?? "all"
+            )
+        }
+        let last = v["last"] as? [String: Any]
+        var winner: Int?
+        var reason = ""
+        if let o = v["over"] as? [String: Any] {
+            winner = o["winner"] as? Int
+            reason = o["reason"] as? String ?? ""
+        }
+        board = BoardView(
+            seat: seat,
+            phase: v["phase"] as? String ?? "",
+            phaseLabel: v["phase_label"] as? String ?? "",
+            parallel: v["parallel"] as? Bool ?? false,
+            turn: v["turn"] as? Int ?? 0,
+            myTurn: v["my_turn"] as? Bool ?? false,
+            submitted: v["submitted"] as? Bool ?? false,
+            rows: v["rows"] as? Int ?? 10,
+            cols: v["cols"] as? Int ?? 10,
+            style: v["style"] as? String ?? "grid",
+            grids: grids,
+            fleet: fleet,
+            lastSeat: last?["seat"] as? Int,
+            lastAt: last?["at"] as? [Int],
+            lastHit: last?["hit"] as? Bool ?? false,
+            winner: winner,
+            reason: reason,
+            credits: v["credits"] as? [Int] ?? [],
+            acted: v["acted"] as? Int ?? 0,
+            othersSubmitted: v["others_submitted"] as? [Bool] ?? [],
+            actions: v["actions"] as? [String] ?? []
+        )
+        ddz = nil
+        shed = nil
+        mySeat = seat
+        playing = true
+    }
+
+    /// 棋盘类：布一艘船（锚点 + 横竖）。位置合不合法由房主判，驳回会走 notice。
+    /// 棋盘类：把一件兵器摆在 (row,col)，rot 是 90° 的旋转次数（直线兵种 0 横 1 竖）。
+    /// 点的那一格直接当机头（形状兵种）；锚点由服务端反推。
+    func deployShip(_ ship: String, at row: Int, _ col: Int, rot: Int, byHead: Bool = false) {
+        var act: [String: Any] = ["act": "deploy", "ship": ship, "rot": rot]
+        if byHead {
+            act["head_at"] = [row, col]
+        } else {
+            act["at"] = [row, col]
+        }
+        send(act)
+    }
+
+    /// 棋盘类：打对面一格。
+    func fireBoard(at row: Int, _ col: Int) {
+        send(["act": "fire", "at": [row, col]])
+    }
+
+    /// 棋盘上的通用落子/开炮：动作 id 由配置给，客户端不认棋种。
+    func boardAct(_ id: String, at row: Int, _ col: Int) {
+        send(["act": id, "at": [row, col]])
+    }
+
+    /// 布阵摆歪了：清空自己已摆的船，重来（只在自己还没交的时候有效）。
+    func resetDeploy() { send(["act": "reset_deploy"]) }
+
+    /// 一键布阵（房主和客人都能用，走的是房主那套超时代打逻辑）。
+    func autoDeploy() { send(["act": "auto_deploy"]) }
 
     /// 斗地主：手牌可多选，别人只给张数，桌面留着上一手和底牌。
     private func applyDdz(_ v: [String: Any], seat: Int) {
@@ -961,5 +1312,80 @@ final class GameStore: ObservableObject {
             ptr = next
         }
         return addr
+    }
+}
+
+// MARK: - 聚会邀请
+
+/// 邀请消息的载荷：一条普通文本，前缀固定，点开就能进房。
+enum PartyInvite {
+    static let scheme = "docklet-party://join"
+
+    static func make(code: String, address: String, from: String) -> String {
+        var comps = URLComponents()
+        comps.scheme = "docklet-party"
+        comps.host = "join"
+        comps.queryItems = [
+            URLQueryItem(name: "code", value: code),
+            URLQueryItem(name: "addr", value: address),
+            URLQueryItem(name: "from", value: from)
+        ]
+        var text = comps.string ?? "\(scheme)?code=\(code)&addr=\(address)&from=\(from)"
+        // 给聊天窗口里一眼能读的说明行，解析时只看第一行。
+        return "【聚会邀请】\(from) 开了个房间，点这里加入\n" + text
+    }
+
+    struct Payload {
+        let code: String
+        let address: String?
+        let from: String
+    }
+
+    static func parse(_ text: String?) -> Payload? {
+        guard let text, text.contains("docklet-party://join") else { return nil }
+        guard let line = text.split(separator: "\n").first(where: { $0.hasPrefix("docklet-party://") }),
+              let comps = URLComponents(string: String(line)) else { return nil }
+        let items = comps.queryItems ?? []
+        guard let code = items.first(where: { $0.name == "code" })?.value, code.count == 6 else { return nil }
+        let addr = items.first(where: { $0.name == "addr" })?.value
+        let from = items.first(where: { $0.name == "from" })?.value ?? "网上邻居"
+        return Payload(code: code, address: addr, from: from)
+    }
+}
+
+/// 聚会房的全局入口：网邻页的按钮、聊天里的邀请消息都从这里打开，
+/// 这样不会有多个 fullScreenCover 抢同一个视图。
+@MainActor
+final class PartyRouter: ObservableObject {
+    static let shared = PartyRouter()
+
+    @Published var showGame = false
+    private var pendingCode: String?
+    private var pendingAddress: String?
+    private var pendingAutoOpen = false
+
+    func open() { showGame = true }
+
+    /// 点邀请消息：记下房间信息，等聊天页收起后再开房。
+    func acceptInvite(code: String, address: String?) {
+        pendingCode = code
+        pendingAddress = address
+        pendingAutoOpen = true
+    }
+
+    /// 聊天页收起时调用；有邀请就打开聚会页。
+    func openIfPending() {
+        guard pendingAutoOpen else { return }
+        pendingAutoOpen = false
+        showGame = true
+    }
+
+    /// 聚会页起来后取走预填的房间码。
+    func takePendingJoin() -> (code: String, address: String?)? {
+        guard let code = pendingCode else { return nil }
+        let addr = pendingAddress
+        pendingCode = nil
+        pendingAddress = nil
+        return (code, addr)
     }
 }

@@ -324,6 +324,10 @@ typedef struct DaGameClient DaGameClient;
 int32_t da_game_games(char *out, size_t cap);
 /// 开房：port 传 0 由系统分配，返回 NULL 表示失败。
 DaGameHost *da_game_host_new(const char *name, uint16_t port);
+/// 把房间快照写到 path（房主 app 被杀后靠它恢复）。0 成功，-1 参数错。
+int32_t da_game_host_save(DaGameHost *host, const char *path);
+/// 从快照恢复房间并在同一 port 上继续（房间码照搬）。NULL 表示没法恢复。
+DaGameHost *da_game_host_restore(const char *name, uint16_t port, const char *path);
 void da_game_host_free(DaGameHost *host);
 /// 实际监听端口（发现包用）。
 uint16_t da_game_host_port(DaGameHost *host);

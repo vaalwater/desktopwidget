@@ -4,11 +4,13 @@
 //! "这张牌接不接得上"，并且带一点会改变回合走向的牌（跳过、反转、罚摸、改色）。
 //! 所有规则都从 `V2Config` 读，这里不出现任何具体玩法的名字。
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::schema_v2::V2Config;
 use crate::table::{Card, Outcome, Stage};
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Shed {
     cfg: V2Config,
     seats: usize,

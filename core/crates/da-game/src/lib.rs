@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod config_store;
+pub mod board;
 pub mod deduction;
 pub mod engine;
 pub mod fixtures;
@@ -33,10 +34,10 @@ pub const ABI_VERSION: u32 = 21;
 
 #[cfg(test)]
 mod smoke {
-    /// 仓库里四份配置都要能解析并通过 v2 静态校验（文件不在二进制里，测试现读）。
+    /// 仓库里几份配置都要能解析并通过 v2 静态校验（文件不在二进制里，测试现读）。
     #[test]
     fn shipped_configs_parse_and_validate() {
-        for id in ["undercover", "doudizhu", "uno", "holdem"] {
+        for id in ["undercover", "doudizhu", "uno", "holdem", "battleship", "airplane"] {
             let cfg = crate::fixtures::v2(id);
             let issues = cfg.validate();
             assert!(issues.is_empty(), "{id} 校验失败: {issues:?}");

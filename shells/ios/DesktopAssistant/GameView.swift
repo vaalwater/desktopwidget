@@ -33,6 +33,12 @@ struct CreditTransfer: Identifiable, Equatable {
     var id: String { "\(from)-\(to)-\(amount)" }
 }
 
+/// 棋盘上的一个格子（点选/瞄准都用它）。
+struct BoardCell: Hashable {
+    var r: Int
+    var c: Int
+}
+
 /// 环形桌：自己在正下方，其余按座位号顺时针铺开。房主恒用金色。
 struct SeatRing<Center: View>: View {
     var seats: [SeatDot]
@@ -428,6 +434,14 @@ struct GameRoomView: View {
     @State private var settleBalanceNew = false
     @State private var settleFlying = false
     @State private var settleFlash: Set<Int> = []
+    /// 棋盘类：正在看哪块盘（开炮期可以在对手海域/我的海域之间切）。
+    @State private var boardOwn = false
+    /// 棋盘类布阵：选中的船、方向、待确认的落点。
+    @State private var boardShip: String?
+    @State private var boardRot = 0
+    @State private var boardAim: BoardCell?
+    /// 结算时余额闪一下。
+    @State private var boardFlash = false
 
     private var anim: Animation? {
         PowerMode.saverActive ? nil : .easeInOut(duration: 0.22)
@@ -501,6 +515,15 @@ struct GameRoomView: View {
         }
         .onAppear {
             game.loadGames(force: true)
+            game.refreshResumable()
+            // 从聊天里的邀请消息点进来的：直接按房间码/地址加入。
+            if let pending = PartyRouter.shared.takePendingJoin() {
+                if let addr = pending.address, !addr.isEmpty {
+                    game.join(address: addr, code: pending.code, name: store.deviceName)
+                } else {
+                    game.join(code: pending.code, name: store.deviceName, candidates: scanCandidates)
+                }
+            }
             // 第一次进聚会页：还没更新过玩法就自动拉一次，拉完再看有没有新玩法可选。
             Task {
                 if await ConfigUpdater.shared.autoCheckIfNeeded() {
@@ -553,7 +576,24 @@ struct GameRoomView: View {
             }
             Button("取消", role: .cancel) { pickedSpeaker = nil }
         }
-        .onDisappear { game.leave() }
+        .sheet(isPresented: $showInvite) {
+            inviteSheet
+                .presentationDetents([.medium, .large])
+                .presentationBackground(Color(hex: 0x1B2430))
+        }
+        .overlay(alignment: .bottom) {
+            if let inviteNotice {
+                Text(inviteNotice)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color(hex: 0x2A3646), in: Capsule())
+                    .padding(.bottom, 90)
+                    .transition(.opacity)
+            }
+        }
+        .onDisappear { game.pauseRoom() }
     }
 
     private var navTitle: String {
@@ -568,6 +608,8 @@ struct GameRoomView: View {
     private var content: some View {
         if game.mode == .idle {
             entry
+        } else if let b = game.board {
+            boardTable(b)
         } else if let d = game.ddz {
             ddzTable(d)
         } else if let shed = game.shed {
@@ -587,6 +629,8 @@ struct GameRoomView: View {
 
     // MARK: 入口
     @State private var creditsText = ""
+    @State private var showInvite = false
+    @State private var inviteNotice: String?
     @State private var purseText = ""
 
     private var entry: some View {
@@ -609,6 +653,10 @@ struct GameRoomView: View {
                 }
                 .buttonStyle(.plain)
 
+                if !game.resumableCode.isEmpty {
+                    resumeCard
+                }
+
                 joinCard
 
                 if let errors = game.errors {
@@ -618,6 +666,181 @@ struct GameRoomView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 Spacer(minLength: 0)
+            }
+        }
+    }
+
+    // MARK: 继续上一局（可左滑删除）
+    @State private var resumeDrag: CGFloat = 0
+    @State private var resumeWidth: CGFloat = 320
+    @State private var resumeOpen = false
+    @State private var resumeDragStart: CGFloat?
+
+    private let resumeReveal: CGFloat = 96
+
+    private var resumeCard: some View {
+        ZStack(alignment: .trailing) {
+            // 滑开后露出的删除按钮：要再点一下才真的删
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    resumeDrag = -resumeWidth
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                    game.discardResumable()
+                    resumeDrag = 0
+                    resumeOpen = false
+                }
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "trash").font(.system(size: 17, weight: .semibold))
+                    Text("删除").font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .frame(width: resumeReveal - 6, height: 78)
+                .background(Color(hex: 0xFF5C5C))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 4)
+            .opacity(resumeDrag < -4 ? 1 : 0)
+            .allowsHitTesting(resumeDrag < -4)
+
+            entryCard(
+                icon: "arrow.clockwise.circle",
+                title: "继续上一局 · \(game.resumableCode)",
+                subtitle: "接着打上次那局；左滑可以删除"
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .onTapGesture {
+                if resumeOpen {
+                    snapResume(open: false)
+                } else {
+                    game.resumeRoom(name: store.deviceName)
+                }
+            }
+            .background {
+                GeometryReader { geo in
+                    Color.clear.onAppear { resumeWidth = geo.size.width }
+                }
+            }
+            .offset(x: resumeDrag)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 10)
+                    .onChanged { v in
+                        // 只认横向手势，竖着划交给外层滚动
+                        guard abs(v.translation.width) > abs(v.translation.height) else { return }
+                        if resumeDragStart == nil {
+                            resumeDragStart = resumeOpen ? -resumeReveal : 0
+                        }
+                        let start = resumeDragStart ?? 0
+                        resumeDrag = min(0, max(-resumeWidth, start + v.translation.width))
+                    }
+                    .onEnded { v in
+                        let start = resumeDragStart ?? 0
+                        resumeDragStart = nil
+                        let moved = start + v.translation.width
+                        let open = moved < -resumeReveal * 0.5
+                            || (v.translation.width < -30 && v.predictedEndTranslation.width < -resumeReveal)
+                        snapResume(open: open)
+                    }
+            )
+        }
+        .frame(height: 88)
+        .clipped()
+    }
+
+    private func snapResume(open: Bool) {
+        resumeOpen = open
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            resumeDrag = open ? -resumeReveal : 0
+        }
+    }
+
+    // MARK: 邀请
+    private var invitablePeers: [Peer] {
+        store.snapshot.peers
+            .filter { $0.trusted && $0.isOnline && $0.id != "external-local" }
+            .sorted { $0.name < $1.name }
+    }
+
+    private var inviteSheet: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                if invitablePeers.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "wifi.slash")
+                            .font(.system(size: 26))
+                            .foregroundStyle(.white.opacity(0.4))
+                        Text("现在没有在线的邻居")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                        Text("让对方打开这个 App、连上同一个 Wi-Fi 再来")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(invitablePeers) { peer in
+                        let hasCode = (PeerCodeStore.code(for: peer.id)?.isEmpty == false)
+                        HStack(spacing: 12) {
+                            Text(String(peer.name.prefix(1)))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .background(Color(hex: 0x58A6FF).opacity(0.35), in: Circle())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(peer.name)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.white)
+                                Text(hasCode ? "在线" : "还没交换过口令，先在聊天里聊一句")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.white.opacity(0.45))
+                            }
+                            Spacer()
+                            Button {
+                                sendInvite(to: peer)
+                            } label: {
+                                Text("邀请")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(hasCode ? Color(hex: 0x58A6FF) : .white.opacity(0.35))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background((hasCode ? Color(hex: 0x58A6FF) : Color.white.opacity(0.12)).opacity(0.16),
+                                                in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!hasCode)
+                        }
+                        .listRowBackground(Color.white.opacity(0.06))
+                        .listRowSeparator(.hidden)
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .background(Color(hex: 0x1B2430))
+            .navigationTitle("邀请谁")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Color(hex: 0x1B2430), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showInvite = false }
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+    }
+
+    private func sendInvite(to peer: Peer) {
+        guard let code = PeerCodeStore.code(for: peer.id), !code.isEmpty else { return }
+        let text = PartyInvite.make(code: game.code, address: game.hostAddress, from: store.deviceName)
+        let ok = store.sendText(text, to: peer, code: code)
+        showInvite = false
+        inviteNotice = ok ? "已邀请 \(peer.name)" : "邀请没发出去，检查一下口令"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+            if inviteNotice == (ok ? "已邀请 \(peer.name)" : "邀请没发出去，检查一下口令") {
+                inviteNotice = nil
             }
         }
     }
@@ -1066,6 +1289,25 @@ struct GameRoomView: View {
                 }
                 .padding(14)
                 .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 16))
+
+                Button { showInvite = true } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "person.crop.circle.badge.plus")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("邀请网上邻居")
+                            .font(.system(size: 14, weight: .semibold))
+                        Spacer()
+                        Text("发条消息，点开就能进房")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+                    .foregroundStyle(Color(hex: 0x58A6FF))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .background(Color(hex: 0x58A6FF).opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 14))
+                }
+                .buttonStyle(.plain)
             }
 
             SeatRing(seats: dots, mySeat: game.mySeat, speaking: nil) {
@@ -1073,10 +1315,10 @@ struct GameRoomView: View {
                     Text(game.isHost ? "等人进来" : "已进房")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.white.opacity(0.7))
-                    Text("\(dots.count)/8")
+                    Text("\(dots.count)/\(seatCap)")
                         .font(.system(size: 26, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
-                    Text("至少 3 人开局")
+                    Text(dots.count >= seatNeed ? "人数够了，可以开局" : "至少 \(seatNeed) 人开局")
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.45))
                 }
@@ -1133,10 +1375,9 @@ struct GameRoomView: View {
     }
 
     private var canStart: Bool {
-        let n = game.seats.count
         guard game.game?.playable ?? true else { return false }
-        // 面对面局不设"准备"这一步：人够了就能开。
-        return n >= 3
+        // 面对面局不设"准备"这一步：够这个玩法的最低人数就能开（海战棋是 2 人）。
+        return game.seats.count >= seatNeed
     }
 
     // MARK: 牌桌
@@ -2219,6 +2460,526 @@ struct GameRoomView: View {
             }
         }
         .padding(.horizontal, 6)
+    }
+
+    // MARK: 棋盘类（海战棋）
+
+    /// 棋盘桌面：配置给几块盘就画几块，客户端不认棋种。
+    /// 布阵期只看自己的海域；开炮期可以在「对手海域 / 我的海域」之间切换。
+    private func boardTable(_ b: BoardView) -> some View {
+        let showingOwn = b.deploying || boardOwn
+        let grid = (showingOwn ? b.own : b.target) ?? b.own
+        return VStack(spacing: 8) {
+            boardTopBar(b)
+            if let w = b.winner { boardBanner(b, winner: w) }
+            if b.over, let mine = b.own, let foe = b.foe {
+                // 结算沿用棋盘：两边各摊一块，谁的飞机摆在哪一眼看清。
+                HStack(spacing: 10) {
+                    VStack(spacing: 4) {
+                        Text("我的摆法")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.55))
+                        boardGrid(b, grid: mine, interactive: false)
+                    }
+                    VStack(spacing: 4) {
+                        Text("对手的摆法")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.55))
+                        boardGrid(b, grid: foe, interactive: false)
+                    }
+                }
+                .frame(maxHeight: .infinity)
+            } else if let grid {
+                boardGrid(b, grid: grid, interactive: b.myTurn && !b.over)
+                    .frame(maxHeight: .infinity)
+            }
+            if !b.over { boardFooter(b, showingOwn: showingOwn) }
+        }
+        .task(id: "board-\(b.winner ?? -1)") {
+            guard b.winner != nil else { return }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            withAnimation(.easeInOut(duration: 0.28)) { boardFlash = true }
+        }
+        .sheet(isPresented: $showRules) { rulesSheet }
+        .onChange(of: b.phase) { _, _ in
+            boardOwn = b.phase == "fire"
+            boardShip = nil
+            boardAim = nil
+        }
+        .onChange(of: b.turn) { _, _ in boardAim = nil }
+    }
+
+    private func boardTopBar(_ b: BoardView) -> some View {
+        HStack(spacing: 8) {
+            Button { showRules = true } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(b.over ? "本局结束" : (game.game?.name ?? "棋盘"))
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.white.opacity(0.8))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.07), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Text(b.phaseLabel)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(Color(hex: 0x3FA9F5))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color(hex: 0x3FA9F5).opacity(0.15), in: Capsule())
+
+            if !b.over {
+                Text(boardTurnHint(b))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            Spacer()
+            if game.roomTotal > 0, b.credits.indices.contains(b.seat) {
+                Text("\(b.credits[b.seat])")
+                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(Color(hex: 0xE8B34B))
+            }
+        }
+    }
+
+    private func boardTurnHint(_ b: BoardView) -> String {
+        if b.deploying {
+            if b.submitted { return "已布好，等对手" }
+            if b.waitingForMe { return "对手已经摆好了，就等你了" }
+            return "点格子选中落点（点的是机头），再按「摆这里」"
+        }
+        if b.sharedBoard {
+            return b.myTurn ? "轮到你落子" : "等对手落子"
+        }
+        return b.myTurn ? "轮到你开炮" : "等对手开炮"
+    }
+
+    /// 棋盘结算用的「甲 +10 · 乙 −10」一行。
+    private func deltaLine(_ deltas: [Int: Int]) -> String {
+        deltas
+            .filter { $0.value != 0 }
+            .sorted { $0.key < $1.key }
+            .map { seat, delta in
+                let name = seat == game.mySeat ? "我" : (game.seats.first { $0.seat == seat }?.name ?? "座位\(seat)")
+                return "\(name) \(delta > 0 ? "+" : "")\(delta)"
+            }
+            .joined(separator: " · ")
+    }
+
+    /// 座位环中的人数上限 / 开局门槛：跟着当前玩法走，配置没读到时退回 8 / 3。
+    private var seatCap: Int {
+        guard let m = game.game?.max, m > 0 else { return 8 }
+        return m
+    }
+
+    private var seatNeed: Int {
+        guard let m = game.game?.min, m > 0 else { return 3 }
+        return m
+    }
+
+    /// 形状兵种的小样：摆在盘子上之前先看清它长什么样、转到哪个方向。
+    private func shapePreview(_ ship: BoardShip, rot: Int) -> some View {
+        let cells = ship.shapeCells(rot: rot)
+        let rs = (cells.map(\.r).max() ?? 0) + 1
+        let cs = (cells.map(\.c).max() ?? 0) + 1
+        let set = Set(cells)
+        return VStack(spacing: 2) {
+            ForEach(0..<rs, id: \.self) { r in
+                HStack(spacing: 2) {
+                    ForEach(0..<cs, id: \.self) { c in
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(set.contains(BoardCell(r: r, c: c))
+                                  ? Color(hex: 0x3FA9F5)
+                                  : Color.white.opacity(0.07))
+                            .frame(width: 6, height: 6)
+                    }
+                }
+            }
+        }
+        .padding(5)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    /// 旋转键的文案：直线兵种就说横/竖，形状兵种四档转。
+    private func rotLabel(_ b: BoardView) -> String {
+        let isShape = b.fleet.contains(where: { $0.isShape })
+        if isShape {
+            return "旋转 ↻ \(boardRot * 90)°"
+        }
+        return boardRot % 2 == 0 ? "横向 ⇄" : "纵向 ⇅"
+    }
+
+    /// 结果横幅：两盘棋保留在下面，结算只盖一条，跟卧底/斗地主一个口径。
+    private func boardBanner(_ b: BoardView, winner: Int) -> some View {
+        let name = game.seats.first { $0.seat == winner }?.name ?? "座位\(winner)"
+        let mineWin = winner == b.seat
+        let deltas = game.lastDeltas
+        return VStack(spacing: 4) {
+            Text(mineWin ? "我赢了" : "\(name) 获胜")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(mineWin ? Color(hex: 0x3DDC97) : Color(hex: 0xE8B34B))
+            if !b.reason.isEmpty {
+                Text(b.reason)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            if game.roomTotal > 0, !deltas.isEmpty {
+                Text(deltaLine(deltas))
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(boardFlash ? 1 : 0.35))
+            }
+            if game.roomTotal > 0 {
+                Text(seatBalances)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+            if game.isHost {
+                primaryButton(title: "再来一局", enabled: true) { game.restart() }
+                    .padding(.top, 4)
+            } else {
+                Text("等房主再开一局")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    /// 一块盘。尺寸按 10×10 的格数算，格子是正方形。
+    private func boardGrid(_ b: BoardView, grid: BoardGrid, interactive: Bool) -> some View {
+        GeometryReader { geo in
+            let gap: CGFloat = 3
+            let side = min(
+                (geo.size.width - gap * CGFloat(b.cols - 1)) / CGFloat(b.cols),
+                (geo.size.height - gap * CGFloat(b.rows - 1)) / CGFloat(b.rows)
+            )
+            let preview = previewCells(b)
+            VStack(spacing: gap) {
+                ForEach(0..<b.rows, id: \.self) { r in
+                    HStack(spacing: gap) {
+                        ForEach(0..<b.cols, id: \.self) { c in
+                            boardCell(
+                                b,
+                                grid: grid,
+                                tok: grid.at(r, c, cols: b.cols),
+                                owner: grid.ownerAt(r, c, cols: b.cols),
+                                side: side,
+                                isLast: b.lastAt == [r, c],
+                                isAim: boardAim == BoardCell(r: r, c: c),
+                                isPreview: preview.contains(BoardCell(r: r, c: c)),
+                                interactive: interactive
+                            )
+                            .frame(width: side, height: side)
+                            .onTapGesture { boardTap(b, grid: grid, r: r, c: c) }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        }
+    }
+
+    /// 布阵期当前选的兵器按当前旋转，锚在 boardAim 上会占哪些格（用于落点预览）。
+    private func previewCells(_ b: BoardView) -> Set<BoardCell> {
+        guard b.deploying, let aim = boardAim,
+              let ship = b.fleet.first(where: { $0.id == boardShip }) else { return [] }
+        // 形状兵种点的是机头：预览按"机头落在这里"来画。
+        let head = ship.headCell(rot: boardRot)
+        let shape = ship.shapeCells(rot: boardRot)
+        // 和服务端一样：点边缘时整机往里推，预览就画在推完的位置。
+        let h = (shape.map(\.r).max() ?? 0)
+        let w = (shape.map(\.c).max() ?? 0)
+        let r0 = min(max(aim.r - head.r, 0), max(b.rows - 1 - h, 0))
+        let c0 = min(max(aim.c - head.c, 0), max(b.cols - 1 - w, 0))
+        var out = Set<BoardCell>()
+        for rel in shape {
+            let r = r0 + rel.r
+            let c = c0 + rel.c
+            guard r >= 0, c >= 0, r < b.rows, c < b.cols else { continue }
+            out.insert(BoardCell(r: r, c: c))
+        }
+        return out
+    }
+
+    private func boardCell(_ b: BoardView, grid: BoardGrid, tok: String?, owner: Int, side: CGFloat,
+                           isLast: Bool, isAim: Bool, isPreview: Bool, interactive: Bool) -> some View {
+        let radius = max(3, side * 0.16)
+        let isShip = (tok ?? "").hasPrefix("ship")
+        let stone = owner >= 0 && b.style == "cross"
+        return ZStack {
+            RoundedRectangle(cornerRadius: radius)
+                .fill(isPreview ? Color(hex: 0x3FA9F5).opacity(0.45)
+                      : (b.style == "cross" ? Color(hex: 0xE3CFA3).opacity(0.26)
+                         : cellFill(tok, isShip: isShip)))
+            if stone {
+                // 公共盘：按座位上色，黑先白后。
+                Circle()
+                    .fill(owner == b.seat ? Color(hex: 0x0B0F14) : Color(hex: 0xFBF7EE))
+                    .overlay(
+                        Circle().strokeBorder(owner == b.seat ? Color.white.opacity(0.65) : Color.black.opacity(0.45),
+                                              lineWidth: 1.2)
+                    )
+                    .shadow(color: .black.opacity(0.35), radius: 1, y: 0.5)
+                    .frame(width: side * 0.78, height: side * 0.78)
+            } else if let tok, !isShip {
+                Text(grid.glyph(tok))
+                    .font(.system(size: side * 0.62, weight: .bold))
+                    .foregroundStyle(tok == "hit" ? .white : .white.opacity(0.45))
+            }
+            if isAim {
+                RoundedRectangle(cornerRadius: radius)
+                    .strokeBorder(Color(hex: 0xE8B34B), lineWidth: 2)
+            } else if isLast {
+                RoundedRectangle(cornerRadius: radius)
+                    .strokeBorder(Color.white.opacity(0.55), lineWidth: 1.2)
+            }
+        }
+        .opacity(interactive ? 1 : 0.92)
+    }
+
+    private func cellFill(_ tok: String?, isShip: Bool) -> Color {
+        guard let tok else { return Color.white.opacity(0.055) }
+        if isShip { return Color(hex: 0x2F6E8E) }
+        switch tok {
+        case "hit": return Color(hex: 0xD6403C).opacity(0.85)
+        case "miss": return Color.white.opacity(0.10)
+        default: return Color.white.opacity(0.14)
+        }
+    }
+
+    private func boardTap(_ b: BoardView, grid: BoardGrid, r: Int, c: Int) {
+        guard b.myTurn, !b.over else { return }
+        if b.deploying {
+            // 点格子只是选落点，看清预览再按「摆这里」确认，别一点就飞过去。
+            if boardShip == nil {
+                boardShip = b.fleet.first(where: { !$0.placed })?.id
+            }
+            guard boardShip != nil else {
+                game.hint("点一下自己的飞机，再点格子就能挪位置")
+                return
+            }
+            boardAim = BoardCell(r: r, c: c)
+            return
+        }
+        // 追击阶段：已经打过的格子不能再选
+        guard grid.at(r, c, cols: b.cols) == nil else { return }
+        boardAim = BoardCell(r: r, c: c)
+    }
+
+    @ViewBuilder
+    private func boardFooter(_ b: BoardView, showingOwn: Bool) -> some View {
+        if b.deploying {
+            VStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    ForEach(b.fleet) { ship in
+                        Button {
+                            // 已摆好的也能选：选它就是准备挪位置；旋转保持住，别一点就归零。
+                            boardShip = ship.id
+                            boardAim = nil
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(ship.label)
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("\(ship.len) 格")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.white.opacity(0.5))
+                                if ship.placed {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
+                            }
+                            .foregroundStyle(ship.placed ? Color.white.opacity(0.35) : .white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                (boardShip == ship.id ? Color(hex: 0x3FA9F5) : Color.white.opacity(0.08)),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(b.submitted)
+                    }
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 8) {
+                    if let ship = b.fleet.first(where: { $0.isShape }) {
+                        shapePreview(ship, rot: boardRot)
+                    }
+                    Button {
+                        boardRot = (boardRot + 1) % 4
+                    } label: {
+                        Text(rotLabel(b))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    if let aim = boardAim, let shipId = boardShip,
+                       let ship = b.fleet.first(where: { $0.id == shipId }) {
+                        Button {
+                            game.deployShip(ship.id, at: aim.r, aim.c, rot: boardRot, byHead: ship.isShape)
+                            boardShip = nil
+                            boardAim = nil
+                        } label: {
+                            Text("确定")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(Color(hex: 0x3FA9F5), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Button { game.autoDeploy() } label: {
+                        Text("一键布阵")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Color(hex: 0x3FA9F5).opacity(0.5), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button { game.resetDeploy() } label: {
+                        Text("重摆")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.7))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.08), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                    Text(b.submitted ? "已布好，等对手" : "还剩 \(b.unplaced.count) 艘")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+            }
+        } else {
+            VStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    if !b.sharedBoard {
+                        boardTab("对手海域", active: !showingOwn) {
+                            boardOwn = false
+                            boardAim = nil
+                        }
+                        boardTab("我的海域", active: showingOwn) {
+                            boardOwn = true
+                            boardAim = nil
+                        }
+                    }
+                    Spacer()
+                    if b.sharedBoard {
+                        Text(b.myTurn ? "轮到你" : "等对手")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(b.myTurn ? Color(hex: 0x3DDC97) : .white.opacity(0.5))
+                    } else {
+                        Text("命中 \(b.hitCount)/\(b.shotCount) · 我剩 \(b.ownShipCellsLeft) 格")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.5))
+                            .monospacedDigit()
+                    }
+                }
+                if b.sharedBoard {
+                    if let aim = boardAim {
+                        HStack(spacing: 10) {
+                            Text("第 \(aim.r + 1) 行 · 第 \(aim.c + 1) 列")
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Button { boardAim = nil } label: {
+                                Text("取消")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(Color.white.opacity(0.08), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            Button {
+                                game.boardAct(b.actionId, at: aim.r, aim.c)
+                                boardAim = nil
+                            } label: {
+                                Text(b.actionLabel)
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 8)
+                                    .background(Color(hex: 0xD6403C).opacity(0.9), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        Text(b.myTurn ? "点一个空格选中，再点「\(b.actionLabel)」" : "等对手落子")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.4))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else if showingOwn {
+                    Text("被打中的格子会红起来，对手看不到这里")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.4))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if let aim = boardAim {
+                    HStack(spacing: 10) {
+                        Text("第 \(aim.r + 1) 行 · 第 \(aim.c + 1) 列")
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Button { boardAim = nil } label: {
+                            Text("取消")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.6))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.08), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        Button {
+                            game.boardAct(b.actionId, at: aim.r, aim.c)
+                            boardAim = nil
+                        } label: {
+                            Text(b.actionLabel)
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(Color(hex: 0xD6403C).opacity(0.9), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    Text(b.myTurn ? "点一格选中，再点「\(b.actionLabel)」" : "等对手应付这一手")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.4))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private func boardTab(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(active ? .white : .white.opacity(0.45))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(active ? Color.white.opacity(0.14) : Color.clear, in: Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: 结算（仍是一张牌桌）

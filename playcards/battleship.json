@@ -1,0 +1,123 @@
+{
+ "schema": 2,
+ "id": "battleship",
+ "name": "海战棋",
+ "show": true,
+ "subtitle": "2 人 · 各摆 5 艘船，轮流开炮",
+ "intro": {
+  "one_line": "两人各在自己海域摆好 5 艘船，互相盲打，先把对方全部击沉的人赢。",
+  "steps": [
+   "双方各自在 10×10 海域摆 5 艘船，横竖都行，不能重叠。",
+   "摆完自动开战，轮流打对方一格。",
+   "打到船是「命中」，打空是「未中」，命中那一格会亮在对方棋盘上。",
+   "先把对方 5 艘船全部击沉的人赢这一局。"
+  ],
+  "tips": [
+   "摆船时对手看不到你的海域，命中的格子对手才知道。",
+   "超时会自动替你摆船、自动开炮，别指望靠拖时间。",
+   "打过的格子不能重复打，点之前看清落点。"
+  ]
+ },
+ "version": "1.0.0",
+ "engine": {
+  "min": "2.0.0"
+ },
+ "players": {
+  "min": 2,
+  "max": 2,
+  "default": 2
+ },
+ "board": {
+  "rows": 10,
+  "cols": 10,
+  "style": "grid",
+  "timeout_move": "first",
+  "layers": [
+   {
+    "id": "mine",
+    "label": "我的海域",
+    "role": "own",
+    "visibility": "self",
+    "per_seat": true,
+    "glyphs": {
+     "ship.carrier": "▮",
+     "ship.battleship": "▮",
+     "ship.cruiser": "▮",
+     "ship.submarine": "▮",
+     "ship.destroyer": "▮",
+     "hit": "✕"
+    }
+   },
+   {
+    "id": "shots",
+    "label": "对手海域",
+    "role": "target",
+    "visibility": "self",
+    "per_seat": true,
+    "glyphs": {
+     "hit": "✕",
+     "miss": "·"
+    }
+   }
+  ],
+  "fleet": [
+   { "id": "carrier", "label": "航母", "len": 5 },
+   { "id": "battleship", "label": "战列舰", "len": 4 },
+   { "id": "cruiser", "label": "巡洋舰", "len": 3 },
+   { "id": "submarine", "label": "潜艇", "len": 3 },
+   { "id": "destroyer", "label": "驱逐舰", "len": 2 }
+  ],
+  "phases": [
+   { "id": "deploy", "label": "布阵", "turn": "parallel", "actions": ["deploy"], "sec": 180 },
+   { "id": "fire", "label": "开炮", "turn": "each", "actions": ["fire", "resign"], "sec": 45 }
+  ],
+  "rules": {
+   "deploy": {
+    "layer": "mine",
+    "token": "ship.<id>",
+    "once_per": "fleet",
+    "require": [
+     { "in_bounds": true },
+     { "cell_empty": "mine" },
+     { "line_shape": { "len": "fleet.len", "horizontal_or_vertical": true } }
+    ]
+   },
+   "fire": {
+    "layer": "shots",
+    "require": [
+     { "in_bounds": true },
+     { "cell_empty_in": "shots" }
+    ],
+    "effect": [
+     {
+      "if_occupied": {
+       "layer": "mine",
+       "of": "opponent",
+       "then": [
+        { "mark": { "layer": "shots", "token": "hit", "of": "self" } },
+        { "mark": { "layer": "mine", "token": "hit", "of": "opponent" } }
+       ],
+       "else": [
+        { "mark": { "layer": "shots", "token": "miss", "of": "self" } }
+       ]
+      }
+     }
+    ]
+   }
+  },
+  "win": [
+   { "eliminate": { "layer": "mine", "token_prefix": "ship." } },
+   { "resign": true }
+  ]
+ },
+ "scoring": {
+  "stake": 10,
+  "settle": [
+   { "on_win": { "pay": { "from": "loser", "to": "winner", "amount": "stake" } } }
+  ]
+ },
+ "ui": {
+  "accent": "#3FA9F5"
+ },
+ "meta": {}
+}

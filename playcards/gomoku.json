@@ -1,0 +1,149 @@
+{
+  "schema": 2,
+  "id": "gomoku",
+  "name": "五子棋",
+  "show": true,
+  "subtitle": "2 人 · 先连成五子的一方赢",
+  "version": "1.0.0",
+  "engine": {
+    "min": "2.0.0"
+  },
+  "players": {
+    "min": 2,
+    "max": 2,
+    "default": 2
+  },
+  "intro": {
+    "one_line": "15×15 的棋盘，双方轮流落子，谁先在横、竖或斜线上连成五个谁就赢。",
+    "steps": [
+      "开局轮流落子，先手先走。",
+      "点一个空格选中，再按「落子」把子放下。",
+      "横、竖、两条斜线任意方向连成五子即胜。",
+      "超时会自动帮你随便落一子，别拖。"
+    ],
+    "tips": [
+      "五子棋没有吃子，落下去就动不了，落子前看清楚。",
+      "四三、双三是常见杀招，但这里不做禁手，连成五个就赢。",
+      "挡比攻重要：对方已经三连就该堵了。",
+      "黑棋（先手）有长连禁手：一步连成六子及以上不算赢，直接不允许落。"
+    ]
+  },
+  "scoring": {
+    "stake": 10,
+    "settle": [
+      {
+        "on_win": {
+          "pay": {
+            "from": "loser",
+            "to": "winner",
+            "amount": "stake"
+          }
+        }
+      }
+    ]
+  },
+  "ui": {
+    "accent": "#E8B34B"
+  },
+  "meta": {},
+  "board": {
+    "rows": 15,
+    "cols": 15,
+    "style": "cross",
+    "layers": [
+      {
+        "id": "stones",
+        "label": "棋盘",
+        "role": "own",
+        "visibility": "all",
+        "per_seat": true,
+        "glyphs": {
+          "stone": "●"
+        }
+      }
+    ],
+    "phases": [
+      {
+        "id": "play",
+        "label": "落子",
+        "turn": "each",
+        "actions": [
+          "place",
+          "resign",
+          "pass"
+        ],
+        "sec": 45
+      }
+    ],
+    "rules": {
+      "place": {
+        "layer": "stones",
+        "token": "stone",
+        "require": [
+          {
+            "in_bounds": true
+          },
+          {
+            "cell_empty_all": "stones"
+          },
+          {
+            "forbidden_line": {
+              "layer": "stones",
+              "count": 5,
+              "for_seat": "first",
+              "dirs": [
+                [
+                  0,
+                  1
+                ],
+                [
+                  1,
+                  0
+                ],
+                [
+                  1,
+                  1
+                ],
+                [
+                  1,
+                  -1
+                ]
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "win": [
+      {
+        "line": {
+          "layer": "stones",
+          "count": 5,
+          "exact": false,
+          "dirs": [
+            [
+              0,
+              1
+            ],
+            [
+              1,
+              0
+            ],
+            [
+              1,
+              1
+            ],
+            [
+              1,
+              -1
+            ]
+          ]
+        }
+      },
+      {
+        "resign": true
+      }
+    ],
+    "timeout_move": "first"
+  }
+}

@@ -1,0 +1,225 @@
+{
+  "schema": 2,
+  "id": "airplane",
+  "name": "飞机棋",
+  "show": true,
+  "subtitle": "2 人 · 各摆一支飞机，轮流炸坐标",
+  "version": "1.0.0",
+  "engine": {
+    "min": "2.0.0"
+  },
+  "players": {
+    "min": 2,
+    "max": 2,
+    "default": 2
+  },
+  "intro": {
+    "one_line": "两人各在自己的空域里悄悄摆一支飞机，轮流对手空域报格子坐标，先打中对方机头的赢。",
+    "steps": [
+      "双方各在 10×10 空域摆一支飞机，可以按 90° 旋转，不能重叠。",
+      "摆好后自动开战，轮流向对方空域打一发。",
+      "打中机身是「命中」，打空是「未中」，命中那格会同时标在双方的盘上。",
+      "打到机头那一格，对方的飞机当场击落，这一局就赢了。"
+    ],
+    "tips": [
+      "飞机是一整块 10 格：机头 1 格、机翼 5 格、中间机身连着 1 格、机尾 3 格；只有机头是要害，打中机头即胜。",
+      "摆飞机时对手看不到你的空域，只有被打中的格子对手才知道。",
+      "超时会自动帮你摆飞机、自动开火，别指望靠拖时间。",
+      "打过的格子不能重复打，点之前看清落点。",
+      "别只盯着机翼猜——机头在机翼正前方，先摸出机翼走向再往上找机头。"
+    ]
+  },
+  "scoring": {
+    "stake": 10,
+    "settle": [
+      {
+        "on_win": {
+          "pay": {
+            "from": "loser",
+            "to": "winner",
+            "amount": "stake"
+          }
+        }
+      }
+    ]
+  },
+  "ui": {
+    "accent": "#7C6CF0"
+  },
+  "meta": {},
+  "board": {
+    "rows": 10,
+    "cols": 10,
+    "style": "grid",
+    "layers": [
+      {
+        "id": "mine",
+        "label": "我的空域",
+        "role": "own",
+        "visibility": "self",
+        "per_seat": true,
+        "glyphs": {
+          "ship.plane": "▮",
+          "hit": "✕"
+        }
+      },
+      {
+        "id": "shots",
+        "label": "对手空域",
+        "role": "target",
+        "visibility": "self",
+        "per_seat": true,
+        "glyphs": {
+          "hit": "✕",
+          "miss": "·"
+        }
+      }
+    ],
+    "fleet": [
+      {
+        "id": "plane",
+        "label": "飞机",
+        "shape": [
+          [
+            0,
+            2
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            1,
+            1
+          ],
+          [
+            1,
+            2
+          ],
+          [
+            1,
+            3
+          ],
+          [
+            1,
+            4
+          ],
+          [
+            2,
+            2
+          ],
+          [
+            3,
+            1
+          ],
+          [
+            3,
+            2
+          ],
+          [
+            3,
+            3
+          ]
+        ],
+        "head": [
+          [
+            0,
+            2
+          ]
+        ],
+        "sink": "head"
+      }
+    ],
+    "phases": [
+      {
+        "id": "deploy",
+        "label": "摆飞机",
+        "turn": "parallel",
+        "actions": [
+          "deploy"
+        ],
+        "sec": 180
+      },
+      {
+        "id": "fire",
+        "label": "轰炸",
+        "turn": "each",
+        "actions": [
+          "fire",
+          "resign"
+        ],
+        "sec": 45
+      }
+    ],
+    "rules": {
+      "deploy": {
+        "layer": "mine",
+        "token": "ship.<id>",
+        "once_per": "fleet",
+        "require": [
+          {
+            "in_bounds": true
+          },
+          {
+            "cell_empty": "mine"
+          }
+        ]
+      },
+      "fire": {
+        "layer": "shots",
+        "require": [
+          {
+            "in_bounds": true
+          },
+          {
+            "cell_empty_in": "shots"
+          }
+        ],
+        "effect": [
+          {
+            "if_occupied": {
+              "layer": "mine",
+              "of": "opponent",
+              "then": [
+                {
+                  "mark": {
+                    "layer": "shots",
+                    "token": "hit",
+                    "of": "self"
+                  }
+                },
+                {
+                  "mark": {
+                    "layer": "mine",
+                    "token": "hit",
+                    "of": "opponent"
+                  }
+                }
+              ],
+              "else": [
+                {
+                  "mark": {
+                    "layer": "shots",
+                    "token": "miss",
+                    "of": "self"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "win": [
+      {
+        "eliminate": {
+          "layer": "mine",
+          "token_prefix": "ship."
+        }
+      },
+      {
+        "resign": true
+      }
+    ]
+  }
+}

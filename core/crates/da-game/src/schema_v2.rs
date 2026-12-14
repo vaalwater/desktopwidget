@@ -53,8 +53,14 @@ pub struct V2Config {
     #[serde(default)]
     pub engine: EngineReq,
     pub players: Players,
+    /// 棋盘类玩法（五子棋/海战棋…）带这一段；有它就走棋盘引擎，卡牌三段都可以不写。
+    #[serde(default)]
+    pub board: Option<BoardSection>,
+    #[serde(default)]
     pub cards: Cards,
+    #[serde(default)]
     pub zones: Vec<Zone>,
+    #[serde(default)]
     pub deal: Vec<DealStep>,
     #[serde(default)]
     pub phases: Vec<Phase>,
@@ -111,7 +117,7 @@ pub struct Players {
     pub default: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Cards {
     pub shape: String,
     #[serde(default)]
@@ -156,6 +162,137 @@ pub struct DealStep {
     #[serde(default)]
     pub by_role: Option<Value>,
 }
+
+// ── 棋盘类玩法 ─────────────────────────────────────────────────────────────
+//
+// 与卡牌同一套思路：引擎只认这些声明，不认具体棋种。三款棋（五子棋/海战棋/围棋）
+// 全部靠 `board` 段描述，换玩法 = 换 JSON。
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardSection {
+    pub rows: u32,
+    pub cols: u32,
+    /// `grid`（方格，海战棋）或 `cross`（交叉点，五子棋/围棋）。
+    #[serde(default = "style_grid")]
+    pub style: String,
+    pub layers: Vec<BoardLayer>,
+    /// 可布阵的舰船/棋子组。没有布阵阶段的玩法可以不给。
+    #[serde(default)]
+    pub fleet: Vec<FleetShip>,
+    pub phases: Vec<BoardPhase>,
+    /// 动作 id → 判定与效果。id 必须在本玩法的 actions 里出现过。
+    #[serde(default)]
+    pub rules: BTreeMap<String, BoardRule>,
+    /// 胜负判定器，按顺序试。
+    #[serde(default)]
+    pub win: Vec<Value>,
+    /// 超时怎么代打：`first`（按行优先找第一个可落点）/ `pass`。
+    #[serde(default = "timeout_first")]
+    pub timeout_move: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardLayer {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    /// `own`：自己那一份（舰队）；`target`：自己动过手的地方（射击记录）；
+    /// `shared`：全场共用一张（棋盘本身）。界面按这个决定画哪块。
+    #[serde(default = "role_target")]
+    pub role: String,
+    /// `all` 全员可见；`self` 只有拥有者可见。`per_seat=false` 时按 `all` 处理。
+    #[serde(default = "vis_all")]
+    pub visibility: String,
+    #[serde(default)]
+    pub per_seat: bool,
+    /// 格子 token → 显示符号。客户端不认语义，只按这张表画。
+    #[serde(default)]
+    pub glyphs: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FleetShip {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    /// 直线舰船的长度；给了 `shape` 就按形状算，len 可省。
+    #[serde(default)]
+    pub len: u32,
+    /// 非直线兵种的格子模板：相对锚点的 `[行,列]`，必须规范化到最小行=最小列=0。
+    /// 摆放时可以转 90°×0..3，引擎自己算旋转后的格子。
+    #[serde(default)]
+    pub shape: Vec<[i32; 2]>,
+    /// 要害格（`shape` 的子集）。`sink=head` 时打中任意一个就算击毁。
+    #[serde(default)]
+    pub head: Vec<[i32; 2]>,
+    /// 怎么算击毁：`all`（所有格子都中，默认）/ `head`（打中要害）。
+    #[serde(default)]
+    pub sink: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardPhase {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    /// `each` 轮流 / `parallel` 各自提交、全交齐才进下一阶段（布阵）。
+    #[serde(default = "turn_each")]
+    pub turn: String,
+    #[serde(default)]
+    pub actions: Vec<String>,
+    #[serde(default)]
+    pub sec: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BoardRule {
+    /// 动作落在哪个图层上（`self` 的哪一层）。布阵是 `own`，射击是对手。
+    #[serde(default)]
+    pub layer: String,
+    /// 落下去的 token，支持 `ship.<id>` 这种模板。
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub require: Vec<Value>,
+    #[serde(default)]
+    pub effect: Vec<Value>,
+    /// `fleet`：每艘船只能放一次。空 = 不限。
+    #[serde(default)]
+    pub once_per: String,
+}
+
+fn style_grid() -> String {
+    "grid".into()
+}
+fn role_target() -> String {
+    "target".into()
+}
+fn vis_all() -> String {
+    "all".into()
+}
+fn turn_each() -> String {
+    "each".into()
+}
+fn timeout_first() -> String {
+    "first".into()
+}
+
+pub const BOARD_STYLE: &[&str] = &["grid", "cross"];
+pub const BOARD_ROLE: &[&str] = &["own", "target", "shared"];
+pub const BOARD_VIS: &[&str] = &["all", "self"];
+pub const BOARD_TURN: &[&str] = &["each", "parallel"];
+pub const BOARD_TIMEOUT: &[&str] = &["first", "pass"];
+/// 棋盘动作由引擎认识的那几个：place 落子 / deploy 布阵 / fire 射击 / pass / resign。
+pub const BOARD_ACTIONS: &[&str] = &["place", "deploy", "fire", "pass", "resign"];
+pub const BOARD_CHECKS: &[&str] = &[
+    "in_bounds",
+    "cell_empty",
+    "cell_empty_in",
+    "line_shape",
+    "count_max",
+];
+pub const BOARD_EFFECTS: &[&str] = &["mark", "reveal", "if_occupied"];
+pub const BOARD_WINS: &[&str] = &["eliminate", "resign", "line"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Phase {
@@ -351,6 +488,15 @@ impl V2Config {
                 );
             }
 
+            if let Some(board) = &self.board {
+                // 棋盘玩法不洗牌、不发手牌：卡牌那几段整体不适用，别再拿它们的规则拦。
+                // 胜负也写在 `board.win` 里，上面那套 win 段不参与。
+                self.check_board(board, &mut push);
+                self.check_scoring(&mut push);
+                self.check_presets(&mut push);
+                return out;
+            }
+
             self.check_cards(&mut push);
             let zones = self.check_zones(&mut push);
             let per_seat = self.check_deal(&zones, &mut push);
@@ -364,6 +510,217 @@ impl V2Config {
             self.check_presets(&mut push);
         }
         out
+    }
+
+    /// 棋盘玩法的静态校验：图层、布阵、阶段、动作规则、胜负判定逐层对上。
+    ///
+    /// 原则和卡牌一样——不认识的一律报错。配置是服务端下发的，静默忽略一个拼错的
+    /// 字段，等于把一局走到一半就卡死的棋送给桌上两个人。
+    fn check_board(&self, b: &BoardSection, push: &mut impl FnMut(&str, String)) {
+        if b.rows == 0 || b.rows > 30 || b.cols == 0 || b.cols > 30 {
+            push(
+                "$.board",
+                format!("棋盘尺寸要在 1..=30，收到 {}×{}", b.rows, b.cols),
+            );
+        }
+        if !BOARD_STYLE.contains(&b.style.as_str()) {
+            push(
+                "$.board.style",
+                format!("只能是 grid/cross，收到 `{}`", b.style),
+            );
+        }
+        if !BOARD_TIMEOUT.contains(&b.timeout_move.as_str()) {
+            push(
+                "$.board.timeout_move",
+                format!("只能是 first/pass，收到 `{}`", b.timeout_move),
+            );
+        }
+
+        // 图层
+        let mut layer_ids = BTreeSet::new();
+        let mut has_target = false;
+        for (i, l) in b.layers.iter().enumerate() {
+            let path = format!("$.board.layers[{i}]");
+            if l.id.is_empty() {
+                push(&path, "缺少 id".into());
+                continue;
+            }
+            if !layer_ids.insert(l.id.clone()) {
+                push(&path, format!("图层 id 重复: {}", l.id));
+            }
+            if !BOARD_ROLE.contains(&l.role.as_str()) {
+                push(
+                    &path,
+                    format!("role 只能是 own/target/shared，收到 `{}`", l.role),
+                );
+            }
+            if l.role == "target" {
+                has_target = true;
+            }
+            if !BOARD_VIS.contains(&l.visibility.as_str()) {
+                push(
+                    &path,
+                    format!("visibility 只能是 all/self，收到 `{}`", l.visibility),
+                );
+            } else if l.visibility == "self" && !l.per_seat {
+                push(&path, "per_seat=false 的图层只能全员可见".into());
+            }
+            for tok in l.glyphs.keys() {
+                if tok.trim().is_empty() {
+                    push(&path, "glyphs 里有空 token".into());
+                }
+            }
+        }
+        if b.layers.is_empty() {
+            push("$.board.layers", "至少要有一个图层".into());
+        }
+        // 公共盘的玩法（五子棋这类）只用一张 shared 盘，不需要 target。
+        let has_public = b.layers.iter().any(|l| l.visibility == "all" && l.per_seat);
+        if !has_target && !has_public {
+            push("$.board.layers", "至少要有一个 role=target 的图层".into());
+        }
+
+        // 舰队
+        let mut ship_ids = BTreeSet::new();
+        for (i, s) in b.fleet.iter().enumerate() {
+            let path = format!("$.board.fleet[{i}]");
+            if s.id.is_empty() {
+                push(&path, "缺少 id".into());
+                continue;
+            }
+            if !ship_ids.insert(s.id.clone()) {
+                push(&path, format!("舰船 id 重复: {}", s.id));
+            }
+            if s.shape.is_empty() {
+                if s.len == 0 || s.len > b.rows.max(b.cols) {
+                    push(&path, format!("len 要在 1..=棋盘长边，收到 {}", s.len));
+                }
+                continue;
+            }
+            // 形状兵种：规范化（最小行/列都是 0）、不重复、不超出棋盘。
+            let mut seen = BTreeSet::new();
+            let (mut min_r, mut min_c, mut max_r, mut max_c) = (i32::MAX, i32::MAX, -1, -1);
+            for cell in &s.shape {
+                let (r, c) = (cell[0], cell[1]);
+                if r < 0 || c < 0 {
+                    push(&path, "shape 里的坐标不能是负数".into());
+                    break;
+                }
+                if !seen.insert((r, c)) {
+                    push(&path, format!("shape 有重复格子 [{r},{c}]"));
+                }
+                min_r = min_r.min(r);
+                min_c = min_c.min(c);
+                max_r = max_r.max(r);
+                max_c = max_c.max(c);
+            }
+            if min_r != 0 || min_c != 0 {
+                push(&path, "shape 要规范化：最小行和最小列都必须是 0".into());
+            }
+            if max_r >= b.rows as i32 || max_c >= b.cols as i32 {
+                push(&path, "shape 比棋盘还大".into());
+            }
+            for cell in &s.head {
+                if !seen.contains(&(cell[0], cell[1])) {
+                    push(&path, format!("head [{},{}] 不在 shape 里", cell[0], cell[1]));
+                }
+            }
+            if !matches!(s.sink.as_str(), "" | "all" | "head") {
+                push(&path, format!("sink 只能是 all/head，收到 `{}`", s.sink));
+            }
+            if s.sink == "head" && s.head.is_empty() {
+                push(&path, "sink=head 但没声明 head".into());
+            }
+        }
+
+        // 阶段
+        let mut phase_ids = BTreeSet::new();
+        let mut used_actions = BTreeSet::new();
+        for (i, p) in b.phases.iter().enumerate() {
+            let path = format!("$.board.phases[{i}]");
+            if p.id.is_empty() {
+                push(&path, "缺少 id".into());
+                continue;
+            }
+            if !phase_ids.insert(p.id.clone()) {
+                push(&path, format!("阶段 id 重复: {}", p.id));
+            }
+            if !BOARD_TURN.contains(&p.turn.as_str()) {
+                push(&path, format!("turn 只能是 each/parallel，收到 `{}`", p.turn));
+            }
+            if p.actions.is_empty() {
+                push(&path, "阶段必须声明 actions".into());
+            }
+            for a in &p.actions {
+                if !BOARD_ACTIONS.contains(&a.as_str()) {
+                    push(&path, format!("引擎不认识的动作 `{a}`"));
+                }
+                used_actions.insert(a.clone());
+                // pass / resign 是引擎自带语义，不需要规则条目。
+                if !matches!(a.as_str(), "pass" | "resign") && !b.rules.contains_key(a) {
+                    push(&path, format!("动作 `{a}` 没有对应的 rules 条目"));
+                }
+            }
+        }
+        if b.phases.is_empty() {
+            push("$.board.phases", "至少要有一个阶段".into());
+        }
+
+        // 规则
+        for (id, r) in &b.rules {
+            let path = format!("$.board.rules.{id}");
+            if !BOARD_ACTIONS.contains(&id.as_str()) {
+                push(&path, format!("引擎不认识的动作 `{id}`"));
+            }
+            if !used_actions.contains(id) {
+                push(&path, "这个动作没有挂在任何阶段上".into());
+            }
+            if !r.layer.is_empty() && !layer_ids.contains(&r.layer) {
+                push(&path, format!("layer `{}` 不存在", r.layer));
+            }
+            if r.once_per == "fleet" && b.fleet.is_empty() {
+                push(&path, "once_per=fleet 但没声明 fleet".into());
+            }
+            if !matches!(r.once_per.as_str(), "" | "fleet") {
+                push(&path, format!("once_per 只能是 fleet，收到 `{}`", r.once_per));
+            }
+            for (j, c) in r.require.iter().enumerate() {
+                check_board_check(&format!("{path}.require[{j}]"), c, &layer_ids, push);
+            }
+            for (j, e) in r.effect.iter().enumerate() {
+                check_board_effect(&format!("{path}.effect[{j}]"), e, &layer_ids, push);
+            }
+        }
+
+        // 胜负
+        if b.win.is_empty() {
+            push("$.board.win", "至少要有一个胜负条件".into());
+        }
+        for (i, w) in b.win.iter().enumerate() {
+            let path = format!("$.board.win[{i}]");
+            let Some(obj) = w.as_object() else {
+                push(&path, "必须是对象".into());
+                continue;
+            };
+            if obj.len() != 1 {
+                push(&path, "一条判定只写一个键".into());
+            }
+            for (k, v) in obj {
+                if !BOARD_WINS.contains(&k.as_str()) {
+                    push(&path, format!("引擎不认识的判定 `{k}`"));
+                    continue;
+                }
+                if k == "eliminate" {
+                    let layer = v.get("layer").and_then(Value::as_str).unwrap_or("");
+                    if !layer_ids.contains(layer) {
+                        push(&path, format!("layer `{layer}` 不存在"));
+                    }
+                    if v.get("token_prefix").and_then(Value::as_str).is_none() {
+                        push(&path, "eliminate 需要 token_prefix".into());
+                    }
+                }
+            }
+        }
     }
 
     fn check_cards(&self, push: &mut impl FnMut(&str, String)) {
@@ -1047,6 +1404,118 @@ fn resolve<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
         };
     }
     Some(cur)
+}
+
+fn check_board_check(
+    path: &str,
+    c: &Value,
+    layers: &BTreeSet<String>,
+    push: &mut impl FnMut(&str, String),
+) {
+    let Some(obj) = c.as_object() else {
+        push(path, "谓词必须是对象".into());
+        return;
+    };
+    if obj.len() != 1 {
+        push(path, "一个谓词只写一个键".into());
+    }
+    for (k, v) in obj {
+        match k.as_str() {
+            "in_bounds" => {}
+            "cell_empty" | "cell_empty_in" | "cell_empty_all" => {
+                let layer = v.as_str().unwrap_or("");
+                if !layers.contains(layer) {
+                    push(path, format!("图层 `{layer}` 不存在"));
+                }
+            }
+            "forbidden_line" => {
+                let layer = v.get("layer").and_then(Value::as_str).unwrap_or("");
+                if !layers.contains(layer) {
+                    push(path, format!("图层 `{layer}` 不存在"));
+                }
+                if v.get("count").and_then(Value::as_u64).is_none() {
+                    push(path, "forbidden_line 需要 count".into());
+                }
+            }
+            "line_shape" => {
+                if v.get("len").is_none() {
+                    push(path, "line_shape 需要 len".into());
+                }
+                if v.get("horizontal_or_vertical").is_none() {
+                    push(path, "line_shape 需要 horizontal_or_vertical".into());
+                }
+            }
+            "line" => {
+                let layer = v.get("layer").and_then(Value::as_str).unwrap_or("");
+                if !layers.contains(layer) {
+                    push(path, format!("图层 `{layer}` 不存在"));
+                }
+                if v.get("count").and_then(Value::as_u64).is_none() {
+                    push(path, "line 需要 count".into());
+                }
+            }
+            "count_max" => {
+                if v.get("n").and_then(Value::as_u64).is_none() {
+                    push(path, "count_max 需要 n".into());
+                }
+                if v.get("layer").and_then(Value::as_str).is_none() {
+                    push(path, "count_max 需要 layer".into());
+                }
+            }
+            other => push(path, format!("引擎不认识的谓词 `{other}`")),
+        }
+    }
+}
+
+fn check_board_effect(
+    path: &str,
+    e: &Value,
+    layers: &BTreeSet<String>,
+    push: &mut impl FnMut(&str, String),
+) {
+    let Some(obj) = e.as_object() else {
+        push(path, "effect 必须是对象".into());
+        return;
+    };
+    if obj.len() != 1 {
+        push(path, "一个效果只写一个键".into());
+    }
+    for (k, v) in obj {
+        match k.as_str() {
+            "mark" => {
+                let layer = v.get("layer").and_then(Value::as_str).unwrap_or("");
+                if !layers.contains(layer) {
+                    push(path, format!("图层 `{layer}` 不存在"));
+                }
+                if v.get("token").and_then(Value::as_str).is_none() {
+                    push(path, "mark 需要 token".into());
+                }
+            }
+            "reveal" => {
+                let layer = v.get("layer").and_then(Value::as_str).unwrap_or("");
+                if !layers.contains(layer) {
+                    push(path, format!("图层 `{layer}` 不存在"));
+                }
+            }
+            "if_occupied" => {
+                for key in ["then", "else"] {
+                    let Some(arr) = v.get(key).and_then(Value::as_array) else {
+                        push(path, format!("if_occupied 需要 {key} 数组"));
+                        continue;
+                    };
+                    for (i, sub) in arr.iter().enumerate() {
+                        check_board_effect(&format!("{path}.{key}[{i}]"), sub, layers, push);
+                    }
+                }
+                if let Some(layer) = v.get("layer").and_then(Value::as_str) {
+                    if !layers.contains(layer) {
+                        push(path, format!("图层 `{layer}` 不存在"));
+                    }
+                }
+            }
+            other => push(path, format!("引擎不认识的效果 `{other}`")),
+        }
+    }
 }
 
 fn check_pred(path: &str, p: &Value, push: &mut impl FnMut(&str, String)) {

@@ -209,7 +209,55 @@ fn decide_trick(seat: u8, view: &Value) -> Option<Value> {
     Some(serde_json::json!({"act":"pass_turn"}))
 }
 
+/// 棋盘类（海战棋）：布阵期一键摆完，开炮期沿对手海域行优先瞎轰。
+/// 命中与否不重要，假人只负责把整局推到底。
+fn decide_board(view: &Value) -> Option<Value> {
+    if view.get("over").map(|o| !o.is_null()).unwrap_or(false) {
+        return None;
+    }
+    if view.get("my_turn").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let phase = view.get("phase").and_then(Value::as_str).unwrap_or("");
+    if phase == "deploy" {
+        // 引擎自带的一键布阵，摆完整支舰队才交。
+        return Some(serde_json::json!({"act":"auto_deploy"}));
+    }
+    let cols = view.get("cols").and_then(Value::as_u64)? as usize;
+    let grids = view.get("grids").and_then(Value::as_array)?;
+    let act = view
+        .get("actions")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find_map(|x| x.as_str()))
+        .filter(|a| *a != "resign" && *a != "pass")
+        .unwrap_or("fire");
+    // 有射击记录盘就打它；公共盘（五子棋这种）就找自己那张盘上的第一个空格。
+    let board = grids
+        .iter()
+        .find(|g| g.get("role").and_then(Value::as_str) == Some("target"))
+        .or_else(|| grids.iter().find(|g| g.get("role").and_then(Value::as_str) == Some("own")))?;
+    let cells = board.get("cells").and_then(Value::as_array)?;
+    let owners = board.get("owners").and_then(Value::as_array);
+    for (i, c) in cells.iter().enumerate() {
+        let empty = c.is_null() || c.as_str().map(str::is_empty).unwrap_or(false);
+        // 公共盘上别人的子也算占着。
+        let taken_by_other = owners
+            .and_then(|o| o.get(i))
+            .and_then(Value::as_i64)
+            .map(|o| o >= 0)
+            .unwrap_or(false)
+            && empty;
+        if empty && !taken_by_other {
+            return Some(serde_json::json!({"act": act, "at":[i / cols, i % cols]}));
+        }
+    }
+    Some(serde_json::json!({"act":"pass"}))
+}
+
 fn decide(seat: u8, view: &Value) -> Option<Value> {
+    if view.get("kind").and_then(Value::as_str) == Some("board") {
+        return decide_board(view);
+    }
     if view.get("kind").and_then(Value::as_str) == Some("trick") {
         return decide_trick(seat, view);
     }
@@ -292,16 +340,41 @@ fn main() {
     let mut last_move = Instant::now();
     let mut last_tally: Option<Value> = None;
     let mut last_seen_phase = String::new();
+    let mut lobby_key = String::new();
     loop {
         if start.elapsed() > Duration::from_secs(20 * 60) {
             println!("二十分钟没打完，停下");
             break;
         }
         let mut done = false;
+        let mut settled = false;
         for (seat, c) in clients.iter_mut() {
             loop {
                 match c.poll() {
                     Ok(Some(Msg::State { view, .. })) => {
+                        // 棋盘类的 phase 是个字符串（deploy/fire），跟卡牌那套结构不一样。
+                        if view.get("kind").and_then(Value::as_str) == Some("board") {
+                            let key = format!(
+                                "board/{}/turn{:?}/sub{:?}/last{}",
+                                view.get("phase").and_then(Value::as_str).unwrap_or(""),
+                                view.get("turn").and_then(Value::as_u64),
+                                view.get("submitted").and_then(Value::as_bool),
+                                view.get("last").map(|l| l.to_string()).unwrap_or_default()
+                            );
+                            if key != last_phase {
+                                println!(
+                                    "—— 棋盘 {}（轮到 {:?}，我已交 {:?}）{}",
+                                    view.get("phase").and_then(Value::as_str).unwrap_or(""),
+                                    view.get("turn").and_then(Value::as_u64),
+                                    view.get("submitted").and_then(Value::as_bool),
+                                    view.get("last")
+                                        .filter(|l| !l.is_null())
+                                        .map(|l| format!(" · 上一发 {l}"))
+                                        .unwrap_or_default()
+                                );
+                                last_phase = key;
+                            }
+                        }
                         let phase = view
                             .pointer("/phase/kind")
                             .and_then(Value::as_str)
@@ -318,7 +391,7 @@ fn main() {
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
                         let key = format!("{phase}/{sp}/{votes}");
-                        if key != last_phase {
+                        if key != last_phase && view.get("kind").and_then(Value::as_str) != Some("board") {
                             println!("—— {phase}（说话人 {sp}，已投 {votes}）");
                             last_phase = key;
                         }
@@ -329,15 +402,28 @@ fn main() {
                         if let Some(act) = decide(*seat, &view) {
                             let _ = c.send(act);
                         }
-                        // outcome 字段出牌类是 null、卧底类是缺席，只有真结算了才算完。
-                        if view.get("outcome").map(|o| !o.is_null()).unwrap_or(false) {
-                            done = true;
+                        // 结算了也别退出：房主一开新局，机器人还得跟着打。
+                        if view.get("outcome").map(|o| !o.is_null()).unwrap_or(false) && !settled {
+                            println!("—— 本局结束，等下一局");
+                            settled = true;
+                        }
+                        if view.get("outcome").map(|o| o.is_null()).unwrap_or(false) {
+                            settled = false;
                         }
                     }
-                    Ok(Some(Msg::Lobby { phase, .. })) => {
-                        if phase == "settle" {
+                    Ok(Some(Msg::Lobby { phase, game, .. })) => {
+                        let gid = game.get("id").and_then(Value::as_str).unwrap_or("-");
+                        let key = format!("lobby/{gid}/{phase}");
+                        if key != lobby_key {
+                            println!("—— 大厅：玩法 {gid}，状态 {phase}");
+                            lobby_key = key;
+                        }
+                        if phase == "settle" && !settled {
                             println!("—— 结算");
-                            done = true;
+                            settled = true;
+                        }
+                        if phase == "playing" {
+                            settled = false;
                         }
                     }
                     Ok(Some(Msg::Bye { reason })) => {

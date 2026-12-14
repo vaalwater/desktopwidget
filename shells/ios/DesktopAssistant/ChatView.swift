@@ -291,7 +291,11 @@ struct ChatView: View {
                         thumbnail: thumbnail(for: job),
                         onOpen: { open(job) },
                         onRetry: { retry(job) },
-                        onFavorite: { store.setFavorite(job, !job.favorite) }
+                        onFavorite: { store.setFavorite(job, !job.favorite) },
+                        onJoinInvite: { invite in
+                            PartyRouter.shared.acceptInvite(code: invite.code, address: invite.address)
+                            dismiss()
+                        }
                     )
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)

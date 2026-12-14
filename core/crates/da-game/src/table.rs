@@ -68,7 +68,7 @@ impl Card {
 }
 
 /// 一次出牌：牌型 id、比大小的键、以及出的牌。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Play {
     pub pattern: String,
     pub key: i64,
@@ -77,14 +77,14 @@ pub struct Play {
     pub cards: Vec<Card>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stage {
     Lobby,
     Playing,
     Over,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Outcome {
     pub winner: u8,
     pub reason: String,
@@ -92,6 +92,7 @@ pub struct Outcome {
     pub side: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Table {
     pub cfg: V2Config,
     seats: usize,
