@@ -6,6 +6,8 @@ use da_types::Envelope;
 use serde::{Deserialize, Serialize};
 
 pub const DISCOVERY_PORT: u16 = 47200;
+/// 47200 被占时依次往后试这么多个端口，同机多实例/端口被别的程序占用都能落一个。
+pub const DISCOVERY_PORT_SPAN: u16 = 10;
 pub const MULTICAST_GROUP: [u8; 4] = [239, 255, 72, 0];
 pub const HEARTBEAT_SECS: u64 = 3;
 pub const OFFLINE_AFTER_SECS: i64 = 10;
@@ -39,6 +41,9 @@ pub struct DiscoveryPacket {
     /// 对端聚会（房间）端口；0 = 没开。老版本不认这个字段，正好当 0。
     #[serde(default)]
     pub game_port: u16,
+    /// 发送方实际绑定的 UDP 发现端口。0 或缺失 = 老版本，按包的源端口算。
+    #[serde(default)]
+    pub udp_port: u16,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +54,14 @@ pub struct Hello {
     pub code: String,
     pub from_id: String,
     pub from_name: String,
+    /// 发送方自己的传输端口：收方添加设备时要拿它建记录，不能只用 TCP 临时端口。
+    #[serde(default)]
+    pub from_port: u16,
+    #[serde(default)]
+    pub from_plat: String,
+    /// 发送方自己的口令：添加设备时互为对方留一份，双方都能直接发消息。
+    #[serde(default)]
+    pub from_code: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -271,6 +284,9 @@ mod tests {
                 code: "0123".into(),
                 from_id: hex(&[1u8; 16]),
                 from_name: "mac".into(),
+                from_port: 47200,
+                from_plat: "macos".into(),
+                from_code: "0123".into(),
             }),
             Frame::Accept(Accept {
                 accept: true,

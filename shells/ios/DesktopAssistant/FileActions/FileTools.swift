@@ -16,6 +16,11 @@ struct UnzipView: View {
     @State private var preview: URL?
     @State private var action: FileActionSheet?
 
+    /// 结果行里的 Menu 收起后再弹 sheet，否则 set 的 sheet 会挂在正在消失的菜单上。
+    private func presentAction(_ next: FileActionSheet) {
+        SheetPresentation.present(next, into: $action)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -48,7 +53,7 @@ struct UnzipView: View {
                             ToolResultRow(
                                 file: file,
                                 onPreview: { preview = file },
-                                onAction: { action = $0 }
+                                onAction: { action in presentAction(action) }
                             )
                         }
                     } header: {

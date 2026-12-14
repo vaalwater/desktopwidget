@@ -37,6 +37,7 @@
 		100000000000000000000026 /* GameStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000026 /* GameStore.swift */; };
 		100000000000000000000027 /* GameView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000027 /* GameView.swift */; };
 		100000000000000000000028 /* ConfigUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000028 /* ConfigUpdater.swift */; };
+		100000000000000000000029 /* ChatRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000029 /* ChatRouter.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -72,6 +73,7 @@
 		200000000000000000000025 /* DocumentSplitView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/DocumentSplitView.swift; sourceTree = "<group>"; };
 		200000000000000000000026 /* GameStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameStore.swift; sourceTree = "<group>"; };
 		200000000000000000000027 /* GameView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameView.swift; sourceTree = "<group>"; };
+		200000000000000000000029 /* ChatRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatRouter.swift; sourceTree = "<group>"; };
 		200000000000000000000028 /* ConfigUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigUpdater.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -130,6 +132,7 @@
 				200000000000000000000026 /* GameStore.swift */,
 				200000000000000000000027 /* GameView.swift */,
 				200000000000000000000028 /* ConfigUpdater.swift */,
+				200000000000000000000029 /* ChatRouter.swift */,
 			);
 			path = DesktopAssistant;
 			sourceTree = "<group>";
@@ -247,6 +250,7 @@
 				100000000000000000000026 /* GameStore.swift in Sources */,
 				100000000000000000000027 /* GameView.swift in Sources */,
 				100000000000000000000028 /* ConfigUpdater.swift in Sources */,
+				100000000000000000000029 /* ChatRouter.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

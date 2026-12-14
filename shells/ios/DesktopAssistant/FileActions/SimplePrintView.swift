@@ -1,17 +1,16 @@
-// 简单打印：自建设置 + 手动双面分队列，口径按 docs/消息操作与文档处理-方案.md §6。
-// 偶数页 → 提示翻纸 → 奇数页 → 页数为奇数时再补第 1 页；每队是独立打印任务。
+// 简单打印：自建设置 + 手动双面分批次，交互与桌面端（macOS SimplePrintPanel）一致。
+//
+// 口径：
+// - 打印机、彩色（默认黑白）、打印范围（默认 1-总页数）
+// - 手动双面默认关闭；打开后在下方列出「打印批次」卡片
+// - 选中页码重新排序后两两配成一张纸：先打背面 → 翻面等待 → 再打正面；
+//   页数为奇数时最后剩下的一页没有背面，单独放到最后一批单面打
+// - 拆分始终基于「打印范围」里解析出来的页码，而不是整份文档
 
 import SwiftUI
 import UIKit
 
 struct SimplePrintSheet: View {
-    private enum Phase {
-        case setup
-        case waitFlip
-        case waitFirst
-        case done
-    }
-
     let pdfURL: URL
     let documentName: String
     /// 传入的临时 PDF 目录，关闭面板时一并清理。
@@ -20,16 +19,22 @@ struct SimplePrintSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var printer: UIPrinter?
-    @State private var grayscale = false
+    @State private var colorPrint = false
     @State private var rangeText = ""
-    @State private var duplex = true
-    @State private var phase: Phase = .setup
-    @State private var status = ""
-    @State private var queueDir: URL?
-    @State private var selectedPages: [Int] = []
+    @State private var duplex = false
+
     @State private var pageCount = 0
+    @State private var selectedPages: [Int] = []
+    @State private var batches: [[Int]] = []
+    @State private var activeIndex = 0
+    @State private var finished = false
     @State private var busy = false
+    @State private var status = ""
     @State private var errorMessage: String?
+    @State private var queueDir: URL?
+
+    /// 单面时由底部按钮一次性提交；双面时按钮在每张批次卡片上。
+    private var showsSinglePassButton: Bool { !duplex || finished }
 
     var body: some View {
         NavigationStack {
@@ -42,27 +47,61 @@ struct SimplePrintSheet: View {
                     } label: {
                         HStack {
                             Text("打印机")
+                                .foregroundStyle(.primary)
                             Spacer()
                             Text(printer?.displayName ?? "系统默认")
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Toggle("黑白打印", isOn: $grayscale)
-                        .disabled(phase != .setup)
+                    .disabled(busy)
+
+                    Toggle("彩色打印（关闭为黑白）", isOn: $colorPrint)
+                        .disabled(busy || pageCount <= 0)
+
                     HStack {
                         Text("打印范围")
                         Spacer()
-                        TextField("留空为全部页，如 1-5,8", text: $rangeText)
+                        TextField("例如 1-5,8；留空为全部页", text: $rangeText)
                             .multilineTextAlignment(.trailing)
                             .keyboardType(.numbersAndPunctuation)
-                            .disabled(phase != .setup)
+                            .autocorrectionDisabled()
+                            .disabled(busy || pageCount <= 0)
                     }
-                    Toggle("手动双面", isOn: $duplex)
-                        .disabled(phase != .setup)
+
+                    Toggle("手动双面（先打背面，翻面后再打正面）", isOn: $duplex)
+                        .disabled(busy || pageCount <= 0)
                 } header: {
                     Text("共 \(pageCount) 页")
                 } footer: {
-                    Text("手动双面开启时先打印偶数页，翻面放回纸盒后再打印奇数页；页数为奇数时再单独补第 1 页。")
+                    Text("手动双面关闭时单面打印；打开后先打每张纸的背面，翻面后再打正面。")
+                }
+
+                if duplex, !batches.isEmpty {
+                    Section {
+                        ForEach(Array(batches.enumerated()), id: \.offset) { index, pages in
+                            batchCard(index: index, pages: pages)
+                        }
+                    } header: {
+                        Text("打印批次")
+                    } footer: {
+                        Text("每张纸先打背面，翻面后自动对上正面；页数为奇数时最后一页单独单面打。")
+                    }
+                }
+
+                if showsSinglePassButton {
+                    Section {
+                        Button {
+                            singlePass()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text(finished ? "完成" : "打印")
+                                    .fontWeight(.semibold)
+                                Spacer()
+                            }
+                        }
+                        .disabled(busy || pageCount <= 0 || selectedPages.isEmpty)
+                    }
                 }
 
                 if !status.isEmpty {
@@ -73,15 +112,11 @@ struct SimplePrintSheet: View {
                     }
                 }
             }
-            .navigationTitle("简单打印")
+            .navigationTitle("简单打印 · \(documentName)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(actionTitle) { advance() }
-                        .disabled(busy || phase == .done)
+                    Button(finished ? "关闭" : "取消") { dismiss() }
                 }
             }
             .alert("简单打印", isPresented: Binding(
@@ -94,7 +129,14 @@ struct SimplePrintSheet: View {
             }
             .onAppear {
                 pageCount = DocumentTools.pageCount(pdfURL)
+                rangeText = pageCount > 0 ? "1-\(pageCount)" : ""
+                if pageCount <= 0 {
+                    status = "这个 PDF 没有可打印的页面。"
+                }
+                refreshBatches()
             }
+            .onChange(of: rangeText) { _, _ in refreshBatches() }
+            .onChange(of: duplex) { _, _ in refreshBatches() }
             .onDisappear {
                 DocumentTools.removeTempDir(queueDir)
                 queueDir = nil
@@ -104,116 +146,200 @@ struct SimplePrintSheet: View {
         .interactiveDismissDisabled(busy)
     }
 
-    private var actionTitle: String {
-        switch phase {
-        case .setup: return duplex ? "打印偶数页" : "打印"
-        case .waitFlip: return "继续打印奇数页"
-        case .waitFirst: return "打印第 1 页"
-        case .done: return "完成"
-        }
-    }
+    // MARK: - 批次卡片
 
-    private func advance() {
-        switch phase {
-        case .setup:
-            guard prepare() else { return }
-            guard duplex else {
-                submit(pages: selectedPages) { finish() }
-                return
+    @ViewBuilder
+    private func batchCard(index: Int, pages: [Int]) -> some View {
+        let printed = index < activeIndex
+        let active = index == activeIndex && !finished
+
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("第 \(index + 1) 批 · \(batchDescription(pages, index: index))")
+                    .font(.subheadline.weight(.semibold))
+                Text(pages.map(String.init).joined(separator: "、"))
+                    .font(.caption)
+                    .foregroundStyle(printed || active ? Color.secondary : Color(.tertiaryLabel))
+                Text(batchNote(index: index, printed: printed, active: active))
+                    .font(.caption2)
+                    .foregroundStyle(printed ? Color.green : (active ? Color.secondary : Color(.tertiaryLabel)))
             }
-            let evens = selectedPages.filter { $0 % 2 == 0 }
-            if evens.isEmpty {
-                // 范围内没有偶数页时不必翻纸，直接进奇数页。
-                submit(pages: selectedPages.filter { $0 % 2 == 1 }) { afterOddQueue() }
-            } else {
-                submit(pages: evens) {
-                    phase = .waitFlip
-                    status = "偶数页已提交。请把纸张翻面放回纸盒，再点「继续打印奇数页」。"
+            Spacer(minLength: 8)
+            if active {
+                Button(index == 0 ? "开始打印" : "继续打印") {
+                    printBatch(index)
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(busy)
             }
-        case .waitFlip:
-            submit(pages: selectedPages.filter { $0 % 2 == 1 }) { afterOddQueue() }
-        case .waitFirst:
-            submit(pages: [1]) { finish() }
-        case .done:
-            dismiss()
         }
+        .padding(.vertical, 2)
+        .listRowBackground(
+            printed
+                ? Color.green.opacity(0.16)
+                : (active ? Color.accentColor.opacity(0.10) : Color(.secondarySystemGroupedBackground))
+        )
     }
 
-    /// 与桌面端一致：按所选页数的奇偶判断是否补第 1 页。
-    private func afterOddQueue() {
-        if selectedPages.count % 2 == 1 {
-            phase = .waitFirst
-            status = "奇数页已提交。页数为奇数，还需要单独打印第 1 页。"
-        } else {
-            finish()
+    private func batchDescription(_ pages: [Int], index: Int) -> String {
+        if batches.count == 1 { return "全部页" }
+        if index == 0 { return "先打印" }
+        // 最后多出来的一页没有背面，单面打。
+        if index == batches.count - 1, pages.count == 1, batches.count >= 3 {
+            return "最后补打（单面）"
         }
+        return "翻面后打印"
     }
 
-    private func prepare() -> Bool {
-        guard pageCount > 0 else {
-            errorMessage = "这个 PDF 没有可打印的页面。"
-            return false
+    private func batchNote(index: Int, printed: Bool, active: Bool) -> String {
+        if printed {
+            return index == batches.count - 1
+                ? "已打印完成 · 全部批次结束"
+                : "已打印完成 · 请手工翻面并等待"
         }
+        if active {
+            return index == 0
+                ? "点右侧「开始打印」提交这一批"
+                : "上一批完成后点右侧「继续打印」"
+        }
+        return "等待上一批完成"
+    }
+
+    // MARK: - 批次拆分
+
+    /// 只看页码在范围里重新排序后的「第几次」，两两配成一张纸：
+    /// 每对的第二个先打（背面），翻面后再打第一个（正面）；
+    /// 页数为奇数时最后剩下的一页没有背面，单独放到最后一批单面打印。
+    private func computeBatches(_ pages: [Int]) -> [[Int]] {
+        guard !pages.isEmpty else { return [] }
+        let sorted = pages.sorted()
+        guard sorted.count > 1 else { return [sorted] }
+        let pairCount = sorted.count / 2
+        var fronts: [Int] = []
+        var backs: [Int] = []
+        for k in 0..<pairCount {
+            fronts.append(sorted[k * 2])
+            backs.append(sorted[k * 2 + 1])
+        }
+        var result: [[Int]] = [backs, fronts]
+        if sorted.count % 2 == 1, let last = sorted.last {
+            result.append([last])
+        }
+        return result
+    }
+
+    private func parsedRange() -> (pages: [Int], invalid: [String])? {
         let spec = rangeText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if spec.isEmpty {
-            selectedPages = Array(1...pageCount)
-        } else {
-            let parsed = DocumentTools.parsePages(spec, maxPage: pageCount)
-            guard !parsed.pages.isEmpty else {
-                errorMessage = "打印范围里没有有效页码，请用 1-5,8 这样的写法。"
-                return false
-            }
-            selectedPages = parsed.pages
-            if !parsed.invalid.isEmpty {
-                status = "以下页码超出范围或格式有误，已忽略：\(parsed.invalid.joined(separator: "、"))"
-            }
-        }
-        do {
-            queueDir = try DocumentTools.makeTempDir("print")
-        } catch {
-            errorMessage = "无法创建临时目录：\(error.localizedDescription)"
-            return false
-        }
-        return true
+        if spec.isEmpty { return (Array(1...max(pageCount, 1)), []) }
+        guard pageCount > 0 else { return nil }
+        return DocumentTools.parsePages(spec, maxPage: pageCount)
     }
 
-    private func submit(pages: [Int], completion: @escaping () -> Void = {}) {
-        guard !pages.isEmpty, let queueDir else {
-            completion()
+    /// 重建批次、复位进度；打印进行中不重建，避免状态错位。
+    private func refreshBatches() {
+        guard !busy else { return }
+        activeIndex = 0
+        finished = false
+        selectedPages = []
+
+        guard pageCount > 0 else {
+            batches = []
+            status = "这个 PDF 没有可打印的页面。"
             return
         }
-        busy = true
-        do {
-            let subset = try DocumentTools.subsetPDF(
-                pdfURL, pages: pages, in: queueDir, name: "queue-\(UUID().uuidString).pdf"
-            )
-            PrintService.submit(
-                pdfURL: subset,
-                jobName: documentName,
-                printer: printer,
-                grayscale: grayscale
-            ) { completed, error in
-                Task { @MainActor in
-                    busy = false
-                    if let error {
-                        errorMessage = "打印失败：\(error.localizedDescription)"
-                    } else if !completed {
-                        errorMessage = "打印已取消，这一队没有提交。"
-                        return
-                    }
-                    completion()
-                }
-            }
-        } catch {
-            busy = false
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        guard let parsed = parsedRange(), !parsed.pages.isEmpty else {
+            batches = []
+            status = "打印范围里没有有效页码，请用 1-5,8 这样的写法。"
+            return
+        }
+
+        selectedPages = parsed.pages
+        var note = "共 \(pageCount) 页，本次打印 \(parsed.pages.count) 页。"
+        if !parsed.invalid.isEmpty {
+            note += "已忽略无效页码：\(parsed.invalid.joined(separator: "、"))。"
+        }
+        status = note
+        batches = duplex ? computeBatches(parsed.pages) : []
+    }
+
+    // MARK: - 打印动作
+
+    /// 单面：一次性提交所选页。
+    private func singlePass() {
+        if finished {
+            dismiss()
+            return
+        }
+        guard !busy, !selectedPages.isEmpty else { return }
+        submit(pages: selectedPages) {
+            finished = true
+            status = "已按单面提交 \(selectedPages.count) 页。"
         }
     }
 
-    private func finish() {
-        phase = .done
-        status = "已提交全部打印任务。"
-        busy = false
+    private func printBatch(_ index: Int) {
+        guard !busy, !finished, index == activeIndex, index < batches.count else { return }
+        let pages = batches[index]
+        submit(pages: pages) {
+            activeIndex = index + 1
+            if activeIndex >= batches.count {
+                finished = true
+                status = "全部批次已提交，双面打印流程结束。"
+            } else {
+                status = index == 0
+                    ? "第 1 批已提交。请把纸张翻面放回纸盒，再点下一批的「继续打印」。"
+                    : "第 \(index + 1) 批已提交。请按提示准备纸张，再点下一批的「继续打印」。"
+            }
+        }
+    }
+
+    private func submit(pages: [Int], completion: @escaping () -> Void) {
+        guard !pages.isEmpty else {
+            errorMessage = "这一批没有可打印的页，已跳过。"
+            return
+        }
+        if queueDir == nil {
+            do {
+                queueDir = try DocumentTools.makeTempDir("print")
+            } catch {
+                errorMessage = "无法创建临时目录：\(error.localizedDescription)"
+                return
+            }
+        }
+        guard let queueDir else { return }
+
+        busy = true
+        let subset: URL
+        do {
+            subset = try DocumentTools.subsetPDF(
+                pdfURL, pages: pages, in: queueDir, name: "queue-\(UUID().uuidString).pdf"
+            )
+        } catch {
+            busy = false
+            errorMessage = "打印文件生成失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+            return
+        }
+
+        PrintService.submit(
+            pdfURL: subset,
+            jobName: documentName,
+            printer: printer,
+            grayscale: !colorPrint
+        ) { completed, error in
+            Task { @MainActor in
+                busy = false
+                if let error {
+                    // 这一队没真的发出去，就不能提示用户翻纸，否则后面的页会打在空纸盒上。
+                    errorMessage = "打印失败：\(error.localizedDescription)"
+                    return
+                }
+                guard completed else {
+                    errorMessage = "这一批没有发送成功，请检查打印机后重试。"
+                    return
+                }
+                completion()
+            }
+        }
     }
 }

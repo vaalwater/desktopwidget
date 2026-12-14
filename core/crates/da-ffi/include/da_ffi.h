@@ -286,6 +286,8 @@ int32_t da_transfer_session_announce(DaTransferSession *session);
 /// 端口会随下一次广播发给同网段设备，客人就不用再猜 47901。
 int32_t da_transfer_session_set_game_port(DaTransferSession *session, uint16_t port);
 uint32_t da_transfer_session_refresh_code(DaTransferSession *session);
+/* 配对时存下的对方口令；没有返回 -1。 */
+int32_t da_transfer_session_peer_code(DaTransferSession *session, const char *peer_id, char *out, size_t cap);
 int32_t da_transfer_session_cancel(DaTransferSession *session, const char *job_id_hex);
 int32_t da_transfer_session_clear_finished(DaTransferSession *session);
 

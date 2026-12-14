@@ -52,6 +52,23 @@ enum PrintEntry {
     }
 }
 
+/// 从长按菜单 / 操作弹层里弹 sheet 时，必须等浮层收起再把状态设上去。
+/// 直接在浮层按钮的 action 里赋值，iOS 会把 sheet 挂在正在消失的宿主上：
+/// 表现就是浮层只显示列表、点不动、右上角也没有可点的关闭。
+@MainActor
+enum SheetPresentation {
+    private static var generation = 0
+
+    static func present(_ action: FileActionSheet, into binding: Binding<FileActionSheet?>) {
+        generation += 1
+        let token = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard token == generation else { return }
+            binding.wrappedValue = action
+        }
+    }
+}
+
 /// 一条可执行动作（菜单与「操作」弹层共用同一份）。
 @MainActor
 struct MessageActionItem: Identifiable {
@@ -73,12 +90,12 @@ enum MessageActionCatalog {
         if job.isText {
             return [
                 MessageActionItem(id: "forward", title: "转发…", systemImage: "arrowshape.turn.up.right") {
-                    sheet.wrappedValue = .forward(ForwardRequest(
+                    SheetPresentation.present(.forward(ForwardRequest(
                         fileURL: nil, text: job.text ?? "", title: "转发文本"
-                    ))
+                    )), into: sheet)
                 },
                 MessageActionItem(id: "share", title: "分享给微信", systemImage: "square.and.arrow.up") {
-                    sheet.wrappedValue = .share(DocumentDelivery.share(items: [job.text ?? ""]))
+                    SheetPresentation.present(.share(DocumentDelivery.share(items: [job.text ?? ""])), into: sheet)
                 },
             ]
         }
@@ -86,13 +103,13 @@ enum MessageActionCatalog {
         guard let url = store.localURL(for: job) else { return [] }
         var items: [MessageActionItem] = [
             MessageActionItem(id: "forward", title: "转发…", systemImage: "arrowshape.turn.up.right") {
-                sheet.wrappedValue = .forward(ForwardRequest(fileURL: url, text: nil, title: "转发文件"))
+                SheetPresentation.present(.forward(ForwardRequest(fileURL: url, text: nil, title: "转发文件")), into: sheet)
             },
             MessageActionItem(id: "share", title: "分享给微信", systemImage: "square.and.arrow.up") {
-                sheet.wrappedValue = .share(DocumentDelivery.share(items: [url]))
+                SheetPresentation.present(.share(DocumentDelivery.share(items: [url])), into: sheet)
             },
             MessageActionItem(id: "export", title: "另存为…", systemImage: "folder.badge.plus") {
-                sheet.wrappedValue = .export(url)
+                SheetPresentation.present(.export(url), into: sheet)
             },
         ]
 
@@ -105,7 +122,7 @@ enum MessageActionCatalog {
         // 「文档拆分」是独立功能页，PDF 直接拆，docx / txt 等先导出临时 PDF。
         if DocumentSplitView.supports(url) {
             items.append(MessageActionItem(id: "split", title: "文档拆分…", systemImage: "scissors") {
-                sheet.wrappedValue = .split(url)
+                SheetPresentation.present(.split(url), into: sheet)
             })
         }
         if ext == "pdf" || ext == "docx" {
@@ -113,7 +130,7 @@ enum MessageActionCatalog {
                 Task {
                     do {
                         let prepared = try await PrintEntry.prepareSimplePrint(url: url)
-                        sheet.wrappedValue = .simplePrint(url: prepared.pdf, tempDir: prepared.tempDir)
+                        SheetPresentation.present(.simplePrint(url: prepared.pdf, tempDir: prepared.tempDir), into: sheet)
                     } catch {
                         onFailure((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
                     }
@@ -122,7 +139,7 @@ enum MessageActionCatalog {
         }
         if ext == "zip" {
             items.append(MessageActionItem(id: "unzip", title: "解压查看…", systemImage: "archivebox") {
-                sheet.wrappedValue = .unzip(url)
+                SheetPresentation.present(.unzip(url), into: sheet)
             })
         }
         return items
@@ -205,7 +222,18 @@ struct FileActionSheetHost: ViewModifier {
                         tempDir: tempDir
                     )
                 case .forward(let request):
-                    ForwardSheet(request: request)
+                    ForwardSheet(
+                        request: request,
+                        onClose: { sheet = nil },
+                        onSent: { peer in
+                            // 三步走：关转发页 → 收起当前会话（可能是同一个会话页）→ 再开目标会话。
+                            sheet = nil
+                            ChatRouter.shared.dismissChats()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) {
+                                ChatRouter.shared.open(peer)
+                            }
+                        }
+                    )
                 }
             }
     }

@@ -290,9 +290,16 @@ fn host_loop(
     let mut conn_of: HashMap<u8, u64> = HashMap::new();
     let mut next_conn = 1u64;
     let mut last_tick = 0i64;
+    let mut said_bye = false;
 
     loop {
         if stop.load(Ordering::SeqCst) {
+            // shutdown() 先投 Stop 再置标志，标志往往先到：在这里补一次告别，
+            // 不然命令根本没机会被读到，客人什么都不知道就被断开了。
+            if !said_bye {
+                room.farewell("房主关掉了房间");
+                flush(&mut room, &mut conns, &seat_of);
+            }
             break;
         }
 
@@ -492,7 +499,13 @@ fn host_loop(
                         eprintln!("房间快照没写成：{e}");
                     }
                 }
-                Ok(HostCmd::Stop) => return,
+                Ok(HostCmd::Stop) => {
+                    // 关房走人：通知在座各位，别让他们对着一个哑掉的 socket 发愣。
+                    room.farewell("房主关掉了房间");
+                    flush(&mut room, &mut conns, &seat_of);
+                    said_bye = true;
+                    return;
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }

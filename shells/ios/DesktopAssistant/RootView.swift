@@ -10,7 +10,9 @@ struct RootView: View {
     @State private var showMusicSettings = false
     // 外部 App 交进来的文件：入库后直接进「助手」会话，失败才提示。
     @State private var externalNotice: ExternalNotice?
-    @State private var externalChatPeer: Peer?
+    /// 会话页统一由根视图弹出：外部文件入库、转发成功都走这里。
+    @State private var chatPeer: Peer?
+    @ObservedObject private var chatRouter = ChatRouter.shared
     @State private var externalAction: FileActionSheet?
 
     /// 外部打开统一入口：入库 → 切到文件页 → 弹提示。
@@ -21,7 +23,7 @@ struct RootView: View {
         DispatchQueue.main.async {
             if result.first != nil {
                 // 分享进来的文件直接进「助手」对话，不再绕到文件页。
-                externalChatPeer = ExternalFileIntake.assistantPeer(in: store)
+                chatPeer = ExternalFileIntake.assistantPeer(in: store)
             } else if let error = result.error {
                 externalNotice = .failed(error)
             }
@@ -56,11 +58,8 @@ struct RootView: View {
                     EnvironmentView(
                         showAudioSettings: $showAudioSettings,
                         showMusicSettings: $showMusicSettings,
-                        unread: store.snapshot.inbox.count,
                         onOpenSettings: { tab = .settings }
-                    ) {
-                        tab = .files
-                    }
+                    )
                 case .network:
                     NearbyView()
                 case .files:
@@ -73,7 +72,7 @@ struct RootView: View {
 
             VStack {
                 Spacer()
-                MainTabBar(selection: $tab, networkBadge: totalPending, fileBadge: store.unreadFiles)
+                MainTabBar(selection: $tab, networkBadge: store.unreadFiles + store.totalUnreadChat, fileBadge: 0)
             }
         }
         .onReceive(ExternalOpenBus.shared.$urls) { urls in
@@ -101,10 +100,20 @@ struct RootView: View {
                 )
             }
         }
-        .fullScreenCover(item: $externalChatPeer) { peer in
+        .fullScreenCover(item: $chatPeer) { peer in
             NavigationStack {
                 ChatView(peer: peer)
             }
+        }
+        // 转发成功后跳会话：切到「网邻」再弹会话页，关掉会话就落在设备列表。
+        .onReceive(chatRouter.$peer) { peer in
+            guard let peer else { return }
+            tab = .network
+            chatPeer = peer
+            chatRouter.consume()
+        }
+        .onReceive(chatRouter.$dismissToken) { _ in
+            chatPeer = nil
         }
         .sheet(isPresented: $showAudioSettings) { AudioSettingsView().environmentObject(store) }
         .sheet(isPresented: $showMusicSettings) { MusicSettingsView() }
@@ -133,7 +142,7 @@ struct RootView: View {
             #if DEBUG
             if ProcessInfo.processInfo.environment["DA_IOS_OPEN_ASSISTANT"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                    externalChatPeer = ExternalFileIntake.assistantPeer(in: store)
+                    chatPeer = ExternalFileIntake.assistantPeer(in: store)
                 }
             }
             if let raw = ProcessInfo.processInfo.environment["DA_IOS_TAB"],
@@ -265,9 +274,7 @@ struct EnvironmentView: View {
     @ObservedObject private var env = EnvEngine.shared
     @Binding var showAudioSettings: Bool
     @Binding var showMusicSettings: Bool
-    var unread: Int
     var onOpenSettings: () -> Void
-    var onOpenFiles: () -> Void
 
     @State private var audioExpanded = false
     @State private var showCloudMap = false
@@ -298,25 +305,6 @@ struct EnvironmentView: View {
                 .accessibilityLabel("查看云图")
 
                 Spacer(minLength: 6)
-
-                Button(action: onOpenFiles) {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "bell.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(.ultraThinMaterial, in: Circle())
-                        if unread > 0 {
-                            Text(unread > 99 ? "99+" : "\(unread)")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(.red, in: Capsule())
-                                .offset(x: 4, y: -2)
-                        }
-                    }
-                }
 
                 Button {
                     env.toggleMuted()
@@ -796,12 +784,12 @@ struct MusicSettingsView: View {
 
 struct NearbyView: View {
     @EnvironmentObject private var store: TransferStore
+    @ObservedObject private var partyGame = GameStore.shared
 
     @State private var selectedPeer: Peer?
     @State private var showScanner = false
     @ObservedObject private var party = PartyRouter.shared
     @State private var isProbing = false
-    @State private var showSentList = false
     /// 侧滑删除设备前的确认：会连这台设备的消息一起删，得说清楚。
     @State private var deletingPeer: Peer?
 
@@ -824,23 +812,6 @@ struct NearbyView: View {
 
     @ViewBuilder
     private var headerButtons: some View {
-        Button { showSentList = true } label: {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: store.sentUnread > 0 ? "bell.badge.fill" : "bell")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(store.sentUnread > 0 ? Color.red : .white)
-                    .frame(width: 40, height: 40)
-                    .background(.ultraThinMaterial, in: Circle())
-                if store.sentUnread > 0 {
-                    Circle()
-                        .fill(.red)
-                        .frame(width: 8, height: 8)
-                        .offset(x: 2, y: 2)
-                }
-            }
-        }
-        .accessibilityLabel("已发送提醒")
-        .padding(.trailing, 8)
         Button(action: probePeers) {
             Image(systemName: "arrow.clockwise")
                 .font(.system(size: 16, weight: .semibold))
@@ -872,6 +843,23 @@ struct NearbyView: View {
         .accessibilityLabel("添加设备")
     }
 
+    private var tableSubtitle: String {
+        var parts: [String] = []
+        if let g = partyGame.game?.name { parts.append(g) }
+        if !partyGame.code.isEmpty { parts.append("房间 \(partyGame.code)") }
+        if partyGame.isPaused {
+            let names = partyGame.pausedSeats.compactMap { seat in
+                partyGame.seats.first(where: { $0.seat == seat })?.name
+            }
+            parts.append(names.isEmpty ? "已暂停" : "\(names.joined(separator: "、")) 暂停中")
+        } else if partyGame.playing {
+            parts.append("游戏中")
+        } else {
+            parts.append("在等人")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     private var addedPeers: [Peer] {
         store.snapshot.peers.filter(\.trusted)
     }
@@ -899,6 +887,34 @@ struct NearbyView: View {
             .padding(.horizontal, 20)
             .padding(.top, 8)
             .padding(.bottom, 8)
+
+            // 人还在房间里（比如刚按了暂停去看消息）：一条横幅点回去接着玩。
+            if partyGame.inRoom {
+                Button { PartyRouter.shared.showGame = true } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "table.furniture.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("回到牌桌")
+                                .font(.system(size: 15, weight: .semibold))
+                            Text(tableSubtitle)
+                                .font(.system(size: 11))
+                                .opacity(0.75)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .opacity(0.6)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color(hex: 0x2F6E8E).opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
 
             Group {
                 if addedPeers.isEmpty {
@@ -935,8 +951,9 @@ struct NearbyView: View {
         .onChange(of: selectedPeer) { _, peer in
             if peer == nil { PartyRouter.shared.openIfPending() }
         }
-        .sheet(isPresented: $showSentList) {
-            SentNoticesSheet().environmentObject(store)
+        // 转发成功后要换会话：先把这里自己弹的聊天页收起，再交给根视图开新的。
+        .onReceive(ChatRouter.shared.$dismissToken) { _ in
+            if selectedPeer != nil { selectedPeer = nil }
         }
         .sheet(isPresented: $showScanner) {
             ScanNearbyView { added in
@@ -981,10 +998,6 @@ struct NearbyView: View {
            ProcessInfo.processInfo.environment["DA_IOS_OPEN_SCAN"] == "1" {
             showScanner = true
         }
-        if !showSentList,
-           ProcessInfo.processInfo.environment["DA_IOS_SENT_LIST"] == "1" {
-            showSentList = true
-        }
         #endif
     }
 
@@ -996,7 +1009,8 @@ struct NearbyView: View {
             PeerRow(
                 peer: peer,
                 pendingSend: store.snapshot.pendingSendCount(for: peer.id),
-                pendingReceive: store.snapshot.pendingReceiveCount(for: peer.id)
+                pendingReceive: store.snapshot.pendingReceiveCount(for: peer.id),
+                unread: store.unreadChat[peer.id] ?? 0
             )
         }
         .buttonStyle(.plain)
@@ -1200,6 +1214,7 @@ struct PeerRow: View {
     let peer: Peer
     var pendingSend: Int = 0
     var pendingReceive: Int = 0
+    var unread: Int = 0
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1237,6 +1252,15 @@ struct PeerRow: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(Color(.tertiarySystemFill), in: Capsule())
+                }
+
+                if unread > 0 {
+                    Text(unread > 99 ? "99+" : "\(unread)")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.red, in: Capsule())
                 }
 
                 if pendingSend > 0 || pendingReceive > 0 {

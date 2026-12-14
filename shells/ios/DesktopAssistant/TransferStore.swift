@@ -59,6 +59,30 @@ final class TransferStore: ObservableObject {
     /// 「已发送」提醒：看过的最后一条时间（秒级时间戳）。
     private static let sentSeenAtKey = "daSentSeenAt"
 
+    /// 每台设备还没读的来信条数（只算对方发来、已经收到的消息）。
+    @Published private(set) var unreadChat: [String: Int] = [:]
+    private static let chatSeenKey = "daChatSeenAt"
+
+    var totalUnreadChat: Int { unreadChat.values.reduce(0, +) }
+
+    private var chatSeenMap: [String: Int64] {
+        let raw = UserDefaults.standard.dictionary(forKey: Self.chatSeenKey) as? [String: Double] ?? [:]
+        return raw.mapValues { Int64($0) }
+    }
+
+    /// 打开某个会话 / 会话里来了新消息都算已读，只推进这台设备的水位。
+    func markChatSeen(_ peerID: String) {
+        guard !peerID.isEmpty, peerID != "external-local" else { return }
+        var raw = UserDefaults.standard.dictionary(forKey: Self.chatSeenKey) as? [String: Double] ?? [:]
+        let now = Date().timeIntervalSince1970
+        if let old = raw[peerID], old >= now - 1 { return }
+        raw[peerID] = now
+        UserDefaults.standard.set(raw, forKey: Self.chatSeenKey)
+        if unreadChat[peerID] != nil {
+            unreadChat.removeValue(forKey: peerID)
+        }
+    }
+
     /// 离线排队、对方上线后自动补发成功的消息（core 打 auto_sent 标记）。
     var autoSentJobs: [TransferJob] {
         snapshot.jobs
@@ -207,6 +231,24 @@ final class TransferStore: ObservableObject {
             unreadFiles = decoded.jobs.filter {
                 !$0.isOutgoing && $0.isDone && !$0.isText && $0.createdAt > seenAt
             }.count
+
+            // 第一次装（没有记录）就把现有设备全部标成已读，别把历史聊天算成未读。
+            if UserDefaults.standard.object(forKey: Self.chatSeenKey) == nil {
+                let now = Date().timeIntervalSince1970
+                var raw = Dictionary(uniqueKeysWithValues: decoded.peers.map { ($0.id, now) })
+                raw["__init__"] = now
+                UserDefaults.standard.set(raw, forKey: Self.chatSeenKey)
+            }
+            let chatSeen = chatSeenMap
+            var unread: [String: Int] = [:]
+            for job in decoded.jobs
+            where !job.isOutgoing && job.isDone && job.isText
+                && !job.peerID.isEmpty && job.peerID != "external-local" {
+                if job.createdAt > (chatSeen[job.peerID] ?? 0) {
+                    unread[job.peerID, default: 0] += 1
+                }
+            }
+            if unread != unreadChat { unreadChat = unread }
             #if DEBUG
             if ProcessInfo.processInfo.environment["DA_IOS_DEMO"] == "1" {
                 snapshot.jobs = Self.demoJobs + decoded.jobs
@@ -323,7 +365,24 @@ final class TransferStore: ObservableObject {
             peerCodes[peerID] = saved
             return saved
         }
+        // 对方加我时会把它的口令一起带过来，内核里存着，直接拿来用。
+        if let core = corePeerCode(peerID) {
+            peerCodes[peerID] = core
+            return core
+        }
         return nil
+    }
+
+    /// 读内核里配对时存下的对方口令（双向配对后由 Rust 侧持有）。
+    private func corePeerCode(_ peerID: String) -> String? {
+        guard let session else { return nil }
+        var buf = [CChar](repeating: 0, count: 16)
+        let rc = peerID.withCString { p in
+            da_transfer_session_peer_code(session, p, &buf, buf.count)
+        }
+        guard rc == 0 else { return nil }
+        let code = String(cString: buf)
+        return code.isEmpty ? nil : code
     }
 
     func setCode(_ code: String, for peerID: String) {
@@ -410,6 +469,76 @@ final class TransferStore: ObservableObject {
             lastError = "文件发送失败，请确认口令正确"
         }
         return ok == 0
+    }
+
+    /// 后台发文件：core 里要先 stat、建 job、起线程，主线程上直接调会把整页冻住。
+    /// 返回 nil 表示调用还没回来（超时由调用方判断）。
+    func sendFileDetached(at url: URL, note: String?, to peer: Peer, code: String) async -> Bool {
+        guard let session else {
+            lastError = "传输会话未就绪"
+            return false
+        }
+        let before = Set(snapshot.jobs.map(\.id))
+        let peerID = peer.id
+        let path = url.path
+        let rc: Int32 = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let r = peerID.withCString { p in
+                    path.withCString { pa in
+                        code.withCString { c in
+                            if let note, !note.isEmpty {
+                                return note.withCString { n in
+                                    da_transfer_session_send(session, p, pa, c, n)
+                                }
+                            }
+                            return da_transfer_session_send(session, p, pa, c, nil)
+                        }
+                    }
+                }
+                continuation.resume(returning: r)
+            }
+        }
+        NSLog("DAIOS forward file rc=%d path=%@ peer=%@", rc, url.path, peer.id)
+        refresh()
+        if rc == 0 {
+            if let job = snapshot.jobs.first(where: {
+                !before.contains($0.id) &&
+                $0.peerID == peer.id &&
+                $0.fileName == url.lastPathComponent &&
+                $0.isOutgoing
+            }) {
+                localPaths[job.id] = url
+            }
+            return true
+        }
+        lastError = "文件发送失败，请确认对方在线、口令正确"
+        return false
+    }
+
+    /// 后台发文本，理由同上。
+    func sendTextDetached(_ text: String, to peer: Peer, code: String) async -> Bool {
+        guard let session else {
+            lastError = "传输会话未就绪"
+            return false
+        }
+        let peerID = peer.id
+        let rc: Int32 = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let r = peerID.withCString { p in
+                    text.withCString { t in
+                        code.withCString { c in
+                            da_transfer_session_send_text(session, p, t, c, nil)
+                        }
+                    }
+                }
+                continuation.resume(returning: r)
+            }
+        }
+        NSLog("DAIOS forward text rc=%d peer=%@", rc, peer.id)
+        refresh()
+        if rc == 0 { return true }
+        lastError = "文本发送失败，请确认对方在线、口令正确"
+        return false
     }
 
     /// 外部 App（微信「用其它方式打开」、文件 App）交过来的文件：

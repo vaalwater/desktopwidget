@@ -29,6 +29,11 @@ struct DocumentSplitView: View {
 
     private var ext: String { DocumentTools.ext(url.lastPathComponent) }
 
+    /// 结果行里的 Menu 收起后再弹 sheet，否则 set 的 sheet 会挂在正在消失的菜单上。
+    private func presentAction(_ next: FileActionSheet) {
+        SheetPresentation.present(next, into: $action)
+    }
+
     /// 能进入这一页的格式：PDF 直接拆，可转换的文档先转 PDF。
     static func supports(_ url: URL) -> Bool {
         let e = DocumentTools.ext(url.lastPathComponent)
@@ -128,7 +133,7 @@ struct DocumentSplitView: View {
                             ToolResultRow(
                                 file: file,
                                 onPreview: { preview = file },
-                                onAction: { action = $0 }
+                                onAction: { action in presentAction(action) }
                             )
                         }
                     } header: {

@@ -335,6 +335,26 @@ pub extern "C" fn da_transfer_session_refresh_code(session: *mut DaTransferSessi
     }
 }
 
+/// 读配对时存下的对方口令。0 成功，-1 没有/参数错。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_peer_code(
+    session: *mut DaTransferSession,
+    peer_id: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(peer_id) = (unsafe { str_arg(peer_id) }) else {
+        return -1;
+    };
+    match session.core.transfer_peer_code(peer_id) {
+        Some(code) => write_c_string(&code, out, cap),
+        None => -1,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn da_transfer_session_cancel(
     session: *mut DaTransferSession,

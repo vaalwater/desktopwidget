@@ -380,9 +380,19 @@ enum KeepAwake {
         refresh()
     }
 
+    /// 在聚会房间里（等人、看到牌桌）一律常亮，不看设置——房间里有倒计时，
+    /// 熄屏等于掉线。离开房间就把控制权还给设置。
+    private(set) static var inGame = false
+
+    static func setInGame(_ on: Bool) {
+        guard inGame != on else { return }
+        inGame = on
+        refresh()
+    }
+
     /// 只在应用可见时接管自动熄屏；后台一律还给系统。
     static func refresh() {
         let visible = UIApplication.shared.applicationState != .background
-        UIApplication.shared.isIdleTimerDisabled = visible && enabled
+        UIApplication.shared.isIdleTimerDisabled = visible && (enabled || inGame)
     }
 }

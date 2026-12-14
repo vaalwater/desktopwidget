@@ -346,10 +346,13 @@ struct ChatView: View {
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
+                // 人在这个会话里，来的新消息直接算已读。
+                store.markChatSeen(peer.id)
             }
             .onAppear {
                 proxy.scrollTo("bottom", anchor: .bottom)
                 if isLocalInbox { store.markFilesSeen() }
+                store.markChatSeen(peer.id)
             }
         }
         .background(Color(.systemBackground))

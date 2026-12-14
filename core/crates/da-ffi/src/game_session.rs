@@ -703,6 +703,63 @@ mod tests {
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn host_close_tells_everyone_bye() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("da-ffi-bye-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        assert_eq!(da_game_config_set_root(root.as_ptr()), 0);
+
+        let host = da_game_host_new(c"房主".as_ptr(), 0);
+        assert!(!host.is_null());
+        let port = da_game_host_port(host);
+        let code = read(|p, c| da_game_host_code(host, p, c));
+        let addr = std::ffi::CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let code_c = std::ffi::CString::new(code).unwrap();
+        let client = da_game_client_join(addr.as_ptr(), code_c.as_ptr(), c"客".as_ptr());
+        assert!(!client.is_null());
+
+        // 等握完手，再关房。
+        let mut buf = [0 as std::os::raw::c_char; 64 * 1024];
+        let mut hello = Value::Null;
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(50));
+            let rc = da_game_client_poll(client, buf.as_mut_ptr(), buf.len());
+            if rc != 0 {
+                continue;
+            }
+            hello = serde_json::from_str(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap())
+                .unwrap();
+            if hello["seat"].as_i64().is_some() && hello["seat"].as_i64() != Some(0) {
+                break;
+            }
+        }
+        assert_ne!(hello, Value::Null, "客户端得先握上手");
+
+        da_game_host_free(host);
+
+        let mut bye = Value::Null;
+        for _ in 0..60 {
+            let rc = da_game_client_poll(client, buf.as_mut_ptr(), buf.len());
+            if rc != 0 {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            let v: Value = serde_json::from_str(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap())
+                .unwrap();
+            if v.get("bye").is_some() {
+                bye = v;
+                break;
+            }
+        }
+        assert!(bye.get("bye").is_some(), "关房必须给客人一条 bye，实际收到 {bye}");
+        da_game_client_free(client);
+        let _ = da_game_config_set_root(std::ptr::null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ffi_round_trip_plays_a_match() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 玩法不再内置：先造一个配置根，把仓库里的卧底装进去，房主才能开局。

@@ -11,6 +11,7 @@ struct GameSeat: Identifiable, Equatable {
     let ready: Bool
     let online: Bool
     let auto: Bool
+    let paused: Bool
     var id: Int { seat }
 
     init?(json: [String: Any]) {
@@ -21,6 +22,7 @@ struct GameSeat: Identifiable, Equatable {
         ready = json["ready"] as? Bool ?? false
         online = json["online"] as? Bool ?? false
         auto = json["auto"] as? Bool ?? false
+        paused = json["paused"] as? Bool ?? false
     }
 
     init(public json: [String: Any]) {
@@ -30,6 +32,7 @@ struct GameSeat: Identifiable, Equatable {
         ready = true
         online = json["online"] as? Bool ?? true
         auto = false
+        paused = false
     }
 }
 
@@ -428,6 +431,10 @@ struct GameOutcome: Equatable {
 /// 房主跑 `da_game_host_*`，参与者跑 `da_game_client_*`，两边的视图 JSON 形状一致。
 @MainActor
 final class GameStore: ObservableObject {
+    /// 单例：房间要能活过「暂停退出这页」。页面关掉只是把界面收起来，
+    /// 房间和计时都还在，从网邻的「牌桌」条回来接着看。
+    static let shared = GameStore()
+
     enum Mode { case idle, hosting, joined }
 
     @Published private(set) var mode: Mode = .idle
@@ -441,6 +448,10 @@ final class GameStore: ObservableObject {
     @Published private(set) var board: BoardView?
     @Published private(set) var view: GameView?
     @Published private(set) var outcome: GameOutcome?
+    /// 现在挂着的人（座位号）：空 = 没有暂停。
+    @Published private(set) var pausedSeats: [Int] = []
+    /// 我自己点过「暂停」还没回来。回来时据此摘暂停，不依赖服务端回声。
+    private(set) var iPaused = false
     @Published private(set) var code = ""
     @Published private(set) var port: UInt16 = 0
     @Published private(set) var mySeat = 0
@@ -829,6 +840,15 @@ final class GameStore: ObservableObject {
         text.withCString { _ = da_game_client_send(client, $0) }
     }
 
+    var isPaused: Bool { !pausedSeats.isEmpty }
+
+    /// 个人暂停：切出去看消息时把牌桌收起来，计时器跟着停。
+    func setPaused(_ on: Bool) {
+        // 本地记一笔：房主的暂停状态没走网络回环，光等服务端回声可能永远等不到。
+        iPaused = on
+        send(["act": "pause", "paused": on])
+    }
+
     /// 结算后房主重开：先回大厅，再开局（准备状态保留，不用大家再点一遍）。
     func restart() {
         guard let host else { return }
@@ -891,6 +911,9 @@ final class GameStore: ObservableObject {
     }
 
     private func pollClient() {
+        #if DEBUG
+        NSLog("DAGAME poll tick host=%@ client=%d", String(describing: host.debugDescription), client == nil ? 0 : 1)
+        #endif
         guard let client, !polling else { return }
         polling = true
         pollQueue.async { [weak self] in
@@ -907,13 +930,25 @@ final class GameStore: ObservableObject {
             }
             if rc == 2 || rc == -1 {
                 DispatchQueue.main.async {
-                    self?.polling = false
-                    self?.connected = false
-                    self?.errors = "与房主的连接断了"
+                    guard let self else { return }
+                    self.polling = false
+                    self.connected = false
+                    // 连接没了就是房间没了：光把 connected 置假，界面还停在牌桌/结算上，
+                    // 看起来像什么都没发生。直接退回入口，并把话说明白。
+                    if self.client != nil {
+                        let wasPlaying = self.playing
+                        self.errors = wasPlaying ? "房间已关闭" : "与房主的连接断了"
+                        self.leave()
+                    } else {
+                        self.errors = "与房主的连接断了"
+                    }
                 }
                 return
             }
             let text = String(cString: buf)
+            #if DEBUG
+            NSLog("DAGAME poll json len=%d head=%@", text.count, String(text.prefix(160)))
+            #endif
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.polling = false
@@ -934,6 +969,32 @@ final class GameStore: ObservableObject {
     }
 
     private func apply(snapshot: [String: Any], isHost: Bool) {
+        // 房主关房要先处理：这种帧没有 seat，走下面的视图分流会被当成废帧丢掉，
+        // 客人就一直停在结算/牌桌上，以为对方还在。
+        if let bye = snapshot["bye"] as? String {
+            errors = bye
+            leave()
+            return
+        }
+        // 客人这边内核直接把「视图」当一帧发回来，外面没有 view 字段；房主那边是
+        // 整份房间快照、视图在 snapshot["view"] 里。先分流，别拿房主的形状去套客人。
+        if !isHost, snapshot["view"] == nil, snapshot["role"] as? String == "player" {
+            let isLobbyFrame = snapshot["game"] != nil || snapshot["seats"] != nil
+            if isLobbyFrame {
+                let phase = snapshot["phase"] as? String ?? ""
+                if phase == "lobby" {
+                    // 回到大厅：下一局还没开，牌桌收起来。
+                    playing = false
+                    board = nil
+                    shed = nil
+                    ddz = nil
+                    view = nil
+                }
+            } else {
+                apply(viewJSON: snapshot)
+                return
+            }
+        }
         if let errs = snapshot["errors"] as? [String], let first = errs.first {
             errors = first
         }
@@ -951,6 +1012,9 @@ final class GameStore: ObservableObject {
         } else {
             lastNoticeSeen = nil
             self.notice = nil
+        }
+        if let p = snapshot["paused"] as? [Int] {
+            if p != pausedSeats { pausedSeats = p }
         }
         if let reseat = snapshot["reseat"] as? Bool, reseat, let s = snapshot["seat"] as? Int {
             mySeat = s
@@ -1005,12 +1069,26 @@ final class GameStore: ObservableObject {
             outcome = nil
         }
 
+        #if DEBUG
+        NSLog("DAGAME apply keys=%@ view=%@ playing=%d", snapshot.keys.sorted().joined(separator: ","),
+              snapshot["view"] == nil ? "nil" : "has", playing ? 1 : 0)
+        #endif
         guard let v = snapshot["view"] as? [String: Any], !(v is NSNull) else { return }
         apply(viewJSON: v)
     }
 
     private func apply(viewJSON v: [String: Any]) {
         guard let seat = v["seat"] as? Int else { return }
+        // 牌桌视图里带的座位表：局中有人暂停/回来/掉线时，头像状态靠它刷新，
+        // 不能等下一次大厅帧（对手暂停期间根本不会有大厅帧）。
+        if let raw = v["members"] as? [[String: Any]] {
+            let list = raw.compactMap(GameSeat.init(json:))
+            if !list.isEmpty {
+                seats = list
+                let p = list.filter(\.paused).map(\.seat)
+                if p != pausedSeats { pausedSeats = p }
+            }
+        }
         // 棋盘引擎的视图自带 grids/layers，形状和牌桌都不是一回事，先按 kind 摘出去。
         if v["kind"] as? String == "board" {
             applyBoard(v, seat: seat)
@@ -1080,6 +1158,11 @@ final class GameStore: ObservableObject {
         )
         tableSeats = publicSeats
         mySeat = seat
+        // 换玩法时把别的桌面清掉：单例里 GameStore 会跨房间活着，
+        // 不清就会拿上一局（或别的玩法）的界面继续画。
+        board = nil
+        shed = nil
+        ddz = nil
         playing = true
     }
 
@@ -1159,6 +1242,7 @@ final class GameStore: ObservableObject {
         )
         ddz = nil
         shed = nil
+        view = nil
         mySeat = seat
         playing = true
     }
@@ -1262,6 +1346,9 @@ final class GameStore: ObservableObject {
             outcome: out,
             credits: v["credits"] as? [Int] ?? []
         )
+        board = nil
+        ddz = nil
+        view = nil
         mySeat = seat
         playing = true
     }

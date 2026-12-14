@@ -114,6 +114,8 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var lastConvSig = ""
     private var lastMsgSig = ""
     private var lastMessageCount = 0
+    /// 每个气泡在文档视图里的位置，单击时用来判断点到了哪一条。
+    private var messageBubbleFrames: [(row: Int, rect: NSRect)] = []
     /// 消息操作产生的临时窗口，必须强持有到关闭（关闭回调里清理临时文件）。
     private var resultWindow: ResultFilesWindowController?
     private var splitPanel: SplitRulePanel?
@@ -374,7 +376,8 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         filesTable.selectionHighlightStyle = .regular
         filesTable.allowsEmptySelection = true
         filesTable.target = self
-        filesTable.doubleAction = #selector(revealSelectedFile)
+        // 单击就打开：这一列没有别的用途，选中态只服务于右键菜单。
+        filesTable.action = #selector(openSelectedFile)
         filesTable.delegate = self
         filesTable.dataSource = self
         let fileMenu = NSMenu()
@@ -476,15 +479,17 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         rebuildFiles(force: true)
     }
 
-    @objc private func revealSelectedFile() {
+    /// 单击文件行：用默认 App 打开；「在访达中显示」留在右键菜单里。
+    @objc private func openSelectedFile() {
         let row = filesTable.clickedRow >= 0 ? filesTable.clickedRow : filesTable.selectedRow
         let list = sortedFiles()
         guard row >= 0, row < list.count else { return }
-        guard let path = list[row]["save_path"] as? String, !path.isEmpty else {
+        guard let path = list[row]["save_path"] as? String, !path.isEmpty,
+              FileManager.default.fileExists(atPath: path) else {
             alertSheet("这个文件不在本机（可能是你发出去的，源文件在你自己选的位置）。")
             return
         }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        openWithDefaultApp(URL(fileURLWithPath: path))
     }
 
     @objc private func toggleFavorite(_ sender: NSButton) {
@@ -816,11 +821,13 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         // 右侧要给状态点留出位置：气泡贴到最右边时点会被滚动条压住。
         let maxBubbleWidth = min(380, width - 48)
 
+        var bubbleFrames: [(row: Int, rect: NSRect)] = []
         for (idx, j) in list.enumerated() {
             let outgoing = (j["direction"] as? String) == "send"
             let bubbleWidth = isText(j) ? textBubbleWidth(j, maxWidth: maxBubbleWidth) : maxBubbleWidth
             let x = outgoing ? width - 32 - bubbleWidth : 16
             let h = bubbleHeight(j, width: bubbleWidth)
+            bubbleFrames.append((idx, NSRect(x: x, y: y, width: bubbleWidth, height: h)))
             let bubble = makeBubble(j, row: idx, frame: NSRect(x: x, y: y, width: bubbleWidth, height: h))
             bubble.layer?.zPosition = 1
             doc.addSubview(bubble)
@@ -840,6 +847,15 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             y += h + 10
         }
         doc.frame.size.height = max(y + 8, messagesScroll.contentView.bounds.height)
+
+        // 单击文件气泡 = 用默认 App 打开。
+        // 识别器挂在文档视图上：点在文件名等子视图上也能收到，不用逐个禁用 label 的命中。
+        messageBubbleFrames = bubbleFrames
+        let click = NSClickGestureRecognizer(
+            target: self, action: #selector(openMessageAtPoint(_:))
+        )
+        click.numberOfClicksRequired = 1
+        doc.addGestureRecognizer(click)
 
         let oldCount = lastMessageCount
         messagesScroll.documentView = doc
@@ -1478,6 +1494,40 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         NSWorkspace.shared.open(URL(fileURLWithPath: receiveDir))
     }
 
+    /// 单击消息气泡：文件消息用默认 App 打开，文本消息不动。
+    @objc private func openMessageAtPoint(_ recognizer: NSClickGestureRecognizer) {
+        guard let doc = recognizer.view else { return }
+        let point = recognizer.location(in: doc)
+        // 点在收藏星这类按钮上时交给按钮自己，别顺带把文件也打开。
+        var view: NSView? = doc.hitTest(point)
+        while let current = view {
+            if current is NSButton { return }
+            view = current.superview
+        }
+        guard let hit = messageBubbleFrames.last(where: { $0.rect.contains(point) }) else { return }
+        openMessage(row: hit.row)
+    }
+
+    private func openMessage(row: Int) {
+        let list = selectedJobs()
+        guard row >= 0, row < list.count else { return }
+        let job = list[row]
+        guard !isText(job) else { return }
+        guard let url = localURL(for: job) else {
+            alertSheet("这个文件不在本机（可能是你发出去的，源文件在你自己选的位置）。")
+            return
+        }
+        openWithDefaultApp(url)
+    }
+
+    /// 交给系统用默认 App 打开；没有关联 App 时给个提示，别静默失败。
+    private func openWithDefaultApp(_ url: URL) {
+        guard NSWorkspace.shared.open(url) else {
+            alertSheet("系统打不开「\(url.lastPathComponent)」，可能没有对应的 App。")
+            return
+        }
+    }
+
     private func alertSheet(_ text: String) {
         let a = NSAlert()
         a.messageText = "网上邻居"
@@ -1649,6 +1699,7 @@ extension TransferPanel {
         add("转发…", #selector(forwardMessage(_:)))
         add("分享给微信", #selector(shareToWeChat(_:)))
         if !isText(job) {
+            add("打开", #selector(openJobMessage(_:)), enabled: file != nil)
             add("另存为…", #selector(saveAsMessage(_:)), enabled: file != nil)
             add("在访达中显示", #selector(revealJobFile(_:)), enabled: file != nil)
         }
@@ -1699,6 +1750,12 @@ extension TransferPanel {
                 menu.addItem(item)
             }
         }
+    }
+
+    @objc private func openJobMessage(_ sender: NSMenuItem) {
+        guard let job = sender.representedObject as? [String: Any],
+              let url = localURL(for: job) else { return }
+        openWithDefaultApp(url)
     }
 
     @objc private func revealJobFile(_ sender: NSMenuItem) {

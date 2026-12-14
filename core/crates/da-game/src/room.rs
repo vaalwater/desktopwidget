@@ -54,6 +54,9 @@ pub struct LobbySeat {
     pub online: bool,
     /// 托管中（掉线超过 30s 或主动托管）。
     pub auto: bool,
+    /// 自己按了「暂停」，界面不在牌桌上。
+    #[serde(default)]
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +136,9 @@ struct Member {
     /// 掉线起始时刻，用于 30s 托管 / 5min 释放。
     down_since: Option<i64>,
     auto: bool,
+    /// 临时挂起：人在，但界面收起来了（去看消息）。计时器跟着停。
+    #[serde(default)]
+    paused: bool,
 }
 
 pub struct Room {
@@ -148,6 +154,8 @@ pub struct Room {
     board: Option<BoardGame>,
     rev: u64,
     deadline_ms: i64,
+    /// 有人挂起时的时刻；None = 没人暂停。恢复时把 deadline 顺延这段。
+    paused_at: Option<i64>,
     out: Vec<(Option<u8>, Msg)>,
     kernel: DeductionKernel,
     events: Vec<Value>,
@@ -232,6 +240,7 @@ impl Room {
         room.start_credits = snap.start_credits;
         room.rev = snap.rev;
         room.deadline_ms = snap.deadline_ms;
+        room.paused_at = None;
         room.settle_reported = snap.settle_reported;
         room.match_seq = snap.match_seq;
         room.last_deltas = snap.last_deltas;
@@ -274,6 +283,7 @@ impl Room {
             last_seen: now,
             down_since: None,
             auto: false,
+            paused: false,
         }));
         Self {
             cfg,
@@ -286,6 +296,7 @@ impl Room {
             board: None,
             rev: 0,
             deadline_ms: 0,
+            paused_at: None,
             out: Vec::new(),
             kernel: DeductionKernel,
             events: Vec::new(),
@@ -362,6 +373,16 @@ impl Room {
         std::mem::take(&mut self.out)
     }
 
+    /// 房主关房：先跟每个人道个别，别让人干等一个"连接断了"。
+    pub fn farewell(&mut self, reason: &str) {
+        self.push(
+            None,
+            Msg::Bye {
+                reason: reason.to_string(),
+            },
+        );
+    }
+
     fn push(&mut self, to: Option<u8>, msg: Msg) {
         self.out.push((to, msg));
     }
@@ -384,6 +405,7 @@ impl Room {
                     ready: m.ready,
                     online: m.online,
                     auto: m.auto,
+                    paused: m.paused,
                 })
             })
             .collect()
@@ -574,6 +596,7 @@ impl Room {
             last_seen: now,
             down_since: None,
             auto: false,
+            paused: false,
         });
         // 房间已经在记账：新来的补一份初始分，别让他一进来就是 0。
         if !self.credits.is_empty() {
@@ -586,6 +609,93 @@ impl Room {
         Ok(seat)
     }
 
+    /// 临时挂起（人还在，只是切出去看消息）：计时器一起停，别人能看到「暂停」。
+    /// 最后一个挂起的人回来时才把 deadline 顺延，避免来回切把倒计时吃掉。
+    pub fn set_paused(&mut self, seat: u8, on: bool, now: i64) {
+        let Some(m) = self.members.get_mut(seat as usize).and_then(|m| m.as_mut()) else {
+            return;
+        };
+        if m.paused == on {
+            return;
+        }
+        let name = m.name.clone();
+        m.paused = on;
+        m.last_seen = now;
+        let any_paused = self
+            .members
+            .iter()
+            .flatten()
+            .any(|m| m.paused);
+        if any_paused {
+            if self.paused_at.is_none() {
+                self.paused_at = Some(now);
+            }
+        } else if let Some(at) = self.paused_at.take() {
+            if self.deadline_ms > 0 {
+                self.deadline_ms += now - at;
+            }
+        }
+        self.rev += 1;
+        // 别人得知道他是暂时离桌、不是掉线：给一句人话提示。
+        self.push(
+            None,
+            Msg::Event {
+                rev: self.rev,
+                ev: json!({
+                    "ev": if on { "pause" } else { "resume" },
+                    "seat": seat,
+                    "name": name,
+                }),
+            },
+        );
+        if seat != 0 {
+            self.notice = Some(if on {
+                format!("{name} 暂时离桌了")
+            } else {
+                format!("{name} 回来了")
+            });
+        }
+        self.broadcast_lobby();
+        if self.is_playing() {
+            self.broadcast_state();
+        }
+    }
+
+    /// 没人挂着了：把暂停这段从 deadline 里还回去。
+    fn resume_clock_if_idle(&mut self) {
+        let any = self.members.iter().flatten().any(|m| m.paused);
+        if any {
+            return;
+        }
+        if let Some(at) = self.paused_at.take() {
+            if self.deadline_ms > 0 {
+                self.deadline_ms += now_ms() - at;
+            }
+        }
+    }
+
+    /// 现在挂着的人（座位号）。
+    fn inject_pause(&self, view: &mut Value) {
+        if let Some(obj) = view.as_object_mut() {
+            obj.insert("paused".into(), json!(self.paused_seats()));
+            obj.insert(
+                "paused_ms".into(),
+                json!(self.paused_at.map(|at| now_ms() - at).unwrap_or(0)),
+            );
+            // 牌桌视图自身不带大厅座位，谁暂停、谁掉线就更新不了头像状态。
+            // 顺手塞一份座位表，各端按它刷头像。
+            obj.insert("members".into(), json!(self.lobby_seats()));
+        }
+    }
+
+    fn paused_seats(&self) -> Vec<u8> {
+        self.members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.as_ref().filter(|m| m.paused).map(|_| i as u8))
+            .collect()
+    }
+
     pub fn leave(&mut self, seat: u8) {
         if seat as usize >= self.members.len() {
             return;
@@ -596,14 +706,52 @@ impl Room {
         if self.is_playing() {
             // 局中退出：保留座位与内核下标，交给「掉线 → 托管」处理，
             // 否则角色数组会错位；等本局结算再清。
+            let name = self.members[seat as usize]
+                .as_ref()
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
             if let Some(m) = self.members[seat as usize].as_mut() {
                 m.online = false;
                 m.down_since = Some(now_ms());
+                // 人走了就别一直挂着「暂停」，否则整桌时钟都停着。
+                let was_paused = std::mem::replace(&mut m.paused, false);
+                if was_paused {
+                    self.resume_clock_if_idle();
+                }
             }
+            // 局中走人：牌桌上其他人得马上看到，不然还以为在等他出牌。
+            self.push(
+                None,
+                Msg::Event {
+                    rev: self.rev,
+                    ev: json!({"ev":"left","seat":seat,"name":name}),
+                },
+            );
+            self.notice = Some(format!("{name} 离开了牌桌"));
             self.broadcast_lobby();
+            if self.is_playing() {
+                self.broadcast_state();
+            }
             return;
         }
+        let (was_paused, name) = self.members[seat as usize]
+            .as_ref()
+            .map(|m| (m.paused, m.name.clone()))
+            .unwrap_or((false, String::new()));
         self.members[seat as usize] = None;
+        if !name.is_empty() {
+            self.push(
+                None,
+                Msg::Event {
+                    rev: self.rev,
+                    ev: json!({"ev":"left","seat":seat,"name":name}),
+                },
+            );
+            self.notice = Some(format!("{name} 离开了房间"));
+        }
+        if was_paused {
+            self.resume_clock_if_idle();
+        }
         self.broadcast_lobby();
     }
 
@@ -1013,6 +1161,7 @@ impl Room {
             let mut frames = Vec::new();
             for seat in seats {
                 let mut view = b.view(seat);
+                self.inject_pause(&mut view);
                 if !credits.is_empty() {
                     if let Some(obj) = view.as_object_mut() {
                         obj.insert("credits".into(), json!(credits));
@@ -1038,6 +1187,7 @@ impl Room {
             let mut frames = Vec::new();
             for seat in seats {
                 let mut view = t.view(seat);
+                self.inject_pause(&mut view);
                 if !credits.is_empty() {
                     if let Some(obj) = view.as_object_mut() {
                         obj.insert("credits".into(), json!(credits));
@@ -1064,11 +1214,13 @@ impl Room {
         let mut frames = Vec::new();
         for seat in seats {
             let view = self.kernel.view(&self.cfg, st, seat);
+            let mut value = serde_json::to_value(view).unwrap_or(Value::Null);
+            self.inject_pause(&mut value);
             frames.push((
                 Some(seat),
                 Msg::State {
                     rev,
-                    view: serde_json::to_value(view).unwrap_or(Value::Null),
+                    view: value,
                     deadline_ms: deadline,
                 },
             ));
@@ -1080,6 +1232,16 @@ impl Room {
     pub fn tick(&mut self, now: i64) {
         let mut changed = false;
         for i in 0..self.members.len() {
+            // 座位 0 是房主自己：他没客户端连着，靠 15 秒没心跳判死会把自己判掉线。
+            if i == 0 {
+                if let Some(Some(m)) = self.members.get_mut(0) {
+                    m.last_seen = now;
+                    if !m.online {
+                        m.online = true;
+                    }
+                }
+                continue;
+            }
             let Some(m) = self.members[i].as_mut() else {
                 continue;
             };
@@ -1090,6 +1252,26 @@ impl Room {
             }
         }
         if changed {
+            let gone: Vec<(u8, String)> = self
+                .members
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| {
+                    m.as_ref()
+                        .filter(|m| !m.online && m.down_since.map(|t| now - t <= 2_000).unwrap_or(false))
+                        .map(|m| (i as u8, m.name.clone()))
+                })
+                .collect();
+            for (seat, name) in gone {
+                self.push(
+                    None,
+                    Msg::Event {
+                        rev: self.rev,
+                        ev: json!({"ev":"offline","seat":seat,"name":name}),
+                    },
+                );
+                self.notice = Some(format!("{name} 掉线了，30 秒后自动托管"));
+            }
             self.broadcast_lobby();
             if let Some(st) = self.state.as_mut() {
                 for (i, m) in self.members.iter().enumerate() {
@@ -1134,36 +1316,16 @@ impl Room {
             self.leave(seat);
         }
 
-        if self.board.is_some() {
-            // 棋盘超时：并行阶段一跳代一个人，轮流阶段只代当前手。
-            if self.deadline_ms == 0 || now < self.deadline_ms {
-                return;
-            }
-            let (seat, act) = {
-                let b = self.board.as_ref().expect("刚查过");
-                (b.turn(), b.auto_move())
-            };
-            let Some(act) = act else {
-                self.deadline_ms = now + 5_000;
-                return;
-            };
-            let ok = self.action(seat, act, now).is_ok();
-            if let Some(b) = self.board.as_ref() {
-                if b.parallel() && b.stage() == BoardStage::Playing {
-                    // 布阵这种并行阶段：别让一桌人等满 180 秒，连着把剩下的补上。
-                    self.deadline_ms = now + if ok { 700 } else { 5_000 };
-                    if !ok {
-                        self.broadcast_state();
-                    }
-                    return;
-                }
-            }
-            if !ok {
-                self.deadline_ms = now + 5_000;
-            }
+        // 有人挂起：时钟停住，托管也先不动手。
+        if self.paused_at.is_some() {
             return;
         }
 
+        // 棋类不代打：超时只更新 deadline（界面拿来显示），绝不替人落子。
+        // 面对面下棋本来就是商量着来，代打一子可能直接把棋局搞死。
+        if self.board.is_some() {
+            return;
+        }
         if self.cards.is_some() {
             if self.deadline_ms == 0 || now < self.deadline_ms {
                 return;
@@ -1302,6 +1464,11 @@ impl Room {
                     return Err("只有房主能开始".into());
                 }
                 self.start(now)
+            }
+            "pause" => {
+                let on = act.get("paused").and_then(|v| v.as_bool()).unwrap_or(true);
+                self.set_paused(seat, on, now);
+                Ok(())
             }
             "set_speaker" => self.set_speaker(seat, act, now),
             "end_speak" => self.end_speak(seat, now),
@@ -1638,10 +1805,20 @@ impl Room {
             "start_credits": self.start_credits,
             "rev": self.rev,
             "notice": self.notice,
+            // 谁挂着（座位号）。房主自己判断「回来要不要摘暂停」全靠这一条，
+            // 少了它就永远不知自己在暂停里，人回来了还一直标着暂停。
+            "paused": self.paused_seats(),
+            "paused_ms": self.paused_at.map(|at| now_ms() - at).unwrap_or(0),
         })
     }
 
     pub fn view_for(&self, seat: u8) -> Option<Value> {
+        let mut v = self.view_for_inner(seat)?;
+        self.inject_pause(&mut v);
+        Some(v)
+    }
+
+    fn view_for_inner(&self, seat: u8) -> Option<Value> {
         if let Some(b) = &self.board {
             let mut v = b.view(seat);
             if !self.credits.is_empty() {
@@ -2271,28 +2448,20 @@ mod board_room_tests {
     }
 
     #[test]
-    fn battleship_room_auto_runs_to_settlement() {
-        // 两个人都不操作，只靠超时托管，也要能布阵、开炮、判胜负、结账。
+    fn board_room_never_auto_moves_on_timeout() {
+        // 棋类不代打：把时钟推过十几次超时，盘面也得原样等着真人动手。
         let mut room = room_with_board();
         room.set_start_credits(100);
         room.set_room_total(10);
         let mut now = 1_000i64;
         room.start(now).unwrap();
-        let mut settled = None;
-        for _ in 0..40_000 {
+        for _ in 0..600 {
             now += 1_000;
             room.tick(now);
-            if let Some(v) = room.settled_view() {
-                settled = Some(v);
-                break;
-            }
         }
-        let v = settled.expect("托管要能把一局海战棋打到结算");
-        let winner = v["winner"].as_u64().unwrap() as usize;
-        assert!(winner < 2);
-        assert_eq!(room.credits.iter().sum::<i64>(), 200, "结账后总分不变");
-        assert_eq!(room.credits[winner], 110, "赢家收一份底分");
-        assert_eq!(room.credits[1 - winner], 90);
+        assert!(room.settled_view().is_none(), "没人落子就不该结算");
+        let v = room.view_for(0).expect("座位 0 要有视图");
+        assert_eq!(v["acted"].as_u64().unwrap_or(0), 0, "超时不能替他落子");
     }
 
     #[test]

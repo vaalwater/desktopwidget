@@ -371,6 +371,11 @@ impl Core {
         Ok(self.transfer.as_ref().expect("just started").refresh_code())
     }
 
+    /// 配对时存下的对方口令；空返回 None。
+    pub fn transfer_peer_code(&self, peer_id: &str) -> Option<String> {
+        self.transfer.as_ref()?.peer_code(peer_id)
+    }
+
     pub fn transfer_verify_peer(
         &mut self,
         peer_id: &str,

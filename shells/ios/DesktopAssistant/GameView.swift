@@ -22,6 +22,8 @@ struct SeatDot: Identifiable {
     var credits: Int?
     /// 出牌类玩法剩最后一张：座位上挂个蹦跶的 UNO 标。
     var uno: Bool = false
+    /// 暂时离桌（暂停），头像上挂个暂停标。
+    var paused: Bool = false
     var id: Int { seat }
 }
 
@@ -300,6 +302,9 @@ struct SeatBadge: View {
                         Circle().strokeBorder(ringColor.opacity(dot.alive ? 0.85 : 0.25),
                                               lineWidth: dot.host || isSelf || isSpeaking ? 2 : 1)
                     )
+                if dot.paused || !dot.online {
+                    Circle().fill(Color(hex: 0x0E141B).opacity(0.45))
+                }
                 if !dot.alive {
                     Image(systemName: "xmark")
                         .font(.system(size: 16, weight: .bold))
@@ -320,7 +325,13 @@ struct SeatBadge: View {
                         .overlay(Circle().strokeBorder(Color(hex: 0x0E141B), lineWidth: 1.5))
                         .offset(x: size * 0.34, y: size * 0.28)
                 }
-                if dot.isAuto {
+                if dot.paused {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(Color(hex: 0xE8B34B))
+                        .background(Circle().fill(Color(hex: 0x0E141B)))
+                        .offset(x: -size * 0.32, y: -size * 0.30)
+                } else if dot.isAuto {
                     Image(systemName: "clock.badge.exclamationmark")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(Color(hex: 0xB98CFF))
@@ -407,7 +418,7 @@ struct SeatBadge: View {
 struct GameRoomView: View {
     @EnvironmentObject private var store: TransferStore
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var game = GameStore()
+    @ObservedObject private var game = GameStore.shared
     /// 开房后把端口写进发现广播；散房写回 0。
     private var gamePortBinding: some View {
         Color.clear
@@ -468,6 +479,20 @@ struct GameRoomView: View {
                 content
                     .padding(.horizontal, 18)
                     .overlay(alignment: .top) {
+                        if game.isPaused {
+                            HStack(spacing: 6) {
+                                Image(systemName: "pause.circle.fill")
+                                Text(pausedText)
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color(hex: 0x2A3646), in: Capsule())
+                            .padding(.top, 4)
+                        }
+                    }
+                    .overlay(alignment: .top) {
                         if let notice = game.notice {
                             Text(notice)
                                 .font(.system(size: 12, weight: .medium))
@@ -485,6 +510,29 @@ struct GameRoomView: View {
                     }
                     .animation(.easeOut(duration: 0.18), value: game.notice)
             }
+            // 房间没了这种事得看得见：顶部弹出、深红底、自己会走。
+            .overlay(alignment: .top) {
+                if let err = game.errors {
+                    HStack(spacing: 9) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                        Text(err)
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 13)
+                    .background(Color(hex: 0xB3261E), in: Capsule())
+                    .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
+                    .padding(.top, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .task(id: err) {
+                        try? await Task.sleep(nanoseconds: 2_800_000_000)
+                        game.clearErrors()
+                    }
+                }
+            }
+            .animation(.spring(response: 0.34, dampingFraction: 0.82), value: game.errors)
             .navigationTitle(navTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -498,10 +546,14 @@ struct GameRoomView: View {
                         .fontWeight(.semibold)
                 }
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("关闭") {
-                        if game.inRoom { showQuit = true } else { dismiss() }
+                    if game.inRoom {
+                        // 暂时离开牌桌：界面收起来、计时一起停，从网邻那条「牌桌」回来。
+                        Button("暂停") { pauseAway() }
+                            .foregroundStyle(.white)
+                    } else {
+                        Button("关闭") { dismiss() }
+                            .foregroundStyle(.white)
                     }
-                    .foregroundStyle(.white)
                 }
                 if game.inRoom {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -514,6 +566,12 @@ struct GameRoomView: View {
             .toolbarBackground(.visible, for: .navigationBar)
         }
         .onAppear {
+            // 房间里一直常亮：等人、看牌桌都别熄屏。
+            KeepAwake.setInGame(true)
+            // 从「牌桌」条回来的：把自己从暂停里摘出来，计时接着走。
+            if game.inRoom, game.iPaused || game.pausedSeats.contains(game.mySeat) {
+                game.setPaused(false)
+            }
             game.loadGames(force: true)
             game.refreshResumable()
             // 从聊天里的邀请消息点进来的：直接按房间码/地址加入。
@@ -593,7 +651,25 @@ struct GameRoomView: View {
                     .transition(.opacity)
             }
         }
-        .onDisappear { game.pauseRoom() }
+        .onDisappear {
+            // 只关界面，不动房间：房间活在 GameStore.shared 里，回来接着看。
+            KeepAwake.setInGame(false)
+        }
+    }
+
+    /// 暂停提示文案：谁挂着说清楚，别让人以为卡了。
+    private var pausedText: String {
+        let names = game.pausedSeats.compactMap { seat in
+            game.seats.first(where: { $0.seat == seat })?.name
+        }
+        let who = names.isEmpty ? "有人" : names.joined(separator: "、")
+        return "\(who) 暂停了 · 计时已停"
+    }
+
+    /// 暂停并收起界面：告诉房里其他人我挂了，计时停住，人还能去看消息。
+    private func pauseAway() {
+        if game.inRoom { game.setPaused(true) }
+        dismiss()
     }
 
     private var navTitle: String {
@@ -659,12 +735,6 @@ struct GameRoomView: View {
 
                 joinCard
 
-                if let errors = game.errors {
-                    Text(errors)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color(hex: 0xFF5C5C))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
                 Spacer(minLength: 0)
             }
         }
@@ -781,7 +851,7 @@ struct GameRoomView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List(invitablePeers) { peer in
-                        let hasCode = (PeerCodeStore.code(for: peer.id)?.isEmpty == false)
+                        let hasCode = (store.code(for: peer.id) != nil)
                         HStack(spacing: 12) {
                             Text(String(peer.name.prefix(1)))
                                 .font(.system(size: 15, weight: .semibold))
@@ -833,7 +903,7 @@ struct GameRoomView: View {
     }
 
     private func sendInvite(to peer: Peer) {
-        guard let code = PeerCodeStore.code(for: peer.id), !code.isEmpty else { return }
+        guard let code = store.code(for: peer.id), !code.isEmpty else { return }
         let text = PartyInvite.make(code: game.code, address: game.hostAddress, from: store.deviceName)
         let ok = store.sendText(text, to: peer, code: code)
         showInvite = false
@@ -1358,11 +1428,6 @@ struct GameRoomView: View {
                 .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 14))
             }
 
-            if let errors = game.errors {
-                Text(errors)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color(hex: 0xFF5C5C))
-            }
         }
         .padding(.top, 8)
         .padding(.bottom, 12)
@@ -2471,6 +2536,7 @@ struct GameRoomView: View {
         let grid = (showingOwn ? b.own : b.target) ?? b.own
         return VStack(spacing: 8) {
             boardTopBar(b)
+            boardSeats(b)
             if let w = b.winner { boardBanner(b, winner: w) }
             if b.over, let mine = b.own, let foe = b.foe {
                 // 结算沿用棋盘：两边各摊一块，谁的飞机摆在哪一眼看清。
@@ -2507,6 +2573,47 @@ struct GameRoomView: View {
             boardAim = nil
         }
         .onChange(of: b.turn) { _, _ in boardAim = nil }
+    }
+
+    /// 棋盘类的人头：棋种不同也都有对手，暂停/掉线/轮到谁一眼能看出来。
+    private func boardSeats(_ b: BoardView) -> some View {
+        HStack(spacing: 16) {
+            // 棋类都是两人对局：只显示对面那个人，自己不用重复一遍。
+            ForEach(game.seats.filter { $0.seat != game.mySeat }) { s in
+                VStack(spacing: 3) {
+                    SeatBadge(
+                        dot: SeatDot(
+                            seat: s.seat,
+                            name: s.name,
+                            host: s.host,
+                            online: s.online,
+                            isAuto: s.auto,
+                            paused: s.paused || game.pausedSeats.contains(s.seat)
+                        ),
+                        isSelf: s.seat == game.mySeat,
+                        // 轮到谁就亮红圈，和卧底那边的「发言人」是同一套视觉。
+                        isSpeaking: !b.over && b.turn == s.seat,
+                        size: 34
+                    )
+                    Text(s.name)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1)
+                        .frame(maxWidth: 54)
+                    if s.paused || game.pausedSeats.contains(s.seat) {
+                        Text("离桌")
+                            .font(.system(size: 9))
+                            .foregroundStyle(Color(hex: 0xE8B34B))
+                    } else if !s.online {
+                        Text("离线")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.white.opacity(0.4))
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 6)
     }
 
     private func boardTopBar(_ b: BoardView) -> some View {
@@ -2720,11 +2827,12 @@ struct GameRoomView: View {
                       : (b.style == "cross" ? Color(hex: 0xE3CFA3).opacity(0.26)
                          : cellFill(tok, isShip: isShip)))
             if stone {
-                // 公共盘：按座位上色，黑先白后。
+                // 公共盘：黑先白后按座位定色，不能按「我/对手」——那样每端都把自己当黑棋。
+                let isBlack = owner == 0
                 Circle()
-                    .fill(owner == b.seat ? Color(hex: 0x0B0F14) : Color(hex: 0xFBF7EE))
+                    .fill(isBlack ? Color(hex: 0x0B0F14) : Color(hex: 0xFBF7EE))
                     .overlay(
-                        Circle().strokeBorder(owner == b.seat ? Color.white.opacity(0.65) : Color.black.opacity(0.45),
+                        Circle().strokeBorder(isBlack ? Color.white.opacity(0.65) : Color.black.opacity(0.45),
                                               lineWidth: 1.2)
                     )
                     .shadow(color: .black.opacity(0.35), radius: 1, y: 0.5)

@@ -94,6 +94,9 @@ struct TrustedPeer {
     addr: String,
     #[serde(default)]
     port: u16,
+    /// 配对时互存的口令，双方各留一份，之后发消息不用再问。
+    #[serde(default)]
+    code: String,
 }
 
 struct PeerRec {
@@ -134,6 +137,8 @@ struct Inner {
     bad_code: HashMap<IpAddr, (u32, Instant)>,
     running: bool,
     error: Option<String>,
+    /// 实际绑定的 UDP 发现端口（47200 被占时会往后挪）。
+    discovery_port: u16,
     discovery_socket: Option<UdpSocket>,
     /// 状态有任何变化时叫一声，壳子据此拉一次快照（替代 1 秒轮询）。
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -326,6 +331,7 @@ impl Service {
             bad_code: HashMap::new(),
             running: true,
             error: None,
+            discovery_port: 0,
             discovery_socket: None,
             on_change: None,
             game_port: 0,
@@ -418,7 +424,7 @@ impl Service {
     pub fn verify_peer(&self, peer_id: &str, code: &str, group: &str) -> anyhow::Result<bool> {
         let code = code.trim();
         anyhow::ensure!(code.chars().count() == 4, "请输入 4 位口令");
-        let (addr, from_id, from_name) = {
+        let (addr, from_id, from_name, from_port, from_plat, from_code) = {
             let g = self.inner.lock().unwrap();
             let p = g
                 .peers
@@ -428,6 +434,9 @@ impl Service {
                 SocketAddr::new(p.addr, p.port),
                 hex(&g.id),
                 g.name.clone(),
+                g.tcp_port,
+                g.platform.as_str().to_string(),
+                g.code.clone(),
             )
         };
 
@@ -455,6 +464,9 @@ impl Service {
                 code: code.to_string(),
                 from_id,
                 from_name,
+                from_port,
+                from_plat,
+                from_code,
             }),
         )?;
         match read_frame(&mut stream)? {
@@ -488,6 +500,7 @@ impl Service {
                 group: group.trim().to_string(),
                 addr: p.addr.to_string(),
                 port: p.discovery_port,
+                code: code.to_string(),
             })
         } else {
             None
@@ -497,6 +510,15 @@ impl Service {
             g.save_trusted();
         }
         Ok(true)
+    }
+
+    /// 配对时存下的对方口令；没有就是还没配对（或对方老版本没带过来）。
+    pub fn peer_code(&self, peer_id: &str) -> Option<String> {
+        let g = self.inner.lock().ok()?;
+        g.trusted
+            .get(peer_id)
+            .map(|p| p.code.clone())
+            .filter(|c| !c.is_empty())
     }
 
     /// 从「我的设备」移除；附近仍能发现它，重新添加需要再次输入口令。
@@ -557,7 +579,10 @@ impl Service {
                     }
                 }
             }
-            targets.push(([255, 255, 255, 255], DISCOVERY_PORT).into());
+            // 手工刷新时把端口区间整段扫一遍，对方挪过端口也能被找到。
+            for d in 0..=DISCOVERY_PORT_SPAN {
+                targets.push(([255, 255, 255, 255], DISCOVERY_PORT.saturating_add(d)).into());
+            }
             targets.push((MULTICAST_GROUP, DISCOVERY_PORT).into());
             (sock, pkt, targets)
         };
@@ -1180,24 +1205,41 @@ fn accept_loop(listener: TcpListener, inner: Arc<Mutex<Inner>>, stopped: Arc<Ato
 }
 
 fn start_discovery(inner: Arc<Mutex<Inner>>, stopped: Arc<AtomicBool>, port: u16) {
-    // 端口被占（多开一个实例、或旧进程还没退干净）时退到临时端口：
-    // 广播照样能发，对方的回复会回到这个临时端口，发现不会整个瘫掉。
-    let socket = match UdpSocket::bind(("0.0.0.0", port)) {
-        Ok(s) => s,
-        Err(e) => match UdpSocket::bind(("0.0.0.0", 0)) {
+    // 端口被占（同机跑第二个实例、旧进程没退干净、被别的程序占了）就顺延往后试，
+    // 找到一个能绑的为止；实在都不行再退到系统分配的临时端口。
+    // 真实端口会写进广播包（udp_port），其他设备按它更新，不会再出现「半聋」。
+    let mut socket = None;
+    let mut last_err = String::new();
+    let try_range: Vec<u16> = if port == 0 {
+        vec![0]
+    } else {
+        (0..=DISCOVERY_PORT_SPAN)
+            .map(|d| port.saturating_add(d))
+            .collect()
+    };
+    for p in try_range {
+        match UdpSocket::bind(("0.0.0.0", p)) {
             Ok(s) => {
                 let actual = s.local_addr().map(|a| a.port()).unwrap_or(0);
-                log::warn!("UDP 发现端口 {port} 不可用（{e}），改用临时端口 {actual}");
-                s
+                if p != port {
+                    log::warn!("UDP 发现端口 {port} 不可用（{last_err}），改用 {actual}");
+                }
+                socket = Some(s);
+                break;
             }
-            Err(e2) => {
-                let msg = format!("UDP 发现端口 {port} 不可用：{e2}");
-                log::warn!("{msg}");
-                inner.lock().unwrap().error = Some(msg);
-                return;
-            }
-        },
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    let Some(socket) = socket else {
+        let msg = format!("UDP 发现端口 {port} 不可用：{last_err}");
+        log::warn!("{msg}");
+        inner.lock().unwrap().error = Some(msg);
+        return;
     };
+    {
+        let actual = socket.local_addr().map(|a| a.port()).unwrap_or(0);
+        inner.lock().unwrap().discovery_port = actual;
+    }
     let _ = socket.set_broadcast(true);
     let _ = socket.join_multicast_v4(&MULTICAST_GROUP.into(), &[0, 0, 0, 0].into());
     let _ = socket.set_read_timeout(Some(Duration::from_millis(600)));
@@ -1251,7 +1293,12 @@ fn start_discovery(inner: Arc<Mutex<Inner>>, stopped: Arc<AtomicBool>, port: u16
                 )
             };
             let bytes = serde_json::to_vec(&pkt).unwrap_or_default();
-            let _ = socket.send_to(&bytes, target_broadcast);
+            // 按端口区间全扫一遍：别人 47200 被占挪到 47201 也能收到。
+            let base = target_broadcast.port();
+            for d in 0..=DISCOVERY_PORT_SPAN {
+                let to = SocketAddr::from(([255, 255, 255, 255], base.saturating_add(d)));
+                let _ = socket.send_to(&bytes, to);
+            }
             let _ = socket.send_to(&bytes, target_multi);
             for peer in peers {
                 let _ = socket.send_to(&bytes, peer);
@@ -1277,6 +1324,7 @@ fn discovery_packet(g: &Inner) -> DiscoveryPacket {
         name: g.name.clone(),
         plat: g.platform.as_str().to_string(),
         port: g.tcp_port,
+        udp_port: g.discovery_port,
         fp: hex(&g.id[..8]),
         caps: Caps::all().to_wire(),
         code: true,
@@ -1314,7 +1362,7 @@ fn process_discovery(inner: &Arc<Mutex<Inner>>, pkt: DiscoveryPacket, src: Socke
             platform: Platform::from_wire(&pkt.plat),
             addr: src.ip(),
             port: pkt.port,
-            discovery_port: src.port(),
+            discovery_port: if pkt.udp_port > 0 { pkt.udp_port } else { src.port() },
             caps: pkt.caps,
             last_seen: now,
             trusted: is_trusted,
@@ -1440,6 +1488,79 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
                 sha256_ok: true,
             }),
         );
+        // 对方加我，我也把对方加进来，并存下它的口令：配对是双向的。
+        let from_id = hello.from_id.trim().to_string();
+        let self_id = hex(&inner.lock().unwrap().id);
+        if !from_id.is_empty() && from_id != self_id {
+            let mut g = inner.lock().unwrap();
+            let plat = if hello.from_plat.is_empty() {
+                g.peers
+                    .get(&from_id)
+                    .map(|p| p.platform)
+                    .unwrap_or(Platform::Macos)
+            } else {
+                Platform::from_wire(&hello.from_plat)
+            };
+            let addr_ip = from_ip.unwrap_or_else(|| {
+                g.peers
+                    .get(&from_id)
+                    .map(|p| p.addr)
+                    .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into())
+            });
+            let tcp = if hello.from_port > 0 {
+                hello.from_port
+            } else {
+                g.peers.get(&from_id).map(|p| p.port).unwrap_or(0)
+            };
+            let name = if hello.from_name.trim().is_empty() {
+                from_id.clone()
+            } else {
+                hello.from_name.trim().to_string()
+            };
+            let rec = g.trusted.get(&from_id).cloned();
+            let group = rec
+                .as_ref()
+                .map(|r| r.group.clone())
+                .unwrap_or_else(|| "未分组".to_string());
+            // 单播口用对方广播里的端口；没有就走默认发现端口，等它下次广播再纠正。
+            let disc_port = g
+                .peers
+                .get(&from_id)
+                .map(|p| p.discovery_port)
+                .unwrap_or(DISCOVERY_PORT);
+            let game_port = g.peers.get(&from_id).map(|p| p.game_port).unwrap_or(0);
+            g.peers.insert(
+                from_id.clone(),
+                PeerRec {
+                    id: from_id.clone(),
+                    name: name.clone(),
+                    platform: plat,
+                    addr: addr_ip,
+                    port: tcp,
+                    discovery_port: disc_port,
+                    caps: Caps::all().to_wire(),
+                    last_seen: now_unix(),
+                    trusted: true,
+                    busy: false,
+                    game_port,
+                },
+            );
+            g.trusted.insert(
+                from_id.clone(),
+                TrustedPeer {
+                    id: from_id.clone(),
+                    name: name.clone(),
+                    platform: plat.as_str().to_string(),
+                    group,
+                    addr: addr_ip.to_string(),
+                    port: disc_port,
+                    code: hello.from_code.trim().to_string(),
+                },
+            );
+            g.save_trusted();
+            g.notify("added", "已添加设备", &name);
+            g.changed();
+        }
         return;
     }
 
@@ -1903,20 +2024,18 @@ fn send_text_worker(
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
+    let (from_id, from_name, from_port, from_plat, from_code) = hello_self(inner);
     write_frame(
         &mut stream,
         &Frame::Hello(Hello {
             envelope: env,
             want_offset: 0,
             code: code.to_string(),
-            from_id: {
-                let g = inner.lock().unwrap();
-                hex(&g.id)
-            },
-            from_name: {
-                let g = inner.lock().unwrap();
-                g.name.clone()
-            },
+            from_id,
+            from_name,
+            from_port,
+            from_plat,
+            from_code,
         }),
     )?;
 
@@ -1987,6 +2106,22 @@ fn send_text_worker(
     Ok(())
 }
 
+/// 一次取齐 Hello 里的本机字段。
+///
+/// 千万别在同一个表达式里连写多个 `inner.lock()`：临时 guard 会活到语句结束，
+/// 第二次 lock 在同一个线程上会自锁，整个服务从此卡死
+/// （外表现象：设备在对方列表里变离线、发送一直转圈、整个界面点不动）。
+fn hello_self(inner: &Arc<Mutex<Inner>>) -> (String, String, u16, String, String) {
+    let g = inner.lock().unwrap();
+    (
+        hex(&g.id),
+        g.name.clone(),
+        g.tcp_port,
+        g.platform.as_str().to_string(),
+        g.code.clone(),
+    )
+}
+
 fn send_worker(
     inner: &Arc<Mutex<Inner>>,
     job_id: &str,
@@ -2048,20 +2183,18 @@ fn send_worker(
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
+    let (from_id, from_name, from_port, from_plat, from_code) = hello_self(inner);
     write_frame(
         &mut stream,
         &Frame::Hello(Hello {
             envelope: env.clone(),
             want_offset: 0,
             code: code.to_string(),
-            from_id: {
-                let g = inner.lock().unwrap();
-                hex(&g.id)
-            },
-            from_name: {
-                let g = inner.lock().unwrap();
-                g.name.clone()
-            },
+            from_id,
+            from_name,
+            from_port,
+            from_plat,
+            from_code,
         }),
     )?;
 
@@ -2399,6 +2532,7 @@ mod tests {
             busy: false,
             reply: false,
             game_port: 47901,
+            udp_port: 47200,
         };
         process_discovery(
             &svc.inner,
@@ -2441,6 +2575,7 @@ mod tests {
             busy: true,
             reply: false,
             game_port: 0,
+            udp_port: 0,
         };
         let bytes = serde_json::to_vec(&pkt).unwrap();
         sock.send_to(&bytes, ("127.0.0.1", port)).unwrap();
@@ -2488,6 +2623,19 @@ mod tests {
         assert_eq!(peer.group, "同事");
         let saved = fs::read_to_string(base.join("b/state/trusted_peers.json")).unwrap();
         assert!(saved.contains(&peer_id));
+        assert_eq!(b.peer_code(&peer_id).as_deref(), Some(a.code().as_str()),
+            "发起方要把对方口令存下来");
+
+        // 反向：被加的一方也要自动把发起方加进来，并拿到它的口令。
+        let back = a.snapshot();
+        let added = back
+            .peers
+            .iter()
+            .find(|p| p.id == b.id())
+            .expect("A 应该自动看到 B");
+        assert!(added.trusted, "A 侧要直接把 B 标记为已添加");
+        assert_eq!(a.peer_code(&b.id()).as_deref(), Some(b.code().as_str()),
+            "A 也要存下 B 的口令，之后能直接发消息");
 
         let c = Service::start(Config {
             name: "C".into(),
