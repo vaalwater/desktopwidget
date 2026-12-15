@@ -610,6 +610,7 @@ dependencies = [
  "da-audio",
  "da-env",
  "da-game",
+ "da-net",
  "da-types",
  "da-world",
  "log",

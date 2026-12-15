@@ -17,6 +17,7 @@ use da_types::{
 use sha2::{Digest, Sha256};
 
 use crate::protocol::*;
+use crate::transport::{Connector, Stream};
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -54,6 +55,8 @@ pub struct Config {
     pub name: String,
     pub receive_dir: PathBuf,
     pub state_dir: PathBuf,
+    /// 壳传入的设备 id（由本机身份公钥派生）。None 时回落到 `device.json` 或随机生成。
+    pub id: Option<[u8; 16]>,
     /// 0 = 关闭 UDP 发现（测试用），仍可收 TCP。
     pub discovery_port: u16,
 }
@@ -64,6 +67,7 @@ impl Config {
             name: default_device_name(),
             receive_dir,
             state_dir,
+            id: None,
             discovery_port: DISCOVERY_PORT,
         }
     }
@@ -144,6 +148,8 @@ struct Inner {
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     /// 本机聚会端口，随广播发出去，省得客人猜 47901。
     game_port: u16,
+    /// 无路由器直连：壳子注入的「按 peer 开一条连接」的工厂；None 时只走 TCP。
+    connector: Option<Arc<dyn Connector>>,
 }
 
 impl Inner {
@@ -282,7 +288,17 @@ impl Service {
     pub fn start(cfg: Config) -> anyhow::Result<Service> {
         fs::create_dir_all(&cfg.receive_dir)?;
         fs::create_dir_all(&cfg.state_dir)?;
-        let id = load_or_create_id(&cfg.state_dir);
+        // 壳传了派生自身份公钥的 id 就用它，并写回 device.json 保持两处一致。
+        let id = match cfg.id {
+            Some(id) => {
+                let _ = fs::write(
+                    cfg.state_dir.join("device.json"),
+                    serde_json::json!({ "id": hex(&id) }).to_string(),
+                );
+                id
+            }
+            None => load_or_create_id(&cfg.state_dir),
+        };
         let code = load_or_create_code(&cfg.state_dir);
         let trusted = load_trusted(&cfg.state_dir);
         let retention_days = load_retention(&cfg.state_dir);
@@ -335,6 +351,7 @@ impl Service {
             discovery_socket: None,
             on_change: None,
             game_port: 0,
+            connector: None,
         }));
         {
             // 记住过地址的信任设备先塞进 peers：即使广播被拦，下面的单播也能问到「你在不在」。
@@ -453,9 +470,7 @@ impl Service {
             duration_ms: None,
             thumb: None,
         };
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4))?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut stream = dial(&self.inner, peer_id, addr, Duration::from_secs(4), Duration::from_secs(5))?;
         write_frame(
             &mut stream,
             &Frame::Hello(Hello {
@@ -557,6 +572,72 @@ impl Service {
         g.changed();
     }
 
+    /// 壳子注入直连通道工厂：发给某台设备时先问它要一条连接，拿不到再回落 TCP。
+    pub fn set_connector(&self, connector: Arc<dyn Connector>) {
+        self.inner.lock().unwrap().connector = Some(connector);
+    }
+
+    /// 直连（AWDL / MultipeerConnectivity）扫到的设备：先建一条记录，
+    /// 它才能出现在列表里、被选中发送。端口留 0，数据走 connector，不占 TCP。
+    pub fn register_direct_peer(&self, id: &str, name: &str, platform: Platform) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let name = if name.trim().is_empty() { id.to_string() } else { name.trim().to_string() };
+        let mut g = self.inner.lock().unwrap();
+        let now = now_unix();
+        let was_away = g
+            .peers
+            .get(id)
+            .map(|p| p.last_seen == 0 || now - p.last_seen > OFFLINE_AFTER_SECS)
+            .unwrap_or(true);
+        if let Some(p) = g.peers.get_mut(id) {
+            p.last_seen = now;
+            p.name = name;
+            p.platform = platform;
+            let caps = Caps::all().to_wire();
+            if !p.caps.contains(&"direct".to_string()) {
+                p.caps = caps;
+            }
+        } else {
+            let mut caps = Caps::all().to_wire();
+            caps.push("direct".into());
+            g.peers.insert(
+                id.to_string(),
+                PeerRec {
+                    id: id.to_string(),
+                    name,
+                    platform,
+                    addr: std::net::Ipv4Addr::UNSPECIFIED.into(),
+                    port: 0,
+                    discovery_port: 0,
+                    caps,
+                    last_seen: now,
+                    trusted: false,
+                    busy: false,
+                    game_port: 0,
+                },
+            );
+        }
+        g.dirty = true;
+        g.changed();
+        drop(g);
+        // 直连设备重新出现也要补发：断网期间排队的消息靠这里发出去。
+        if was_away {
+            flush_waiting(&self.inner, id);
+        }
+    }
+
+    /// 壳子注入一条自己实现的连接（AWDL / MultipeerConnectivity）。
+    ///
+    /// 握手、口令校验、分块、ACK 都与 TCP 那条路径完全一致，只是底层不是 socket；
+    /// 谁进来的谁负责阻塞读，所以这里单开一条线程。
+    pub fn serve_stream(&self, stream: Box<dyn Stream>) {
+        let inner = self.inner.clone();
+        thread::spawn(move || handle_conn(stream, inner));
+    }
+
     /// 立即广播一次，用于 App 回到前台时刷新在线状态。
     pub fn announce(&self) {
         let (sock, pkt, targets) = {
@@ -640,7 +721,12 @@ impl Service {
                     },
                     trusted: g.trusted.contains_key(&p.id),
                     last_seen: p.last_seen,
-                    address: Some(format!("{}:{}", p.addr, p.port)),
+                    // 直连设备没有 IP:端口，别在界面上编一个出来。
+                    address: if p.port == 0 && p.discovery_port == 0 {
+                        None
+                    } else {
+                        Some(format!("{}:{}", p.addr, p.port))
+                    },
                     caps: p.caps.clone(),
                     game_port: p.game_port,
                     group: g
@@ -648,6 +734,7 @@ impl Service {
                         .get(&p.id)
                         .map(|t| t.group.clone())
                         .unwrap_or_default(),
+                    code: g.trusted.get(&p.id).map(|t| t.code.clone()),
                 }
             })
             .collect();
@@ -666,6 +753,7 @@ impl Service {
                 caps: Caps::all().to_wire(),
                 group: t.group.clone(),
                 game_port: 0,
+                code: Some(t.code.clone()),
             });
         }
         // 外部文件（微信 / 文件 App 打开）归到「助手」这一档会话里。
@@ -681,6 +769,7 @@ impl Service {
                 caps: Vec::new(),
                 group: "本机".into(),
                 game_port: 0,
+                code: None,
             });
         }
         peers.sort_by(|a, b| {
@@ -764,6 +853,7 @@ impl Service {
                 text: None,
                 created_at: now_unix(),
                 updated_at: now_unix(),
+                envelope_id: None,
                 favorite: false,
             auto_sent: false,
             });
@@ -837,6 +927,7 @@ impl Service {
             text: None,
             created_at: now_unix(),
             updated_at: now_unix(),
+            envelope_id: None,
             favorite: false,
         auto_sent: false,
         });
@@ -902,6 +993,7 @@ impl Service {
                 text: Some(text.clone()),
                 created_at: now_unix(),
                 updated_at: now_unix(),
+                envelope_id: None,
                 favorite: false,
             auto_sent: false,
             });
@@ -1191,7 +1283,7 @@ fn accept_loop(listener: TcpListener, inner: Arc<Mutex<Inner>>, stopped: Arc<Ato
                 let _ = stream.set_nonblocking(false);
                 log::debug!("da-net accept from {addr}");
                 let inner = inner.clone();
-                thread::spawn(move || handle_conn(stream, inner));
+                thread::spawn(move || handle_conn(Box::new(stream), inner));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(80));
@@ -1396,10 +1488,41 @@ fn process_discovery(inner: &Arc<Mutex<Inner>>, pkt: DiscoveryPacket, src: Socke
     }
 }
 
-fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let from_ip = stream.peer_addr().map(|a| a.ip()).ok();
+/// 发给某个设备时先问壳子：有没有直连通道。没有（或开失败）再走 TCP。
+fn dial(
+    inner: &Arc<Mutex<Inner>>,
+    peer_id: &str,
+    addr: SocketAddr,
+    connect: Duration,
+    io_timeout: Duration,
+) -> anyhow::Result<Box<dyn Stream>> {
+    let connector = { inner.lock().unwrap().connector.clone() };
+    if let Some(c) = connector {
+        match c.open(peer_id) {
+            Ok(s) => return Ok(s),
+            Err(e) => eprintln!("da-net: 直连通道不可用 ({peer_id}): {e}，回退 TCP {}", addr),
+        }
+    }
+    match open_stream(addr, connect, io_timeout) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            eprintln!("da-net: TCP 连接 {addr} 也失败: {e}");
+            Err(e)
+        }
+    }
+}
+
+/// 建一条出站连接。默认走 TCP；接 MC 时按目标通道换实现，上层不用改。
+fn open_stream(addr: SocketAddr, connect: Duration, io_timeout: Duration) -> anyhow::Result<Box<dyn Stream>> {
+    let s = TcpStream::connect_timeout(&addr, connect)?;
+    let mut s = s;
+    s.set_timeouts(io_timeout, io_timeout)?;
+    Ok(Box::new(s))
+}
+
+fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
+    let _ = stream.set_timeouts(Duration::from_secs(30), Duration::from_secs(30));
+    let from_ip = stream.peer_ip();
 
     let hello = match read_frame(&mut stream) {
         Ok(Frame::Hello(h)) => h,
@@ -1570,7 +1693,17 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
         let peer_id = hello.from_id.clone();
         let peer_name = hello.from_name.clone();
         let text = env.text.clone().unwrap_or_default();
-        {
+        // 同 id 且已经收完的就是对面重发：直接确认，别再插一条。
+        // 以前是「删掉旧的、重新来一遍」，重发会让消息重复出现并跳回列表最下面。
+        let duplicate = {
+            let g = inner.lock().unwrap();
+            g.jobs.iter().any(|j| {
+                j.id == job_id
+                    && j.direction == TransferDirection::Receive
+                    && j.state == TransferState::Received
+            })
+        };
+        if !duplicate {
             let mut g = inner.lock().unwrap();
             g.jobs.retain(|j| j.id != job_id);
             g.jobs.push(TransferJob {
@@ -1592,8 +1725,9 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
                 text: Some(text.clone()),
                 created_at: now_unix(),
                 updated_at: now_unix(),
+                envelope_id: None,
                 favorite: false,
-            auto_sent: false,
+                auto_sent: false,
             });
             g.dirty = true;
         }
@@ -1621,25 +1755,23 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
             }
         }
         let mut g = inner.lock().unwrap();
-        if let Some(j) = g.job_mut(&job_id) {
-            j.state = if saw_bye {
-                TransferState::Received
-            } else {
-                TransferState::Failed
-            };
-            j.error = if saw_bye {
-                None
-            } else {
-                Some("传输中断".into())
-            };
-            j.updated_at = now_unix();
+        if duplicate {
+            // 重发：消息早就在列表里了，只回 Bye 让对面收尾。
+        } else {
+            if let Some(j) = g.job_mut(&job_id) {
+                // 正文在 Hello 里就已经整包收到了，Bye 只是发送端的收尾确认。
+                j.state = TransferState::Received;
+                j.error = None;
+                j.updated_at = now_unix();
+            }
+            let preview: String = text.chars().take(40).collect();
+            // 状态已经是 Received，提醒就跟状态保持一致：没等到 Bye 也只是收尾丢了，别再报失败。
+            g.notify(
+                "received",
+                "收到消息",
+                &format!("{preview} · 来自 {peer_name}"),
+            );
         }
-        let preview: String = text.chars().take(40).collect();
-        g.notify(
-            if saw_bye { "received" } else { "receive_failed" },
-            if saw_bye { "收到消息" } else { "消息接收失败" },
-            &format!("{preview} · 来自 {peer_name}"),
-        );
         drop(g);
         let _ = write_frame(
             &mut stream,
@@ -1725,6 +1857,7 @@ fn handle_conn(mut stream: TcpStream, inner: Arc<Mutex<Inner>>) {
             text: None,
             created_at: now_unix(),
             updated_at: now_unix(),
+            envelope_id: None,
             favorite: false,
         auto_sent: false,
         });
@@ -1871,6 +2004,22 @@ enum SendPayload {
 
 /// 跑一个发送 worker，并把失败统一收口：
 /// 排队补发时如果对端又掉了（还没真正连上），退回「等待」，等下次上线再试。
+/// 这条任务的信封 id：第一次发时生成并存进任务，之后重发沿用同一个。
+/// 对面收到重复 id 会覆盖旧记录而不是再存一条，断线重试就不会出现两条一样的话。
+fn stable_env_id(inner: &Arc<Mutex<Inner>>, job_id: &str) -> [u8; 16] {
+    let mut g = inner.lock().unwrap();
+    if let Some(j) = g.job_mut(job_id) {
+        if let Some(id) = j.envelope_id.as_deref().and_then(unhex16) {
+            return id;
+        }
+        let id = random_id();
+        j.envelope_id = Some(hex(&id));
+        g.dirty = true;
+        return id;
+    }
+    random_id()
+}
+
 fn run_send_worker(
     inner: &Arc<Mutex<Inner>>,
     job_id: &str,
@@ -1880,6 +2029,11 @@ fn run_send_worker(
     queued: bool,
 ) {
     let is_text = matches!(payload, SendPayload::Text { .. });
+    // 失败时要把它重新排进待发，所以先留一份口令。
+    let payload_code = match &payload {
+        SendPayload::File { code, .. } => code.clone(),
+        SendPayload::Text { code, .. } => code.clone(),
+    };
     let result = match &payload {
         SendPayload::File { path, code } => {
             send_worker(inner, job_id, peer_id, path, code, note, queued)
@@ -1895,22 +2049,41 @@ fn run_send_worker(
         return;
     }
     let msg = friendly_error(&e);
+    // 连着断网时对方还显示在线，消息会直接失败丢掉。这种情况把设备判成离线、
+    // 消息退回「等待对方上线」，等它重新出现由 flush_waiting 补发。
+    // 除了「口令不对」这种确定性错误，其余发送失败都当传输问题处理：
+    // 断网、链路在但对方其实收不到、通道被关掉，全都不该让消息直接判死。
+    let chain = format!("{e:#}");
+    let is_auth_error = chain.contains("口令") || chain.contains("验证");
+    let looks_like_connect_failure = !is_auth_error;
+    if looks_like_connect_failure {
+        if let Some(p) = g.peers.get_mut(peer_id) {
+            p.last_seen = 0;
+        }
+        if let Some(j) = g.job_mut(job_id) {
+            if !j.state.is_finished() {
+                j.state = TransferState::WaitingConnection;
+                j.error = Some("等待对方上线".into());
+                j.queued_code = Some(payload_code);
+                j.updated_at = now_unix();
+            }
+        }
+        g.dirty = true;
+        g.changed();
+        return;
+    }
     if queued {
-        let offline = g
-            .peers
-            .get(peer_id)
-            .map(|p| now_unix() - p.last_seen > OFFLINE_AFTER_SECS)
-            .unwrap_or(true);
-        if offline {
-            if let Some(j) = g.job_mut(job_id) {
+        // 补发也失败：继续等，不做失败终态。等对方下次出现（广播/链路就绪）会再排一次。
+        if let Some(j) = g.job_mut(job_id) {
+            if !j.state.is_finished() {
                 j.state = TransferState::WaitingConnection;
                 j.error = Some("等待对方上线".into());
                 j.updated_at = now_unix();
             }
-            g.dirty = true;
-            g.changed();
-            return;
         }
+        g.dirty = true;
+        g.changed();
+        return;
     }
     let name = g
         .job_mut(job_id)
@@ -2008,7 +2181,7 @@ fn send_text_worker(
 
     let env = Envelope {
         v: da_types::PROTO_VERSION,
-        id: random_id(),
+        id: stable_env_id(inner, job_id),
         kind: PayloadKind::Text,
         note: None,
         name: None,
@@ -2020,9 +2193,7 @@ fn send_text_worker(
         thumb: None,
     };
 
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(6))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut stream = dial(inner, peer_id, addr, Duration::from_secs(6), Duration::from_secs(30))?;
 
     let (from_id, from_name, from_port, from_plat, from_code) = hello_self(inner);
     write_frame(
@@ -2167,7 +2338,7 @@ fn send_worker(
 
     let env = Envelope {
         v: da_types::PROTO_VERSION,
-        id: random_id(),
+        id: stable_env_id(inner, job_id),
         kind: PayloadKind::File,
         note,
         name: Some(name.clone()),
@@ -2179,9 +2350,7 @@ fn send_worker(
         thumb: None,
     };
 
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(6))?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut stream = dial(inner, peer_id, addr, Duration::from_secs(6), Duration::from_secs(30))?;
 
     let (from_id, from_name, from_port, from_plat, from_code) = hello_self(inner);
     write_frame(
@@ -2364,6 +2533,42 @@ mod tests {
 
     /// 外部文件入库：复制进接收目录、变成一条已收到消息、同名不覆盖。
     #[test]
+    fn injected_device_id_wins_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "da-net-injected-id-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let want = [0x5au8; 16];
+        let svc = Service::start(Config {
+            name: "self".into(),
+            receive_dir: dir.join("recv"),
+            state_dir: dir.join("state"),
+            id: Some(want),
+            discovery_port: 0,
+        })
+        .unwrap();
+        // 注入的 id 直接生效
+        assert_eq!(svc.id(), hex(&want));
+        // 并写回 device.json，别让两处不一致
+        let raw = fs::read_to_string(dir.join("state").join("device.json")).unwrap();
+        assert!(raw.contains(&hex(&want)), "device.json 没同步: {raw}");
+        drop(svc);
+
+        // 再起一次且不注入：应沿用上一次落盘的 id
+        let svc2 = Service::start(Config {
+            name: "self".into(),
+            receive_dir: dir.join("recv"),
+            state_dir: dir.join("state"),
+            id: None,
+            discovery_port: 0,
+        })
+        .unwrap();
+        assert_eq!(svc2.id(), hex(&want));
+    }
+
+    #[test]
     fn ingest_external_file_creates_received_job() {
         let svc = tmp_service("ingest");
         let src_dir = std::env::temp_dir().join(format!("da-ingest-src-{}", now_unix()));
@@ -2399,6 +2604,7 @@ mod tests {
             name: "self".into(),
             receive_dir: dir.join("recv"),
             state_dir: dir.join("state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap()
@@ -2426,6 +2632,7 @@ mod tests {
             text: None,
             created_at: ts,
             updated_at: ts,
+            envelope_id: None,
             favorite: false,
         auto_sent: false,
         });
@@ -2496,6 +2703,7 @@ mod tests {
             name: "self".into(),
             receive_dir: dir.join("recv"),
             state_dir: dir.join("state"),
+            id: None,
             discovery_port: 0,
         };
         {
@@ -2517,6 +2725,7 @@ mod tests {
             name: "self".into(),
             receive_dir: dir.join("recv"),
             state_dir: dir.join("state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap();
@@ -2559,6 +2768,7 @@ mod tests {
             name: "self".into(),
             receive_dir: dir.join("recv"),
             state_dir: dir.join("state"),
+            id: None,
             discovery_port: port,
         })
         .unwrap();
@@ -2602,6 +2812,7 @@ mod tests {
             name: "A".into(),
             receive_dir: base.join("a/recv"),
             state_dir: base.join("a/state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap();
@@ -2609,6 +2820,7 @@ mod tests {
             name: "B".into(),
             receive_dir: base.join("b/recv"),
             state_dir: base.join("b/state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap();
@@ -2641,6 +2853,7 @@ mod tests {
             name: "C".into(),
             receive_dir: base.join("c/recv"),
             state_dir: base.join("c/state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap();

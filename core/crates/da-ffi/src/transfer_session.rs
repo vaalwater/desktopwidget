@@ -105,6 +105,22 @@ pub extern "C" fn da_transfer_session_set_event_callback(
     0
 }
 
+/// 设置设备 id（由本机身份公钥派生，32 位十六进制）。须在 `da_transfer_session_start` 之前调用。
+/// 0 成功，-1 参数或格式错。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_set_device_id(
+    session: *mut DaTransferSession,
+    id: *const c_char,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(id) = (unsafe { str_arg(id) }) else {
+        return -1;
+    };
+    session.core.set_transfer_device_id(id)
+}
+
 /// 幂等启动 UDP 发现 + TCP 接收。0 成功，-1 失败。
 #[no_mangle]
 pub extern "C" fn da_transfer_session_start(session: *mut DaTransferSession) -> i32 {
@@ -451,6 +467,99 @@ pub extern "C" fn da_transfer_session_set_receive_dir(
             -2
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 无路由器直连（AWDL / MultipeerConnectivity）的通道注入
+// ---------------------------------------------------------------------------
+
+pub use crate::direct::{
+    DaDirectCloseFn, DaDirectFreeFn, DaDirectOpenFn, DaDirectReadFn, DaDirectWriteFn,
+};
+
+/// 本机设备 id（hex）。广播里带出去，对端据此上报「这台设备是谁」。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_self_id(
+    session: *mut DaTransferSession,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    if session.is_null() {
+        return -1;
+    }
+    let session = unsafe { &*session };
+    let Some(service) = session.core.transfer() else {
+        return -1;
+    };
+    write_c_string(&service.id(), out, cap)
+}
+
+/// 注入一条入站直连通道（对方经 AWDL 连到我）。0 成功，-1 参数错。
+#[no_mangle]
+pub extern "C" fn da_transfer_serve_direct(
+    session: *mut DaTransferSession,
+    stream: *mut c_void,
+    read_fn: DaDirectReadFn,
+    write_fn: DaDirectWriteFn,
+    close_fn: DaDirectCloseFn,
+    free_fn: DaDirectFreeFn,
+) -> i32 {
+    if session.is_null() || stream.is_null() {
+        return -1;
+    }
+    let session = unsafe { &*session };
+    let Some(service) = session.core.transfer() else {
+        return -1;
+    };
+    crate::direct::serve(service, stream, read_fn, write_fn, close_fn, free_fn);
+    0
+}
+
+/// 注入出站工厂：要发给某台设备时先经 AWDL 开通道，失败自动回落 TCP。
+#[no_mangle]
+pub extern "C" fn da_transfer_set_direct_connector(
+    session: *mut DaTransferSession,
+    ctx: *mut c_void,
+    open_fn: DaDirectOpenFn,
+    read_fn: DaDirectReadFn,
+    write_fn: DaDirectWriteFn,
+    close_fn: DaDirectCloseFn,
+    free_fn: DaDirectFreeFn,
+) -> i32 {
+    if session.is_null() {
+        return -1;
+    }
+    let session = unsafe { &*session };
+    let Some(service) = session.core.transfer() else {
+        return -1;
+    };
+    crate::direct::connect_via(service, ctx, open_fn, read_fn, write_fn, close_fn, free_fn);
+    0
+}
+
+/// 直连扫到的设备先登记一下，它才会出现在列表里。
+#[no_mangle]
+pub extern "C" fn da_transfer_register_direct_peer(
+    session: *mut DaTransferSession,
+    id: *const c_char,
+    name: *const c_char,
+    platform: *const c_char,
+) -> i32 {
+    if session.is_null() {
+        return -1;
+    }
+    let (Some(id), Some(name)) = (unsafe { str_arg(id) }, unsafe { str_arg(name) }) else {
+        return -1;
+    };
+    let plat = unsafe { str_arg(platform) }
+        .map(da_types::Platform::from_wire)
+        .unwrap_or(da_types::Platform::Ios);
+    let session = unsafe { &*session };
+    let Some(service) = session.core.transfer() else {
+        return -1;
+    };
+    service.register_direct_peer(id, name, plat);
+    0
 }
 
 #[cfg(test)]

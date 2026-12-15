@@ -1985,6 +1985,136 @@ pub extern "C" fn da_transfer_set_retention(shell: *mut DaShell, days: u32) -> i
     0
 }
 
+unsafe fn str_arg<'a>(p: *const c_char) -> Option<&'a str> {
+    if p.is_null() {
+        return None;
+    }
+    std::ffi::CStr::from_ptr(p).to_str().ok()
+}
+
+/// 设置设备 id（由本机身份公钥派生，32 位十六进制）。须在传输服务启动前调用。
+/// 0 成功，-1 参数或格式错。
+#[no_mangle]
+pub extern "C" fn da_shell_set_device_id(shell: *mut DaShell, id: *const c_char) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(id) = (unsafe { str_arg(id) }) else {
+        return -1;
+    };
+    shell.core.set_transfer_device_id(id)
+}
+
+/// 本机设备 id（hex）。
+#[no_mangle]
+pub extern "C" fn da_shell_self_id(shell: *mut DaShell, out: *mut c_char, cap: usize) -> i32 {
+    if shell.is_null() {
+        return -1;
+    }
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(service) = shell.core.transfer() else {
+        return -1;
+    };
+    let id = service.id();
+    let bytes = id.as_bytes();
+    if out.is_null() || cap < bytes.len() + 1 {
+        return -1;
+    }
+    unsafe {
+        for (i, b) in bytes.iter().enumerate() {
+            *out.add(i) = *b as c_char;
+        }
+        *out.add(bytes.len()) = 0;
+    }
+    0
+}
+
+/// 注入一条入站直连通道（AWDL / MultipeerConnectivity）。0 成功，-1 参数错。
+#[no_mangle]
+pub extern "C" fn da_shell_serve_direct(
+    shell: *mut DaShell,
+    stream: *mut c_void,
+    read_fn: crate::direct::DaDirectReadFn,
+    write_fn: crate::direct::DaDirectWriteFn,
+    close_fn: crate::direct::DaDirectCloseFn,
+    free_fn: crate::direct::DaDirectFreeFn,
+) -> i32 {
+    if shell.is_null() || stream.is_null() {
+        return -1;
+    }
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(service) = shell.core.transfer() else {
+        return -1;
+    };
+    crate::direct::serve(service, stream, read_fn, write_fn, close_fn, free_fn);
+    0
+}
+
+/// 装上出站工厂：发给某台设备时先经直连开通道，失败自动回落 TCP。
+#[no_mangle]
+pub extern "C" fn da_shell_set_direct_connector(
+    shell: *mut DaShell,
+    ctx: *mut c_void,
+    open_fn: crate::direct::DaDirectOpenFn,
+    read_fn: crate::direct::DaDirectReadFn,
+    write_fn: crate::direct::DaDirectWriteFn,
+    close_fn: crate::direct::DaDirectCloseFn,
+    free_fn: crate::direct::DaDirectFreeFn,
+) -> i32 {
+    if shell.is_null() {
+        return -1;
+    }
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(service) = shell.core.transfer() else {
+        return -1;
+    };
+    crate::direct::connect_via(service, ctx, open_fn, read_fn, write_fn, close_fn, free_fn);
+    0
+}
+
+/// 直连扫到的设备先登记，它才会出现在设备列表里。
+#[no_mangle]
+pub extern "C" fn da_shell_register_direct_peer(
+    shell: *mut DaShell,
+    id: *const c_char,
+    name: *const c_char,
+    platform: *const c_char,
+) -> i32 {
+    if shell.is_null() {
+        return -1;
+    }
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let str_of = |p: *const c_char| -> Option<String> {
+        if p.is_null() {
+            None
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(p) }
+                .to_str()
+                .ok()
+                .map(|s| s.to_string())
+        }
+    };
+    let (Some(id), Some(name)) = (str_of(id), str_of(name)) else {
+        return -1;
+    };
+    let plat = str_of(platform)
+        .map(|p| da_types::Platform::from_wire(&p))
+        .unwrap_or(da_types::Platform::Macos);
+    let Some(service) = shell.core.transfer() else {
+        return -1;
+    };
+    service.register_direct_peer(&id, &name, plat);
+    0
+}
+
 /// 清理 N 天前的消息，返回删掉的消息条数；-1 表示 shell 无效。
 /// 物理删掉的文件数通过 out 指针回传（可为空）。
 #[no_mangle]

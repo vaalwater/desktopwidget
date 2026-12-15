@@ -282,6 +282,10 @@ pub struct TransferJob {
     pub text: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// 这条任务的信封 id（16 字节 hex）。重发沿用同一个 id，对方按 id 覆盖而不是再存一条，
+    /// 断线重试就不会在对面出现两条一样的话。
+    #[serde(default)]
+    pub envelope_id: Option<String>,
     /// 用户收藏：收藏的消息不会被保留期清理掉，收藏的文件也不会被物理删除。
     #[serde(default)]
     pub favorite: bool,
@@ -307,6 +311,10 @@ pub struct PeerView {
     /// 对端聚会（房间）端口；0 = 对端没开聚会，不要拿它去连。
     #[serde(default)]
     pub game_port: u16,
+    /// 已配对设备在配对时互存下来的对端口令；未配对为空。
+    /// 壳子据此直接发消息，不该再弹「请输入口令」。
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

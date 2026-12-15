@@ -297,6 +297,58 @@ int32_t da_transfer_session_set_retention(DaTransferSession *session, uint32_t d
 int32_t da_transfer_session_prune(DaTransferSession *session, uint32_t days, uint32_t *removed_files);
 int32_t da_transfer_session_set_receive_dir(DaTransferSession *session, const char *path);
 
+// ---- 本机设备 id（直连广播里带出去，用于认人） ----
+/// 设置设备 id（身份公钥派生，32 位十六进制），须在 start 之前。0 成功。
+int32_t da_transfer_session_set_device_id(DaTransferSession *session, const char *id);
+
+int32_t da_transfer_session_self_id(DaTransferSession *session, char *out, size_t cap);
+/// 设置设备 id（身份公钥派生，32 位十六进制），须在传输启动之前。0 成功。
+int32_t da_shell_set_device_id(DaShell *shell, const char *id);
+
+int32_t da_shell_self_id(DaShell *shell, char *out, size_t cap);
+
+// ---- 无路由器直连（AWDL / MultipeerConnectivity） ----
+// 通道由壳子实现：Rust 不碰 MCSession，只按字节读写，握手与分块复用原协议。
+// 读回调：>0 字节数，0 对端关闭，-1 暂无数据（超时），-2 出错。
+typedef int32_t (*da_direct_read_fn)(void *stream, uint8_t *buf, int32_t cap);
+// 写回调：>=0 实际写入字节数，<0 出错。
+typedef int32_t (*da_direct_write_fn)(void *stream, const uint8_t *buf, int32_t len);
+typedef void (*da_direct_close_fn)(void *stream);
+// 释放通道对象（Swift 侧 Unmanaged 的 release）。
+typedef void (*da_direct_free_fn)(void *stream);
+// 按 peer 开一条新通道：返回通道句柄，打不开返回 NULL。
+typedef void *(*da_direct_open_fn)(void *ctx, const char *peer_id);
+
+/// 注入一条入站直连通道（对方经 AWDL 连到我）。0 成功，-1 参数错。
+int32_t da_transfer_serve_direct(DaTransferSession *session, void *stream,
+                                 da_direct_read_fn read_fn, da_direct_write_fn write_fn,
+                                 da_direct_close_fn close_fn, da_direct_free_fn free_fn);
+
+/// 注入出站工厂：发给某台设备时先经 AWDL 开通道，失败自动回落 TCP。
+int32_t da_transfer_set_direct_connector(DaTransferSession *session, void *ctx,
+                                         da_direct_open_fn open_fn,
+                                         da_direct_read_fn read_fn,
+                                         da_direct_write_fn write_fn,
+                                         da_direct_close_fn close_fn,
+                                         da_direct_free_fn free_fn);
+
+/// 直连扫到的设备先登记，它才会出现在设备列表里。0 成功，-1 参数错。
+int32_t da_transfer_register_direct_peer(DaTransferSession *session, const char *id,
+                                         const char *name, const char *platform);
+
+// macOS 壳的同名接口（DaShell）。
+int32_t da_shell_serve_direct(DaShell *shell, void *stream,
+                              da_direct_read_fn read_fn, da_direct_write_fn write_fn,
+                              da_direct_close_fn close_fn, da_direct_free_fn free_fn);
+int32_t da_shell_set_direct_connector(DaShell *shell, void *ctx,
+                                      da_direct_open_fn open_fn,
+                                      da_direct_read_fn read_fn,
+                                      da_direct_write_fn write_fn,
+                                      da_direct_close_fn close_fn,
+                                      da_direct_free_fn free_fn);
+int32_t da_shell_register_direct_peer(DaShell *shell, const char *id,
+                                      const char *name, const char *platform);
+
 
 /* ---- 玩法配置下发（ABI v20）----
  * 下载由壳子负责（iOS URLSession），这里只判断"能不能信、能不能用"。

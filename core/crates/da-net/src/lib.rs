@@ -5,9 +5,12 @@
 
 mod protocol;
 mod service;
+mod transport;
+
+pub use transport::{pipe, Connector, PipeEnd, Stream};
 
 pub use protocol::{
-    random_code, random_id, Ack, Accept, Bye, DiscoveryPacket, ErrorFrame, Frame, Hello,
+    hex, random_code, random_id, unhex16, Ack, Accept, Bye, DiscoveryPacket, ErrorFrame, Frame, Hello,
     CHUNK_BYTES, DISCOVERY_PORT, FRAME_ACK, FRAME_BYE, FRAME_CHUNK, FRAME_ERROR, FRAME_HELLO,
     FRAME_ACCEPT, HEARTBEAT_SECS, MAX_BODY_BYTES, MULTICAST_GROUP, OFFLINE_AFTER_SECS,
     WINDOW_CHUNKS,
@@ -54,6 +57,7 @@ mod tests {
             name: "A".into(),
             receive_dir: ta.path().join("recv"),
             state_dir: ta.path().join("state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap();
@@ -61,6 +65,7 @@ mod tests {
             name: "B".into(),
             receive_dir: tb.path().join("recv"),
             state_dir: tb.path().join("state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap();
@@ -110,6 +115,81 @@ mod tests {
         let _ = std::io::stdout().flush();
     }
 
+
+    /// 没有网卡也要能发：两端用进程内管道代替 TCP，走的是同一套握手与帧协议。
+    /// 这就是 C0 的数据面——以后把管道换成 MCSession 的通道即可。
+    #[test]
+    fn direct_channel_text_roundtrip() {
+        struct PipeConnector {
+            peer_id: String,
+            end: std::sync::Mutex<Option<crate::transport::PipeEnd>>,
+        }
+        impl crate::transport::Connector for PipeConnector {
+            fn open(&self, peer_id: &str) -> std::io::Result<Box<dyn crate::transport::Stream>> {
+                if peer_id != self.peer_id {
+                    return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no channel"));
+                }
+                self.end
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|e| Box::new(e) as Box<dyn crate::transport::Stream>)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "used"))
+            }
+        }
+
+        let ta = TempDir::new("da");
+        let tb = TempDir::new("db");
+        let sa = Service::start(Config {
+            name: "A".into(),
+            receive_dir: ta.path().join("recv"),
+            state_dir: ta.path().join("state"),
+            id: None,
+            discovery_port: 0,
+        })
+        .unwrap();
+        let sb = Service::start(Config {
+            name: "B".into(),
+            receive_dir: tb.path().join("recv"),
+            state_dir: tb.path().join("state"),
+            id: None,
+            discovery_port: 0,
+        })
+        .unwrap();
+
+        let (a_end, b_end) = crate::transport::pipe();
+        sa.add_peer_for_test(&sb.id(), "B", sb.tcp_addr());
+        sa.set_connector(std::sync::Arc::new(PipeConnector {
+            peer_id: sb.id(),
+            end: std::sync::Mutex::new(Some(a_end)),
+        }));
+        sb.serve_stream(Box::new(b_end));
+
+        let job = sa.send_text(&sb.id(), "断网也能发", &sb.code(), None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let snap = sa.snapshot();
+            if let Some(j) = snap.jobs.iter().find(|j| j.id == job) {
+                if j.state == da_types::TransferState::Received {
+                    break;
+                }
+                if j.state == da_types::TransferState::Failed {
+                    panic!("direct send failed: {:?}", j.error);
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "direct send timeout");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let got = sb
+            .snapshot()
+            .jobs
+            .into_iter()
+            .find(|j| j.kind == da_types::PayloadKind::Text)
+            .expect("receiver job");
+        assert_eq!(got.text.as_deref(), Some("断网也能发"));
+        assert_eq!(got.state, da_types::TransferState::Received);
+    }
+
     #[test]
     fn text_message_roundtrip() {
         let ta = TempDir::new("ta");
@@ -118,6 +198,7 @@ mod tests {
             name: "A".into(),
             receive_dir: ta.path().join("recv"),
             state_dir: ta.path().join("state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap();
@@ -125,6 +206,7 @@ mod tests {
             name: "B".into(),
             receive_dir: tb.path().join("recv"),
             state_dir: tb.path().join("state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap();
@@ -170,6 +252,7 @@ mod tests {
             name: "A".into(),
             receive_dir: ta.path().join("recv"),
             state_dir: ta.path().join("state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap();
@@ -177,6 +260,7 @@ mod tests {
             name: "B".into(),
             receive_dir: tb.path().join("recv"),
             state_dir: tb.path().join("state"),
+            id: None,
             discovery_port: 0,
         })
         .unwrap();

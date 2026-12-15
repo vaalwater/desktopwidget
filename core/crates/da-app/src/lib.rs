@@ -89,6 +89,8 @@ pub struct Core {
     transfer_error: Option<String>,
     /// 壳传入的设备名（iOS 用 `UIDevice.name`；未设置时按平台推断）。
     transfer_name: Option<String>,
+    /// 壳传入的设备 id（由本机身份公钥派生，32 位十六进制）。须在启动传输前设置。
+    transfer_device_id: Option<[u8; 16]>,
 }
 
 /// 景色数量（0 山地湖、1 沙漠、2 海洋、3 小岛、4 乡村、5 城市）。
@@ -226,6 +228,7 @@ impl Core {
             transfer: None,
             transfer_error: None,
             transfer_name: None,
+            transfer_device_id: None,
         })
     }
 
@@ -269,6 +272,7 @@ impl Core {
         if let Some(name) = self.transfer_name.as_ref().filter(|n| !n.trim().is_empty()) {
             cfg.name = name.trim().to_string();
         }
+        cfg.id = self.transfer_device_id;
         match da_net::Service::start(cfg) {
             Ok(svc) => {
                 self.transfer = Some(svc);
@@ -279,6 +283,18 @@ impl Core {
                 self.transfer_error = Some(e.to_string());
                 Err(e)
             }
+        }
+    }
+
+    /// 设置设备 id（由身份公钥派生，32 位十六进制）。只影响之后启动的传输服务。
+    /// 0 成功，-1 格式不对。
+    pub fn set_transfer_device_id(&mut self, hex_id: &str) -> i32 {
+        match da_net::unhex16(hex_id) {
+            Some(id) => {
+                self.transfer_device_id = Some(id);
+                0
+            }
+            None => -1,
         }
     }
 
