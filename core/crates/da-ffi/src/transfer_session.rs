@@ -316,6 +316,52 @@ pub extern "C" fn da_transfer_session_forget_peer(
     0
 }
 
+/// 改设备分组：0 成功 / -1 参数错或设备没配对。空字符串 = 移回「未分组」。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_set_peer_group(
+    session: *mut DaTransferSession,
+    peer_id_hex: *const c_char,
+    group: *const c_char,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(peer) = (unsafe { str_arg(peer_id_hex) }) else {
+        return -1;
+    };
+    let group = unsafe { str_arg(group) }.unwrap_or("");
+    match session.core.transfer_set_peer_group(peer, group) {
+        Ok(()) => 0,
+        Err(e) => {
+            log::warn!("改分组失败: {e}");
+            -1
+        }
+    }
+}
+
+/// 改设备备注：0 成功 / -1 参数错或设备没配对。空字符串 = 清掉备注。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_set_peer_note(
+    session: *mut DaTransferSession,
+    peer_id_hex: *const c_char,
+    note: *const c_char,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(peer) = (unsafe { str_arg(peer_id_hex) }) else {
+        return -1;
+    };
+    let note = unsafe { str_arg(note) }.unwrap_or("");
+    match session.core.transfer_set_peer_note(peer, note) {
+        Ok(()) => 0,
+        Err(e) => {
+            log::warn!("改备注失败: {e}");
+            -1
+        }
+    }
+}
+
 /// 立即广播一次在线心跳。0 成功 / -1 参数错。
 #[no_mangle]
 pub extern "C" fn da_transfer_session_announce(session: *mut DaTransferSession) -> i32 {

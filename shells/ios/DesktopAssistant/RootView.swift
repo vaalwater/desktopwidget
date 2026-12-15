@@ -792,11 +792,37 @@ struct NearbyView: View {
     @State private var isProbing = false
     /// 侧滑删除设备前的确认：会连这台设备的消息一起删，得说清楚。
     @State private var deletingPeer: Peer?
+    /// 侧滑「分组」：弹一个小的分组选择面板。
+    @State private var groupingPeer: Peer?
+    /// 侧滑「备注」：直接键盘输入。
+    @State private var notingPeer: Peer?
+    @State private var noteDraft = ""
+    /// 改分组/备注失败时的短提示（比如设备还没配对）。
+    @State private var hint: String?
     @ObservedObject private var net = NetworkStatus.shared
     @ObservedObject private var direct = DirectLink.shared
 
     /// 没 Wi-Fi、又没开直连：页面只说「无 Wi-Fi」，不铺设备列表也不放扫描。
     private var noWiFi: Bool { !net.wifiConnected && !direct.enabled }
+
+    /// 顶上一闪而过的短提示，2 秒后自己消失。
+    private func showHint(_ text: String) {
+        hint = text
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if hint == text { hint = nil }
+        }
+    }
+
+    /// 分组面板里列出来的候选：常驻的三档 + 实际用过的其它分组。
+    private var knownGroups: [String] {
+        let fixed = ["家", "单位", "学校"]
+        let used = Set(store.snapshot.peers.map(\.displayGroup))
+            .subtracting(["未分组"])
+            .subtracting(fixed)
+            .sorted { $0.localizedCompare($1) == .orderedAscending }
+        return fixed + used
+    }
 
     /// 手工探活：给记得地址的设备各发一个发现包，等一秒再拉快照。
     private func probePeers() {
@@ -950,10 +976,45 @@ struct NearbyView: View {
                     }
                     .listStyle(.insetGrouped)
                     .scrollContentBackground(.hidden)
+                    .sheet(item: $groupingPeer) { peer in
+                        GroupPickerSheet(peer: peer, groups: knownGroups) { group in
+                            let ok = store.setGroup(group, for: peer)
+                            groupingPeer = nil
+                            if !ok { showHint("这台设备还没配对，改不了分组") }
+                        }
+                        .presentationDetents([.medium, .large])
+                    }
+                    .alert("备注", isPresented: Binding(
+                        get: { notingPeer != nil },
+                        set: { if !$0 { notingPeer = nil } }
+                    ), presenting: notingPeer) { peer in
+                        TextField("比如：客厅那台", text: $noteDraft)
+                        Button("保存") {
+                            let ok = store.setNote(noteDraft, for: peer)
+                            notingPeer = nil
+                            if !ok { showHint("这台设备还没配对，改不了备注") }
+                        }
+                        Button("取消", role: .cancel) { notingPeer = nil }
+                    } message: { peer in
+                        Text("只在本机显示，不会发给「\(peer.name)」。留空即清除。")
+                    }
                 }
             }
         }
         .background(Color.clear)
+        .overlay(alignment: .top) {
+            if let hint {
+                Text(hint)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.72), in: Capsule())
+                    .padding(.top, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: hint)
         .fullScreenCover(item: $selectedPeer) { peer in
             NavigationStack {
                 ChatView(peer: peer)
@@ -1035,6 +1096,21 @@ struct NearbyView: View {
             } label: {
                 Label("删除", systemImage: "trash")
             }
+            // 侧滑从右往左排：最先是「删除」，再往里才是分组和备注。
+            Button {
+                noteDraft = peer.note
+                notingPeer = peer
+            } label: {
+                Label("备注", systemImage: "text.bubble")
+            }
+            .tint(.orange)
+
+            Button {
+                groupingPeer = peer
+            } label: {
+                Label("分组", systemImage: "square.grid.2x2")
+            }
+            .tint(.indigo)
         }
     }
 
@@ -1291,6 +1367,77 @@ struct SentNoticesSheet: View {
     }
 }
 
+/// 侧滑「分组」弹出来的小面板：点现成分组立刻生效，也能现场建一个新的。
+struct GroupPickerSheet: View {
+    let peer: Peer
+    let groups: [String]
+    let onPick: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var newName = ""
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button { onPick("") } label: {
+                        row("未分组", active: peer.displayGroup == "未分组")
+                    }
+                    ForEach(groups, id: \.self) { g in
+                        Button { onPick(g) } label: {
+                            row(g, active: peer.displayGroup == g)
+                        }
+                    }
+                } header: {
+                    Text("把「\(peer.name)」移到")
+                }
+
+                Section("新建分组") {
+                    HStack(spacing: 8) {
+                        TextField("分组名", text: $newName)
+                            .focused($typing)
+                            .submitLabel(.done)
+                            .autocorrectionDisabled()
+                            .onSubmit(create)
+                        Button("添加", action: create)
+                            .disabled(trimmed.isEmpty)
+                    }
+                }
+            }
+            .navigationTitle("分组")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .onAppear { typing = true }
+        }
+    }
+
+    private var trimmed: String {
+        newName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func create() {
+        guard !trimmed.isEmpty else { return }
+        onPick(trimmed)
+    }
+
+    private func row(_ title: String, active: Bool) -> some View {
+        HStack {
+            Text(title)
+                .foregroundStyle(.primary)
+            Spacer()
+            if active {
+                Image(systemName: "checkmark")
+                    .foregroundStyle(Color.accentColor)
+            }
+        }
+    }
+}
+
 struct PeerRow: View {
     let peer: Peer
     var pendingSend: Int = 0
@@ -1313,6 +1460,13 @@ struct PeerRow: View {
                     .font(.body.weight(.medium))
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if !peer.note.isEmpty {
+                    Text(peer.note)
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor.opacity(0.9))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
                 HStack(spacing: 5) {
                     Circle()
                         .fill(peer.isOnline ? Color.green : Color.gray.opacity(0.5))

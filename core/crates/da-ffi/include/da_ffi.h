@@ -243,6 +243,10 @@ int32_t da_transfer_cancel(DaShell *shell, const char *job_id_hex);
 int32_t da_transfer_delete_job(DaShell *shell, const char *job_id_hex);
 /// 从「我的设备」移除；附近仍会发现，重新添加需再输口令。
 int32_t da_transfer_forget_peer(DaShell *shell, const char *peer_id_hex);
+/// 改设备分组：0 成功 / -1 参数错或设备没配对。空字符串 = 移回「未分组」。
+int32_t da_transfer_set_peer_group(DaShell *shell, const char *peer_id_hex, const char *group);
+/// 改设备备注：0 成功 / -1 参数错或设备没配对。空字符串 = 清掉备注。
+int32_t da_transfer_set_peer_note(DaShell *shell, const char *peer_id_hex, const char *note);
 /// 清掉已完成 / 失败 / 取消的任务。
 int32_t da_transfer_clear_finished(DaShell *shell);
 /// 自定义接收文件夹：0 成功，-1 参数错，-2 不可写/创建失败。
@@ -279,6 +283,12 @@ int32_t da_transfer_session_verify_peer(DaTransferSession *session, const char *
                                         const char *code, const char *group);
 /// 从「我的设备」移除；附近仍会发现，重新添加需再输口令。
 int32_t da_transfer_session_forget_peer(DaTransferSession *session, const char *peer_id_hex);
+/// 改设备分组：0 成功 / -1 参数错或设备没配对。空字符串 = 移回「未分组」。
+int32_t da_transfer_session_set_peer_group(DaTransferSession *session, const char *peer_id_hex,
+                                           const char *group);
+/// 改设备备注：0 成功 / -1 参数错或设备没配对。空字符串 = 清掉备注。
+int32_t da_transfer_session_set_peer_note(DaTransferSession *session, const char *peer_id_hex,
+                                          const char *note);
 /// 立即广播一次在线心跳（回到前台时调用）。
 int32_t da_transfer_session_announce(DaTransferSession *session);
 

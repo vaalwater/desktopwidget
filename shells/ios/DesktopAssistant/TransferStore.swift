@@ -464,6 +464,28 @@ final class TransferStore: ObservableObject {
         refresh()
     }
 
+    /// 改设备分组；空字符串 = 移回「未分组」。设备没配对会返回失败。
+    @discardableResult
+    func setGroup(_ group: String, for peer: Peer) -> Bool {
+        guard let session else { return false }
+        let rc = peer.id.withCString { id in
+            group.withCString { da_transfer_session_set_peer_group(session, id, $0) }
+        }
+        refresh()
+        return rc == 0
+    }
+
+    /// 改设备备注；空字符串 = 清掉。
+    @discardableResult
+    func setNote(_ note: String, for peer: Peer) -> Bool {
+        guard let session else { return false }
+        let rc = peer.id.withCString { id in
+            note.withCString { da_transfer_session_set_peer_note(session, id, $0) }
+        }
+        refresh()
+        return rc == 0
+    }
+
     // MARK: - 发送
 
     @discardableResult

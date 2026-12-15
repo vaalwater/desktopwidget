@@ -308,6 +308,9 @@ pub struct PeerView {
     /// 用户给设备选的分组；未验证设备为空。
     #[serde(default)]
     pub group: String,
+    /// 用户给设备写的备注（只存在本机，不发给对方）。
+    #[serde(default)]
+    pub note: String,
     /// 对端聚会（房间）端口；0 = 对端没开聚会，不要拿它去连。
     #[serde(default)]
     pub game_port: u16,

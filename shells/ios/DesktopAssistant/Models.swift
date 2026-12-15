@@ -10,6 +10,8 @@ struct Peer: Decodable, Identifiable, Hashable {
     var status: String = ""
     var trusted: Bool = false
     var group: String = ""
+    /// 本机给这台设备写的备注。
+    var note: String = ""
     var lastSeen: Int64 = 0
     var address: String?
     var caps: [String] = []
@@ -17,7 +19,7 @@ struct Peer: Decodable, Identifiable, Hashable {
     var gamePort: UInt16 = 0
 
     enum CodingKeys: String, CodingKey {
-        case id, name, platform, status, trusted, address, caps, group
+        case id, name, platform, status, trusted, address, caps, group, note
         case lastSeen = "last_seen"
         case gamePort = "game_port"
     }

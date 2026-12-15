@@ -411,6 +411,22 @@ impl Core {
         }
     }
 
+    /// 改设备分组；空字符串 = 移回「未分组」。
+    pub fn transfer_set_peer_group(&mut self, peer_id: &str, group: &str) -> anyhow::Result<()> {
+        match self.transfer.as_ref() {
+            Some(svc) => svc.set_peer_group(peer_id, group),
+            None => anyhow::bail!("传输服务没起来"),
+        }
+    }
+
+    /// 改设备备注（本机私有）。
+    pub fn transfer_set_peer_note(&mut self, peer_id: &str, note: &str) -> anyhow::Result<()> {
+        match self.transfer.as_ref() {
+            Some(svc) => svc.set_peer_note(peer_id, note),
+            None => anyhow::bail!("传输服务没起来"),
+        }
+    }
+
     pub fn transfer_announce(&mut self) {
         if let Some(svc) = self.transfer.as_ref() {
             svc.announce();

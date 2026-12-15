@@ -1945,6 +1945,52 @@ pub extern "C" fn da_transfer_forget_peer(shell: *mut DaShell, peer_id_hex: *con
     0
 }
 
+/// 改设备分组：0 成功 / -1 参数错或设备没配对。空字符串 = 移回「未分组」。
+#[no_mangle]
+pub extern "C" fn da_transfer_set_peer_group(
+    shell: *mut DaShell,
+    peer_id_hex: *const c_char,
+    group: *const c_char,
+) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(peer) = (unsafe { ffi_str(peer_id_hex) }) else {
+        return -1;
+    };
+    let group = unsafe { ffi_str(group) }.unwrap_or("");
+    match shell.core.transfer_set_peer_group(peer, group) {
+        Ok(()) => 0,
+        Err(e) => {
+            log::warn!("改分组失败: {e}");
+            -1
+        }
+    }
+}
+
+/// 改设备备注：0 成功 / -1 参数错或设备没配对。空字符串 = 清掉备注。
+#[no_mangle]
+pub extern "C" fn da_transfer_set_peer_note(
+    shell: *mut DaShell,
+    peer_id_hex: *const c_char,
+    note: *const c_char,
+) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(peer) = (unsafe { ffi_str(peer_id_hex) }) else {
+        return -1;
+    };
+    let note = unsafe { ffi_str(note) }.unwrap_or("");
+    match shell.core.transfer_set_peer_note(peer, note) {
+        Ok(()) => 0,
+        Err(e) => {
+            log::warn!("改备注失败: {e}");
+            -1
+        }
+    }
+}
+
 /// 清掉已完成/失败/取消的任务，进行中的保留。
 #[no_mangle]
 pub extern "C" fn da_transfer_clear_finished(shell: *mut DaShell) -> i32 {

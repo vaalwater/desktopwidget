@@ -93,6 +93,9 @@ struct TrustedPeer {
     platform: String,
     #[serde(default)]
     group: String,
+    /// 用户写的备注。本机私有，只用来在列表里认人，不参与任何握手。
+    #[serde(default)]
+    note: String,
     /// 上次见到它时的地址。广播被路由器/防火墙拦掉时，靠这个地址单播还能找到人。
     #[serde(default)]
     addr: String,
@@ -437,6 +440,30 @@ impl Service {
         g.code.clone()
     }
 
+    /// 改一台已配对设备的分组。空字符串 = 移回「未分组」。
+    pub fn set_peer_group(&self, peer_id: &str, group: &str) -> anyhow::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let rec = g
+            .trusted
+            .get_mut(peer_id)
+            .ok_or_else(|| anyhow::anyhow!("这台设备还没配对，改不了分组"))?;
+        rec.group = group.trim().to_string();
+        g.save_trusted();
+        Ok(())
+    }
+
+    /// 改一台已配对设备的备注。本机私有，不发给对方。
+    pub fn set_peer_note(&self, peer_id: &str, note: &str) -> anyhow::Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let rec = g
+            .trusted
+            .get_mut(peer_id)
+            .ok_or_else(|| anyhow::anyhow!("这台设备还没配对，改不了备注"))?;
+        rec.note = note.trim().to_string();
+        g.save_trusted();
+        Ok(())
+    }
+
     /// 用对方口令做一次轻量握手，成功才把设备加入「我的设备」。
     pub fn verify_peer(&self, peer_id: &str, code: &str, group: &str) -> anyhow::Result<bool> {
         let code = code.trim();
@@ -505,14 +532,18 @@ impl Service {
         );
 
         let mut g = self.inner.lock().unwrap();
+        // 先取备注：下面 p 是 peers 的可变借用，取完再拿 trusted 会借用冲突。
+        let note = g.trusted.get(peer_id).map(|t| t.note.clone()).unwrap_or_default();
         let rec = if let Some(p) = g.peers.get_mut(peer_id) {
             p.trusted = true;
             p.last_seen = now_unix();
+            // 重新配对时别把已经写好的备注丢掉（note 上面已经取出来了）。
             Some(TrustedPeer {
                 id: p.id.clone(),
                 name: p.name.clone(),
                 platform: p.platform.as_str().to_string(),
                 group: group.trim().to_string(),
+                note,
                 addr: p.addr.to_string(),
                 port: p.discovery_port,
                 code: code.to_string(),
@@ -734,6 +765,11 @@ impl Service {
                         .get(&p.id)
                         .map(|t| t.group.clone())
                         .unwrap_or_default(),
+                    note: g
+                        .trusted
+                        .get(&p.id)
+                        .map(|t| t.note.clone())
+                        .unwrap_or_default(),
                     code: g.trusted.get(&p.id).map(|t| t.code.clone()),
                 }
             })
@@ -752,6 +788,7 @@ impl Service {
                 address: None,
                 caps: Caps::all().to_wire(),
                 group: t.group.clone(),
+                note: t.note.clone(),
                 game_port: 0,
                 code: Some(t.code.clone()),
             });
@@ -768,6 +805,7 @@ impl Service {
                 address: None,
                 caps: Vec::new(),
                 group: "本机".into(),
+                note: String::new(),
                 game_port: 0,
                 code: None,
             });
@@ -1675,6 +1713,8 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
                     name: name.clone(),
                     platform: plat.as_str().to_string(),
                     group,
+                    // 对端认领时先没有备注；本机之前若加过，下面 get_mut 那段不会走到这里。
+                    note: String::new(),
                     addr: addr_ip.to_string(),
                     port: disc_port,
                     code: hello.from_code.trim().to_string(),
