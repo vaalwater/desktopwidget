@@ -1,11 +1,16 @@
-//! 局域网传输：房主的 TCP 服务端与客户端会话。
+//! 局域网传输：房主的服务端与客户端会话。
 //!
 //! 帧格式与 `da-net` 一致：`u32(BE) 长度 | u8 类型 | JSON body`，类型段用 0x20–0x26。
 //! 游戏用独立端口的监听器，发现包通过 `caps = ["game"]` + `game_port` 告知（见技术方案 §8.9 补充）。
+//!
+//! 连接不写死 TCP：`da_net::Stream` 是「一条能收发字节的双向连接」，
+//! 无路由器直连时由壳子把自己那条 AWDL 通道包成 `Stream` 交给 `Host::push`，
+//! 客户端则通过 `set_connector` 装上的工厂按设备 id 开通道。协议层完全不用改。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -13,10 +18,38 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
+use da_net::{Connector, Stream};
 use serde_json::Value;
 
 use crate::config::GameConfig;
 use crate::room::{now_ms, Msg, Room, HEARTBEAT_MS};
+
+static CONNECTOR: OnceLock<Arc<dyn Connector>> = OnceLock::new();
+static SELF_ID: OnceLock<String> = OnceLock::new();
+
+/// 本机设备 id（由身份公钥派生，壳子在启动时灌进来）。
+/// 只用来让房主认出「同一个人又连了一次」，空串表示没设置。
+pub fn set_self_id(id: &str) {
+    let _ = SELF_ID.set(id.to_string());
+}
+
+fn self_id() -> String {
+    SELF_ID.get().cloned().unwrap_or_default()
+}
+
+/// 装上「按设备 id 开通道」的工厂（无路由器直连时由壳子提供）。
+pub fn set_connector(connector: Arc<dyn Connector>) {
+    let _ = CONNECTOR.set(connector);
+}
+
+fn connector() -> Option<Arc<dyn Connector>> {
+    CONNECTOR.get().cloned()
+}
+
+/// 一条普通 TCP 连接。房主监听与客户端连接都走它，直到壳子塞进直连通道。
+pub fn tcp_stream(addr: impl ToSocketAddrs) -> std::io::Result<Box<dyn Stream>> {
+    Ok(Box::new(TcpStream::connect(addr)?))
+}
 
 pub const FRAME_GAME_HELLO: u8 = 0x20;
 pub const FRAME_GAME_ACCEPT: u8 = 0x21;
@@ -53,16 +86,26 @@ pub fn write_msg(w: &mut impl Write, msg: &Msg) -> std::io::Result<()> {
 
 /// 增量帧读取器：超时只返回 `None`，半截帧留在缓冲区里，绝不吃掉偏移。
 pub struct FrameReader {
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
     buf: Vec<u8>,
 }
 
 impl FrameReader {
-    pub fn new(stream: TcpStream) -> FrameReader {
+    pub fn new(stream: Box<dyn Stream>) -> FrameReader {
         FrameReader {
             stream,
             buf: Vec::with_capacity(8192),
         }
+    }
+
+    /// 直接用同一个连接写一帧（读写两半是共享句柄的，不用另存一份）。
+    pub fn send(&mut self, msg: &Msg) -> std::io::Result<()> {
+        write_msg(&mut self.stream, msg)
+    }
+
+    /// 对端关掉时让阻塞读尽快返回。
+    pub fn close(&mut self) {
+        self.stream.close();
     }
 
     /// `Ok(None)` 表示读超时（缓冲区状态保留）。
@@ -165,6 +208,8 @@ pub struct Host {
     stop: Arc<AtomicBool>,
     snap: Arc<Mutex<Value>>,
     join: Option<thread::JoinHandle<()>>,
+    /// 壳子把直连通道从这里推给房主，和 TCP accept 进来的连接同等对待。
+    incoming: Sender<Box<dyn Stream>>,
 }
 
 impl Host {
@@ -172,30 +217,57 @@ impl Host {
     pub fn spawn(cfg: GameConfig, host_name: &str, addr: &str) -> std::io::Result<Host> {
         let code = random_room_code();
         let room = Room::new(cfg, code, host_name, now_ms());
-        Self::serve(room, addr)
+        Self::serve(room, Some(addr))
+    }
+
+    /// 只用直连通道开房：没有 IP 可绑（无路由器直连），客人一律由 `push` 进来。
+    pub fn spawn_direct(cfg: GameConfig, host_name: &str) -> std::io::Result<Host> {
+        let code = random_room_code();
+        let room = Room::new(cfg, code, host_name, now_ms());
+        Self::serve(room, None)
     }
 
     /// 用一份恢复出来的房间重开服务（房主重启后接着上一局）。
     pub fn resume(room: Room, addr: &str) -> std::io::Result<Host> {
-        Self::serve(room, addr)
+        Self::serve(room, Some(addr))
     }
 
-    fn serve(room: Room, addr: &str) -> std::io::Result<Host> {
-        let listener = TcpListener::bind(addr)?;
-        let port = listener.local_addr()?.port();
-        listener.set_nonblocking(true)?;
+    /// 同上，但不开 TCP，只等壳子推通道。
+    pub fn resume_direct(room: Room) -> std::io::Result<Host> {
+        Self::serve(room, None)
+    }
+
+    /// `addr` 为 `None` 时跳过 TCP 监听，房主端口报 0。
+    fn serve(room: Room, addr: Option<&str>) -> std::io::Result<Host> {
+        let listener = match addr {
+            Some(addr) => Some(TcpListener::bind(addr)?),
+            None => None,
+        };
+        let port = listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+            .unwrap_or(0);
         let code = room.code().to_string();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let (in_tx, in_rx) = mpsc::channel::<Inbound>();
+        // TCP accept 与「壳子推来的直连通道」共用这一条队列，房主循环里一视同仁。
+        let (conn_tx, conn_rx) = mpsc::channel::<Box<dyn Stream>>();
         let stop = Arc::new(AtomicBool::new(false));
         let snap = Arc::new(Mutex::new(Value::Null));
+
+        if let Some(listener) = listener {
+            let accept_tx = conn_tx.clone();
+            let accept_stop = stop.clone();
+            thread::spawn(move || accept_loop(listener, accept_tx, accept_stop));
+        }
 
         let join = {
             let stop = stop.clone();
             let snap = snap.clone();
             thread::spawn(move || {
-                host_loop(listener, room, cmd_rx, ev_tx, in_rx, in_tx, stop, snap);
+                host_loop(room, cmd_rx, ev_tx, in_rx, in_tx, conn_rx, stop, snap);
             })
         };
 
@@ -207,7 +279,13 @@ impl Host {
             stop,
             snap,
             join: Some(join),
+            incoming: conn_tx,
         })
+    }
+
+    /// 壳子把一条直连通道交给房主：和 TCP 连进来一模一样地握手、进退座。
+    pub fn push(&self, stream: Box<dyn Stream>) {
+        let _ = self.incoming.send(stream);
     }
 
     pub fn start_game(&self) {
@@ -275,17 +353,41 @@ impl Drop for Host {
     }
 }
 
+/// 只干一件事：把 TCP 连进来的连接塞进队列。非阻塞轮询，`stop` 置位就退出。
+fn accept_loop(listener: TcpListener, tx: Sender<Box<dyn Stream>>, stop: Arc<AtomicBool>) {
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                let boxed: Box<dyn Stream> = Box::new(stream);
+                if tx.send(boxed).is_err() {
+                    return;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
 fn host_loop(
-    listener: TcpListener,
     mut room: Room,
     cmd_rx: Receiver<HostCmd>,
     ev_tx: Sender<HostEvent>,
     in_rx: Receiver<Inbound>,
     in_tx: Sender<Inbound>,
+    conn_rx: Receiver<Box<dyn Stream>>,
     stop: Arc<AtomicBool>,
     snap: Arc<Mutex<Value>>,
 ) {
-    let mut conns: HashMap<u64, TcpStream> = HashMap::new();
+    let mut conns: HashMap<u64, Box<dyn Stream>> = HashMap::new();
+    // 连接 → 设备 id，设备 id → 连接：同一台设备重复连进来时用后者认出旧的那条。
+    let mut dev_of: HashMap<u64, String> = HashMap::new();
+    let mut conn_of_dev: HashMap<String, u64> = HashMap::new();
     let mut seat_of: HashMap<u64, u8> = HashMap::new();
     let mut conn_of: HashMap<u8, u64> = HashMap::new();
     let mut next_conn = 1u64;
@@ -303,16 +405,24 @@ fn host_loop(
             break;
         }
 
-        // 1. 接受新连接
-        while let Ok((stream, _peer)) = listener.accept() {
+        // 1. 接受新连接（TCP 与直连通道都在这个队列里）
+        while let Ok(mut stream) = conn_rx.try_recv() {
             let id = next_conn;
             next_conn += 1;
-            if let Ok(w) = stream.try_clone() {
-                conns.insert(id, w);
-            }
+            log::info!("游戏: 新连接入队 #{id}");
             let _ = stream.set_nodelay(true);
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.set_timeouts(Duration::from_millis(200), Duration::from_secs(10));
+            match stream.try_clone() {
+                Ok(w) => {
+                    conns.insert(id, w);
+                }
+                Err(e) => {
+                    log::warn!("游戏: 连接 #{id} 拆读写失败: {e}");
+                    continue;
+                }
+            }
             let tx = in_tx.clone();
+            log::info!("游戏: 读线程启动 #{id}");
             thread::spawn(move || {
                 let mut s = FrameReader::new(stream);
                 loop {
@@ -329,7 +439,8 @@ fn host_loop(
                             }
                         }
                         Ok(None) => continue,
-                        Err(_) => {
+                        Err(e) => {
+                            log::warn!("游戏: 连接 #{id} 读取结束: {e}");
                             let _ = tx.send(Inbound {
                                 conn: id,
                                 msg: None,
@@ -348,8 +459,14 @@ fn host_loop(
                     conn,
                     msg: Some(msg),
                 }) => match msg {
-                    Msg::Hello { code, name } => {
+                    Msg::Hello {
+                        code,
+                        name,
+                        device,
+                    } => {
+                        log::info!("游戏: hello conn={conn} code={code} name={name} device={device}");
                         if code != room.code() {
+                            log::warn!("游戏: 房间码不符 收到 {code} 实际 {}", room.code());
                             if let Some(w) = conns.get_mut(&conn) {
                                 let _ = write_msg(
                                     w,
@@ -364,12 +481,31 @@ fn host_loop(
                             }
                             continue;
                         }
+                        // 同一台设备又连了一条（有网时 TCP 与直连可能同时可用）：
+                        // 旧的那条作废，座位放回房间，避免一个人占两个座位。
+                        if !device.is_empty() {
+                            if let Some(old) = conn_of_dev.get(&device).copied() {
+                                if old != conn {
+                                    if let Some(seat) = seat_of.remove(&old) {
+                                        room.leave(seat);
+                                        let _ = ev_tx.send(HostEvent::Left { seat });
+                                    }
+                                    conns.remove(&old);
+                                    dev_of.remove(&old);
+                                    log::info!("设备 {device} 重复连接，丢弃旧连接 {old}");
+                                }
+                            }
+                        }
                         match room.join(&name, now_ms()) {
                             Ok(seat) => {
                                 seat_of.insert(conn, seat);
                                 conn_of.insert(seat, conn);
-                                if let Some(w) = conns.get_mut(&conn) {
-                                    let _ = write_msg(
+                                if !device.is_empty() {
+                                    dev_of.insert(conn, device.clone());
+                                    conn_of_dev.insert(device.clone(), conn);
+                                }
+                                match conns.get_mut(&conn) {
+                                    Some(w) => match write_msg(
                                         w,
                                         &Msg::Accept {
                                             ok: true,
@@ -378,7 +514,11 @@ fn host_loop(
                                             config: Some(room.config_value()),
                                             hash: Some(room.hash().to_string()),
                                         },
-                                    );
+                                    ) {
+                                        Ok(()) => log::info!("游戏: 已回 accept conn={conn} seat={seat}"),
+                                        Err(e) => log::warn!("游戏: 回 accept 失败 conn={conn}: {e}"),
+                                    },
+                                    None => log::warn!("游戏: 连接 {conn} 已没了，没法回 accept"),
                                 }
                                 let _ = ev_tx.send(HostEvent::Joined { seat, name });
                                 flush(&mut room, &mut conns, &seat_of);
@@ -433,6 +573,11 @@ fn host_loop(
                             room.leave(seat);
                             let _ = ev_tx.send(HostEvent::Left { seat });
                         }
+                        if let Some(dev) = dev_of.remove(&conn) {
+                            if conn_of_dev.get(&dev) == Some(&conn) {
+                                conn_of_dev.remove(&dev);
+                            }
+                        }
                     }
                     _ => {}
                 },
@@ -440,6 +585,11 @@ fn host_loop(
                     if let Some(seat) = seat_of.remove(&conn) {
                         room.leave(seat);
                         let _ = ev_tx.send(HostEvent::Left { seat });
+                    }
+                    if let Some(dev) = dev_of.remove(&conn) {
+                        if conn_of_dev.get(&dev) == Some(&conn) {
+                            conn_of_dev.remove(&dev);
+                        }
                     }
                     conns.remove(&conn);
                 }
@@ -532,7 +682,7 @@ fn host_loop(
     }
 }
 
-fn flush(room: &mut Room, conns: &mut HashMap<u64, TcpStream>, seat_of: &HashMap<u64, u8>) {
+fn flush(room: &mut Room, conns: &mut HashMap<u64, Box<dyn Stream>>, seat_of: &HashMap<u64, u8>) {
     let out = room.take_outbox();
     if out.is_empty() {
         return;
@@ -572,7 +722,7 @@ pub struct Client {
     pub seat: u8,
     pub hash: String,
     pub config: Value,
-    stream: TcpStream,
+    stream: Box<dyn Stream>,
     reader: FrameReader,
     last_ping: i64,
     pub view: Option<Value>,
@@ -590,19 +740,44 @@ impl Client {
         name: &str,
         timeout: Duration,
     ) -> std::io::Result<Client> {
-        let mut stream = TcpStream::connect(addr)?;
+        let stream = tcp_stream(addr)?;
+        Client::join_stream(stream, code, name, timeout)
+    }
+
+    /// 按设备 id 加入：无路由器直连时没有 IP 可填，只能靠壳子给的通道工厂。
+    pub fn join_peer(
+        peer_id: &str,
+        code: &str,
+        name: &str,
+        timeout: Duration,
+    ) -> std::io::Result<Client> {
+        let connector = connector().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "没有直连通道")
+        })?;
+        let stream = connector.open(peer_id)?;
+        Client::join_stream(stream, code, name, timeout)
+    }
+
+    /// 已经在一条连接上（TCP 或直连通道）：握手、拿座位、装好读写两半。
+    pub fn join_stream(
+        mut stream: Box<dyn Stream>,
+        code: &str,
+        name: &str,
+        timeout: Duration,
+    ) -> std::io::Result<Client> {
         stream.set_nodelay(true)?;
         write_msg(
             &mut stream,
             &Msg::Hello {
                 code: code.into(),
                 name: name.into(),
+                device: self_id(),
             },
         )?;
-        stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+        stream.set_timeouts(Duration::from_millis(500), Duration::from_secs(10))?;
         let mut reader = FrameReader::new(stream.try_clone()?);
         let resp = reader.blocking(timeout)?;
-        stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+        stream.set_timeouts(Duration::from_millis(200), Duration::from_secs(10))?;
         match resp {
             Msg::Accept {
                 ok: true,

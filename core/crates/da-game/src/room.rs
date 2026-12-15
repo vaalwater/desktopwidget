@@ -66,6 +66,11 @@ pub enum Msg {
     Hello {
         code: String,
         name: String,
+        /// 本机设备 id。有网时同一条链路可能同时走 TCP 和直连，
+        /// 房主靠它认出「这是同一个人」，不会让他占两个座位。
+        /// 老版本不带这个字段，缺省为空串。
+        #[serde(default)]
+        device: String,
     },
     /// 房主 → 客户端：进房结果 + 完整配置（客户端要跑同一份内核做本地判定）。
     Accept {

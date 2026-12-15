@@ -552,6 +552,12 @@ final class GameStore: ObservableObject {
 
     /// 房主自己的地址，界面要展示给客人手输（发现包里暂没带聚会端口）。
     private(set) var hostAddress = ""
+    /// 真正能连的地址（`ip:port`）。直连模式没有 TCP 端口，这里是空串——
+    /// 邀请文本、上次成功地址都只能用它，别把「直连房间」这种展示文案当地址发出去。
+    var connectAddress: String {
+        guard port > 0, let ip = GameStore.localIPv4() else { return "" }
+        return "\(ip):\(port)"
+    }
 
     private var host: OpaquePointer?
     private var client: OpaquePointer?
@@ -568,16 +574,19 @@ final class GameStore: ObservableObject {
 
     // MARK: 开房 / 加入
 
-    func startHosting(name: String, total: Int = -1) {
+    /// `directOnly`：无路由器直连模式。没有 IP 可绑，就不开 TCP，客人全从直连通道推进来。
+    func startHosting(name: String, total: Int = -1, directOnly: Bool = false) {
         setRoomTotal(total)
         leave()
-        var host = name.withCString { da_game_host_new($0, GameStore.preferredPort) }
-        if host == nil {
+        var host = directOnly
+            ? name.withCString { da_game_host_new_direct($0) }
+            : name.withCString { da_game_host_new($0, GameStore.preferredPort) }
+        if host == nil && !directOnly {
             // 默认端口被占（比如上一局还没散），交给系统分配。
             host = name.withCString { da_game_host_new($0, 0) }
         }
         guard let host else {
-            errors = "开房失败：端口被占用或网络不可用"
+            errors = directOnly ? "开房失败：直连服务没起来" : "开房失败：端口被占用或网络不可用"
             return
         }
         self.host = host
@@ -587,10 +596,14 @@ final class GameStore: ObservableObject {
         mySeat = 0
         port = da_game_host_port(host)
         code = readString { ptr, cap in da_game_host_code(host, ptr, cap) }
-        hostAddress = "\(GameStore.localIPv4() ?? "本机IP"):\(port)"
+        hostAddress = directOnly
+            ? "直连房间"
+            : "\(GameStore.localIPv4() ?? "本机IP"):\(port)"
         playing = false
         outcome = nil
         notice = nil
+        // 直连链路收到的游戏通道要交给这个房主。
+        DirectLinkService.shared.attachGameHost(host)
         startTimer()
         refreshHost()
         restoreLastGame()
@@ -631,17 +644,19 @@ final class GameStore: ObservableObject {
     func resumeRoom(name: String) {
         leave(keepSnapshot: true)
         let port = UInt16(UserDefaults.standard.integer(forKey: GameStore.roomPortKey))
-        guard port > 0 else {
+        // 直连开出来的房间没有 TCP 端口（存的 0），恢复时也别去绑端口。
+        let direct = port == 0
+        guard port > 0 || !(UserDefaults.standard.string(forKey: GameStore.roomCodeKey) ?? "").isEmpty else {
             errors = "没有可恢复的房间"
             return
         }
         let host = name.withCString { n in
             GameStore.roomSnapPath.withCString { p in
-                da_game_host_restore(n, port, p)
+                direct ? da_game_host_restore_direct(n, p) : da_game_host_restore(n, port, p)
             }
         }
         guard let host else {
-            errors = "接不回上一局（端口可能被占）"
+            errors = direct ? "接不回上一局（直连服务没起来）" : "接不回上一局（端口可能被占）"
             return
         }
         self.host = host
@@ -649,10 +664,13 @@ final class GameStore: ObservableObject {
         mySeat = 0
         self.port = da_game_host_port(host)
         code = readString { ptr, cap in da_game_host_code(host, ptr, cap) }
-        hostAddress = "\(GameStore.localIPv4() ?? "本机IP"):\(self.port)"
+        hostAddress = direct
+            ? "直连房间"
+            : "\(GameStore.localIPv4() ?? "本机IP"):\(self.port)"
         outcome = nil
         notice = nil
         errors = nil
+        DirectLinkService.shared.attachGameHost(host)
         loadGames(force: true)
         startTimer()
         refreshHost()
@@ -669,7 +687,8 @@ final class GameStore: ObservableObject {
     }
 
     /// 只填房间码：按候选地址（同网段的在线设备）挨个试，谁认这个码就是房主。
-    func join(code: String, name: String, candidates: [String]) {
+    /// 无路由器直连时没有地址，改按设备 id 开通道试。
+    func join(code: String, name: String, candidates: [String], peerIDs: [String] = []) {
         leave()
         let trimmed = code.trimmingCharacters(in: .whitespaces)
         guard trimmed.count == 6 else {
@@ -679,7 +698,8 @@ final class GameStore: ObservableObject {
         errors = nil
         joining = true
         let pool = Array(NSOrderedSet(array: candidates)) as? [String] ?? candidates
-        guard !pool.isEmpty else {
+        let peers = peerIDs.filter { !$0.isEmpty }
+        guard !pool.isEmpty || !peers.isEmpty else {
             joining = false
             errors = "没有可试的设备，改用「手动填地址」"
             return
@@ -687,6 +707,32 @@ final class GameStore: ObservableObject {
         pollQueue.async { [weak self] in
             var found: OpaquePointer?
             var used = ""
+            NSLog("[GAME] join code=%@ direct=%@ peers=%d cands=%d",
+                  trimmed, DirectLink.shared.enabled ? "on" : "off", peers.count, pool.count)
+            // 先按设备 id 走直连通道：这条路不依赖 IP，无网时也能进房。
+            for peer in peers {
+                let c = peer.withCString { pid in
+                    trimmed.withCString { cc in
+                        name.withCString { n in
+                            da_game_client_join_peer(pid, cc, n, 900)
+                        }
+                    }
+                }
+                NSLog("[GAME] join_peer %@ -> %@", peer, c == nil ? "fail" : "ok")
+                if let c {
+                    found = c
+                    used = peer
+                    break
+                }
+            }
+            if found != nil {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.joining = false
+                    self.adopt(client: found!, code: trimmed, from: used)
+                }
+                return
+            }
             for addr in pool {
                 let c = addr.withCString { a in
                     trimmed.withCString { cc in
@@ -708,7 +754,9 @@ final class GameStore: ObservableObject {
                 }
                 self.joining = false
                 guard let c = found else {
-                    self.errors = "没找到这个房间码，确认在同一 Wi-Fi；也可以手动填房主显示的地址"
+                    self.errors = DirectLink.shared.enabled
+                        ? self.directErrorText()
+                        : "没找到这个房间码，确认在同一 Wi-Fi；也可以手动填房主显示的地址"
                     return
                 }
                 self.adopt(client: c, code: trimmed, from: used)
@@ -717,17 +765,44 @@ final class GameStore: ObservableObject {
     }
 
     /// 已知地址直连（手填 IP:端口 或上次成功过的地址）。
-    func join(address: String, code: String, name: String) {
+    /// 无路由器直连时没有 IP，所以先按设备 id 试，再退回地址。
+    func join(address: String, code: String, name: String, peerIDs: [String] = []) {
         leave()
         let trimmed = code.trimmingCharacters(in: .whitespaces)
         let addr = address.trimmingCharacters(in: .whitespaces)
-        guard trimmed.count == 6, !addr.isEmpty else {
+        let peers = peerIDs.filter { !$0.isEmpty }
+        guard trimmed.count == 6, !addr.isEmpty || !peers.isEmpty else {
             errors = "房间码或地址不完整"
             return
         }
         errors = nil
         joining = true
         pollQueue.async { [weak self] in
+            for peer in peers {
+                let c = peer.withCString { pid in
+                    trimmed.withCString { cc in
+                        name.withCString { n in
+                            da_game_client_join_peer(pid, cc, n, 900)
+                        }
+                    }
+                }
+                if let c {
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.joining = false
+                        self.adopt(client: c, code: trimmed, from: peer)
+                    }
+                    return
+                }
+            }
+            guard GameStore.isConnectAddress(addr) else {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.joining = false
+                    self.errors = self.directErrorText()
+                }
+                return
+            }
             let c = addr.withCString { a in
                 trimmed.withCString { cc in
                     name.withCString { n in
@@ -742,12 +817,26 @@ final class GameStore: ObservableObject {
                 }
                 self.joining = false
                 guard let c else {
-                    self.errors = "连不上 \(addr)，检查地址和是否同一 Wi-Fi"
+                    self.errors = DirectLink.shared.enabled
+                        ? self.directErrorText()
+                        : "连不上 \(addr)，检查地址和是否同一 Wi-Fi"
                     return
                 }
                 self.adopt(client: c, code: trimmed, from: addr)
             }
         }
+    }
+
+    /// 直连模式下的失败提示：这时候本来就没有 Wi-Fi，别再劝人「检查是否同一 Wi-Fi」。
+    private func directErrorText() -> String {
+        "没连上房主。确认双方都开着「无路由器直连」，房间码没错"
+    }
+
+    /// 形如 `192.168.1.7:47901` 才算能连的地址；设备 id、「直连房间」这类都不算。
+    static func isConnectAddress(_ text: String) -> Bool {
+        let parts = text.split(separator: ":")
+        guard parts.count == 2, let port = Int(parts[1]), port > 0, port < 65536 else { return false }
+        return !parts[0].isEmpty
     }
 
     private func adopt(client c: OpaquePointer, code trimmed: String, from address: String) {
@@ -759,7 +848,7 @@ final class GameStore: ObservableObject {
         playing = false
         outcome = nil
         notice = nil
-        if !address.isEmpty {
+        if GameStore.isConnectAddress(address) {
             lastHostAddress = address
             UserDefaults.standard.set(address, forKey: Self.lastHostKey)
         }
@@ -789,6 +878,8 @@ final class GameStore: ObservableObject {
         }
         timer?.invalidate()
         timer = nil
+        // 先摘掉直连服务手上的房主句柄，再释放：否则直连线程会把通道推进已经释放的房主里。
+        if host != nil { DirectLinkService.shared.attachGameHost(nil) }
         if let host { da_game_host_free(host) }
         // 客户端可能正在 pollQueue 上阻塞读，释放排到同一个串行队列后面，避免用到已释放的指针。
         if let client {

@@ -137,6 +137,11 @@ final class TransferStore: ObservableObject {
             deviceName = generatedName
             needsNameSetup = true
         }
+        // 核心日志落盘：真机上 stderr 不进系统日志，出问题时把这个文件拷出来看。
+        if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let logPath = caches.appendingPathComponent("da-core.log").path
+            _ = logPath.withCString { da_log_set_file($0) }
+        }
         guard let s = da_transfer_session_new() else {
             lastError = "传输会话初始化失败"
             return
@@ -146,6 +151,8 @@ final class TransferStore: ObservableObject {
         // 设备 id 由本机身份公钥派生：重装/删数据后 id 会跟着身份一起变，不会出现
         // 「id 还是旧的、钥匙是新的」这种把对端配对搞崩的组合。必须在 start 之前设置。
         _ = DLCrypto.deviceIDHex().withCString { da_transfer_session_set_device_id(s, $0) }
+        // 游戏也用同一个 id：房主靠它认出「同一台设备又连了一条」，不去占两个座位。
+        _ = DLCrypto.deviceIDHex().withCString { da_game_set_self_id($0) }
         _ = da_transfer_session_start(s)
         _ = da_transfer_session_announce(s)
         // 事件驱动：core 一有变化就叫我们，不用再每秒钟拉一次快照。

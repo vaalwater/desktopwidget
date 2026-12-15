@@ -6,6 +6,9 @@ license.workspace = true
 description = "局域网卡牌回合游戏内核：配置驱动、双端同源判定。一期含谁是卧底。"
 
 [dependencies]
+# 只借它的连接抽象（Stream / Connector）：无路由器直连时，通道由壳子提供。
+da-net = { path = "../da-net" }
+log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

@@ -623,6 +623,8 @@ dependencies = [
 name = "da-game"
 version = "0.1.0"
 dependencies = [
+ "da-net",
+ "log",
  "serde",
  "serde_json",
  "sha2",

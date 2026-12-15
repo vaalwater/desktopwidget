@@ -22,6 +22,19 @@ pub trait Stream: Read + Write + Send {    /// 口令冷却是按 IP 记的；�
         Ok(())
     }
 
+    /// 关 Nagle：游戏那边一帧一帧地发，攒包会让手感变差。
+    fn set_nodelay(&mut self, _on: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// 拆成读写两半用（一边阻塞读、一边写）。不能拆的通道返回 `Unsupported`。
+    fn try_clone(&self) -> io::Result<Box<dyn Stream>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this channel cannot be cloned",
+        ))
+    }
+
     /// 让阻塞中的读尽快返回（对端已经不会再来数据时用）。
     fn close(&mut self) {}
 }
@@ -34,6 +47,16 @@ impl Stream for TcpStream {
     fn set_timeouts(&mut self, read: Duration, write: Duration) -> io::Result<()> {
         self.set_read_timeout(Some(read))?;
         self.set_write_timeout(Some(write))
+    }
+
+    fn set_nodelay(&mut self, on: bool) -> io::Result<()> {
+        // 必须写全路径：`self.set_nodelay` 会解析到 trait 自己，直接无限递归爆栈。
+        TcpStream::set_nodelay(self, on)
+    }
+
+    fn try_clone(&self) -> io::Result<Box<dyn Stream>> {
+        // 同上，这里不写全路径会调回自己。
+        Ok(Box::new(TcpStream::try_clone(self)?))
     }
 
     fn close(&mut self) {
@@ -143,6 +166,15 @@ impl Stream for PipeEnd {
     fn set_timeouts(&mut self, read: Duration, _write: Duration) -> io::Result<()> {
         self.timeout = Some(read);
         Ok(())
+    }
+
+    /// 读写两半共享同一对缓冲：和真实通道（TCP / 直连）的语义一致。
+    fn try_clone(&self) -> io::Result<Box<dyn Stream>> {
+        Ok(Box::new(PipeEnd {
+            local: self.local.clone(),
+            remote: self.remote.clone(),
+            timeout: self.timeout,
+        }))
     }
 
     fn close(&mut self) {

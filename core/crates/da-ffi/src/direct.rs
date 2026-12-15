@@ -4,6 +4,7 @@
 //! 通道由 Swift 持有，Rust 只按字节读写，握手、口令、分块全走原协议。
 
 use std::ffi::{c_char, c_void, CString};
+use std::sync::Arc;
 use std::io::{Error, ErrorKind, Read, Result, Write};
 
 /// 读：>0 字节数，0 = 对端关闭，-1 = 暂无数据（超时），-2 = 出错。
@@ -28,12 +29,49 @@ pub(crate) struct DirectIO {
 unsafe impl Send for DirectIO {}
 unsafe impl Sync for DirectIO {}
 
-struct DirectStream {
+/// 通道句柄的所有权。壳子那边一条通道可以同时被「读线程」和「写路径」用，
+/// 所以句柄要能被克隆：谁最后一个放手，谁负责调 free。
+struct DirectHandle {
     stream: *mut c_void,
     io: DirectIO,
 }
 
+unsafe impl Send for DirectHandle {}
+unsafe impl Sync for DirectHandle {}
+
+impl Drop for DirectHandle {
+    fn drop(&mut self) {
+        (self.io.free)(self.stream);
+    }
+}
+
+pub(crate) struct DirectStream {
+    handle: Arc<DirectHandle>,
+}
+
 unsafe impl Send for DirectStream {}
+
+impl DirectStream {
+    pub(crate) fn wrap(
+        stream: *mut c_void,
+        read: DaDirectReadFn,
+        write: DaDirectWriteFn,
+        close: DaDirectCloseFn,
+        free: DaDirectFreeFn,
+    ) -> DirectStream {
+        DirectStream {
+            handle: Arc::new(DirectHandle {
+                stream,
+                io: DirectIO {
+                    read,
+                    write,
+                    close,
+                    free,
+                },
+            }),
+        }
+    }
+}
 
 impl Read for DirectStream {
     fn read(&mut self, out: &mut [u8]) -> Result<usize> {
@@ -41,7 +79,7 @@ impl Read for DirectStream {
             return Ok(0);
         }
         let cap = out.len().min(i32::MAX as usize) as i32;
-        match (self.io.read)(self.stream, out.as_mut_ptr(), cap) {
+        match (self.handle.io.read)(self.handle.stream, out.as_mut_ptr(), cap) {
             n if n > 0 => Ok(n as usize),
             0 => Ok(0),
             -1 => Err(Error::new(ErrorKind::WouldBlock, "direct read timeout")),
@@ -56,7 +94,7 @@ impl Write for DirectStream {
             return Ok(0);
         }
         let cap = data.len().min(i32::MAX as usize) as i32;
-        let n = (self.io.write)(self.stream, data.as_ptr(), cap);
+        let n = (self.handle.io.write)(self.handle.stream, data.as_ptr(), cap);
         if n < 0 {
             return Err(Error::new(ErrorKind::BrokenPipe, "direct write failed"));
         }
@@ -70,13 +108,14 @@ impl Write for DirectStream {
 
 impl da_net::Stream for DirectStream {
     fn close(&mut self) {
-        (self.io.close)(self.stream);
+        (self.handle.io.close)(self.handle.stream);
     }
-}
 
-impl Drop for DirectStream {
-    fn drop(&mut self) {
-        (self.io.free)(self.stream);
+    /// 同一条通道拆成读写两半：两半共享句柄，最后放手的那半负责 free。
+    fn try_clone(&self) -> Result<Box<dyn da_net::Stream>> {
+        Ok(Box::new(DirectStream {
+            handle: self.handle.clone(),
+        }))
     }
 }
 
@@ -100,10 +139,13 @@ impl da_net::Connector for DirectConnector {
                 "direct channel unavailable",
             ));
         }
-        Ok(Box::new(DirectStream {
-            stream: handle,
-            io: self.io,
-        }))
+        Ok(Box::new(DirectStream::wrap(
+            handle,
+            self.io.read,
+            self.io.write,
+            self.io.close,
+            self.io.free,
+        )))
     }
 }
 
@@ -116,15 +158,39 @@ pub(crate) fn serve(
     close: DaDirectCloseFn,
     free: DaDirectFreeFn,
 ) {
-    service.serve_stream(Box::new(DirectStream {
-        stream,
+    service.serve_stream(Box::new(DirectStream::wrap(stream, read, write, close, free)));
+}
+
+/// 把一条入站通道包成通用连接，交给别的模块（聚会游戏）自己用。
+pub(crate) fn wrap_stream(
+    stream: *mut c_void,
+    read: DaDirectReadFn,
+    write: DaDirectWriteFn,
+    close: DaDirectCloseFn,
+    free: DaDirectFreeFn,
+) -> Box<dyn da_net::Stream> {
+    Box::new(DirectStream::wrap(stream, read, write, close, free))
+}
+
+/// 造一个「按 peer id 开通道」的工厂，不绑在具体服务上。
+pub(crate) fn connector(
+    ctx: *mut c_void,
+    open: DaDirectOpenFn,
+    read: DaDirectReadFn,
+    write: DaDirectWriteFn,
+    close: DaDirectCloseFn,
+    free: DaDirectFreeFn,
+) -> std::sync::Arc<dyn da_net::Connector> {
+    std::sync::Arc::new(DirectConnector {
+        ctx,
+        open,
         io: DirectIO {
             read,
             write,
             close,
             free,
         },
-    }));
+    })
 }
 
 /// 装上出站工厂：发给某台设备时先经直连开通道，失败自动回落 TCP。

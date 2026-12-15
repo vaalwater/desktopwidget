@@ -376,13 +376,22 @@ typedef struct DaGameClient DaGameClient;
 /// 本机已安装的玩法清单 `[{"id","name","subtitle","min","max","playable","intro":{"one_line","steps","tips"}}]`；
 /// `playable=false` 表示能选、能看说明，但还不能开局。out 不够大时返回所需字节数（负值）。
 int32_t da_game_games(char *out, size_t cap);
-/// 开房：port 传 0 由系统分配，返回 NULL 表示失败。
+/// 开房：绑 0.0.0.0:port。port 传 0 由系统分配（默认端口被占时用）。返回 NULL 表示失败。
 DaGameHost *da_game_host_new(const char *name, uint16_t port);
+/// 纯直连开房：不绑 TCP（无路由器直连时没有 IP），客人由 da_game_host_serve_direct 推进来；
+/// da_game_host_port 返回 0。NULL 表示失败。
+DaGameHost *da_game_host_new_direct(const char *name);
 /// 把房间快照写到 path（房主 app 被杀后靠它恢复）。0 成功，-1 参数错。
 int32_t da_game_host_save(DaGameHost *host, const char *path);
 /// 从快照恢复房间并在同一 port 上继续（房间码照搬）。NULL 表示没法恢复。
 DaGameHost *da_game_host_restore(const char *name, uint16_t port, const char *path);
+/// 同上，但不绑 TCP：留给无路由器直连开出来的那一局接着打。NULL 表示没法恢复。
+DaGameHost *da_game_host_restore_direct(const char *name, const char *path);
 void da_game_host_free(DaGameHost *host);
+/// 把一条入站直连通道交给房主，和 TCP 连进来同等对待。0 成功，-1 参数错。
+int32_t da_game_host_serve_direct(DaGameHost *host, void *stream,
+                                  da_direct_read_fn read_fn, da_direct_write_fn write_fn,
+                                  da_direct_close_fn close_fn, da_direct_free_fn free_fn);
 /// 实际监听端口（发现包用）。
 uint16_t da_game_host_port(DaGameHost *host);
 /// 每局底分：输家每人付这么多给赢家。0 = 不计分。大厅阶段设置。
@@ -409,6 +418,21 @@ DaGameClient *da_game_client_join(const char *addr, const char *code, const char
 /// 同上，握手超时可控（扫网段用 600–900ms）。
 DaGameClient *da_game_client_join_timeout(const char *addr, const char *code,
                                           const char *name, uint32_t timeout_ms);
+/// 按设备 id 加入（直连）：通道由 da_game_set_direct_connector 装上的工厂开。
+DaGameClient *da_game_client_join_peer(const char *peer_id, const char *code,
+                                       const char *name, uint32_t timeout_ms);
+/// 本机设备 id（身份公钥派生），须在加入房间之前设置；随 HELLO 发出去做去重。0 成功。
+int32_t da_game_set_self_id(const char *id);
+
+/// 让核心日志（log crate）同时写进这个文件，追加模式。壳子启动时调一次；
+/// 真机排查时从 app 容器里把这个文件拷出来看。
+/// 返回 0 成功，-1 路径无效或打不开。
+int32_t da_log_set_file(const char *path);
+
+/// 装上「按设备 id 开通道」的工厂，直连服务起来后调一次。0 成功。
+int32_t da_game_set_direct_connector(void *ctx, da_direct_open_fn open_fn,
+                                     da_direct_read_fn read_fn, da_direct_write_fn write_fn,
+                                     da_direct_close_fn close_fn, da_direct_free_fn free_fn);
 void da_game_client_free(DaGameClient *client);
 int32_t da_game_client_seat(DaGameClient *client);
 /// 房主下发的规则配置原文（客户端本地判定用同一份）。

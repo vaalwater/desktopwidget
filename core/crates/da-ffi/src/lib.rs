@@ -38,7 +38,7 @@ pub use da_app::{Core, CoreEvent, PlatformHost, RenderTarget, SCENE_COUNT};
 
 // ---- 城市表（设置页用；三端共用 da-env::cities）----
 
-use std::ffi::c_char;
+use std::ffi::{c_char, CStr};
 
 #[no_mangle]
 pub extern "C" fn da_city_count() -> u32 {
@@ -139,4 +139,99 @@ mod tests {
         let c = AssistantCore::new().unwrap();
         assert_eq!(c.uniform().len() * 4, da_types::world::UNIFORM_BYTES);
     }
+}
+
+// ---------------- 日志 ----------------
+
+/// 把 `log` 的记录打到 stderr：模拟器直接进系统日志，真机用
+/// `xcrun devicectl device process launch --console` 能看到。
+///
+/// 之前完全没装 logger，Rust 侧所有 `log::warn!` 都是空转，
+/// 排查直连/游戏问题时等于在盲区里猜。
+struct StderrLogger {
+    level: log::LevelFilter,
+}
+
+/// 可选的日志文件：真机上 stderr 进不了系统日志，只能落盘再从容器里拷。
+static LOG_FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= self.level
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let t = now.as_secs() % 86_400;
+        let line = format!(
+            "{:02}:{:02}:{:02}.{:03} [{}] {}: {}",
+            t / 3600,
+            t % 3600 / 60,
+            t % 60,
+            now.subsec_millis(),
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        eprintln!("{line}");
+        if let Ok(mut guard) = LOG_FILE.lock() {
+            if let Some(f) = guard.as_mut() {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: StderrLogger = StderrLogger {
+    level: log::LevelFilter::Info,
+};
+
+/// 让 Rust 侧的 `log` 同时写进这个文件（追加）。壳子启动时调一次，
+/// 真机排查时把容器里的文件拷出来看。
+#[no_mangle]
+pub extern "C" fn da_log_set_file(path: *const c_char) -> i32 {
+    if path.is_null() {
+        return -1;
+    }
+    let Ok(path) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+        return -1;
+    };
+    let path = path.to_string();
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(f) => {
+            if let Ok(mut guard) = LOG_FILE.lock() {
+                *guard = Some(f);
+            }
+            init_log();
+            log::info!("日志开始: {path}");
+            0
+        }
+        Err(e) => {
+            eprintln!("日志文件打不开: {e}");
+            -1
+        }
+    }
+}
+
+/// 懒初始化：FFI 入口第一次被调用时装上，不用壳子额外调。
+pub(crate) fn init_log() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(LOGGER.level);
+    });
 }

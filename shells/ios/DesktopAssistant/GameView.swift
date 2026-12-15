@@ -579,9 +579,9 @@ struct GameRoomView: View {
             // 从聊天里的邀请消息点进来的：直接按房间码/地址加入。
             if let pending = PartyRouter.shared.takePendingJoin() {
                 if let addr = pending.address, !addr.isEmpty {
-                    game.join(address: addr, code: pending.code, name: store.deviceName)
+                    game.join(address: addr, code: pending.code, name: store.deviceName, peerIDs: scanPeerIDs)
                 } else {
-                    game.join(code: pending.code, name: store.deviceName, candidates: scanCandidates)
+                    game.join(code: pending.code, name: store.deviceName, candidates: scanCandidates, peerIDs: scanPeerIDs)
                 }
             }
             // 第一次进聚会页：还没更新过玩法就自动拉一次，拉完再看有没有新玩法可选。
@@ -721,7 +721,7 @@ struct GameRoomView: View {
                     .padding(.top, 8)
 
                 Button {
-                    game.startHosting(name: store.deviceName)
+                    game.startHosting(name: store.deviceName, directOnly: directOnlyNow)
                 } label: {
                     entryCard(
                         icon: "person.badge.plus",
@@ -913,7 +913,7 @@ struct GameRoomView: View {
 
     private func sendInvite(to peer: Peer) {
         guard let code = store.code(for: peer.id), !code.isEmpty else { return }
-        let text = PartyInvite.make(code: game.code, address: game.hostAddress, from: store.deviceName)
+        let text = PartyInvite.make(code: game.code, address: game.connectAddress, from: store.deviceName)
         let ok = store.sendText(text, to: peer, code: code)
         showInvite = false
         inviteNotice = ok ? "已邀请 \(peer.name)" : "邀请没发出去，检查一下口令"
@@ -922,6 +922,18 @@ struct GameRoomView: View {
                 inviteNotice = nil
             }
         }
+    }
+
+    /// 没有 Wi-Fi 时只能靠直连：房主就别去绑 TCP 了。
+    private var directOnlyNow: Bool {
+        direct.enabled && !net.wifiConnected
+    }
+
+    /// 在线设备的 id：无网时进房只能按设备 id 开通道，没有 IP 可用。
+    private var scanPeerIDs: [String] {
+        store.snapshot.peers
+            .filter { $0.trusted && $0.isOnline }
+            .map(\.id)
     }
 
     private var scanCandidates: [String] {
@@ -934,7 +946,8 @@ struct GameRoomView: View {
                 let port = peer.gamePort > 0 ? peer.gamePort : 47901
                 return "\(ip):\(port)"
             }
-        if !game.lastHostAddress.isEmpty { list.insert(game.lastHostAddress, at: 0) }
+        // 老版本可能把「直连房间」这类展示文案存成了地址，here 只认 ip:port。
+        if GameStore.isConnectAddress(game.lastHostAddress) { list.insert(game.lastHostAddress, at: 0) }
         return list
     }
 
@@ -965,7 +978,7 @@ struct GameRoomView: View {
                 }
 
             Button {
-                game.join(code: joinCode, name: store.deviceName, candidates: scanCandidates)
+                game.join(code: joinCode, name: store.deviceName, candidates: scanCandidates, peerIDs: scanPeerIDs)
             } label: {
                 HStack(spacing: 8) {
                     if game.joining {
@@ -1000,7 +1013,7 @@ struct GameRoomView: View {
                     .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
                     .foregroundStyle(.white)
                 Button("用地址连接") {
-                    game.join(address: manualAddress, code: joinCode, name: store.deviceName)
+                    game.join(address: manualAddress, code: joinCode, name: store.deviceName, peerIDs: scanPeerIDs)
                 }
                 .font(.system(size: 13, weight: .semibold))
                 .padding(.horizontal, 16)

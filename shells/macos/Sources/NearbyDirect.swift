@@ -4,6 +4,9 @@ import CryptoKit
 import Security
 import os.log
 
+/// 直连数据面的细粒度追踪：闭包里调不了变参 NSLog，这里统一走 Logger。
+private let dlTrace = Logger(subsystem: "com.rongweiwei.docklet", category: "direct-trace")
+
 /// 无路由器直连（AWDL / Network framework）。
 ///
 /// 数据面和 Rust 的约定见 `da_ffi.h`：Rust 只认「一条能读写的通道」。
@@ -25,6 +28,21 @@ private let dlKindPing: UInt8 = 4
 /// 主动下线：让对端立刻判离线，不必等读超时。
 private let dlKindBye: UInt8 = 5
 
+/// OPEN 帧的用途标记：空 = 文件传输，`"game"` = 聚会游戏。
+/// 两条线共用同一条链路，靠它把新通道分给对应的服务，免得两边抢着读同一条流。
+private let dlUseGame = "game"
+
+/// 开通道时用的上下文：同一个服务，但要记住这条通道是给谁的。
+private final class DLConnectorCtx {
+    let service: DirectLinkService
+    let game: Bool
+
+    init(_ service: DirectLinkService, game: Bool) {
+        self.service = service
+        self.game = game
+    }
+}
+
 /// 无负载控制帧：4 字节长度 = 5（通道号 4 + 类型 1），通道号 0。
 private func dlControlFrame(_ kind: UInt8) -> Data {
     var frame = Data()
@@ -40,6 +58,10 @@ private let dlMaxFrame = 64 * 1024
 /// 握手后每个帧的负载都走 ChaChaPoly：12 字节 nonce + 密文 + 16 字节 tag。
 private let dlProtoVersion = "ziwoo-da-v1"
 private let dlReadTimeout: TimeInterval = 20
+/// 通道读一次最多阻塞这么久就交还控制权，让 Rust 侧的 deadline 说了算。
+private let dlReadPoll: TimeInterval = 0.2
+/// 数据帧日志限流（只报前 40 条，够看清握手就够了）。
+private var dlRxDataLogged = 0
 /// 这么久没收到任何字节就当连接死了。
 private let dlIdleTimeout: TimeInterval = 30
 private let dlHeartbeat: TimeInterval = 8
@@ -78,7 +100,9 @@ final class DirectChannel {
     func read(into buf: UnsafeMutablePointer<UInt8>, cap: Int) -> Int32 {
         cond.lock()
         defer { cond.unlock() }
-        let deadline = Date().addingTimeInterval(dlReadTimeout)
+        // 一轮最多等一小片就交还 -1：Rust 侧靠 WouldBlock 自己算 deadline，
+        // 这里若一次等满 dlReadTimeout，外面的 900ms / 10s 超时全都会失真。
+        let deadline = Date().addingTimeInterval(dlReadPoll)
         while inbox.isEmpty && !closed {
             if !cond.wait(until: deadline) && inbox.isEmpty {
                 return -1
@@ -122,9 +146,21 @@ final class DirectPeerLink {
 
     func send(_ frame: Data) {
         sendQueue.async { [weak self] in
-            guard let self, !self.closing else { return }
-            self.connection.send(content: frame, completion: .contentProcessed { _ in })
+            guard let self, !self.closing else {
+                dlTrace.notice("发帧被丢弃：链路已关")
+                return
+            }
+            self.connection.send(content: frame, completion: .contentProcessed { err in
+                if let err {
+                    dlTrace.notice("NWConnection 发送失败 err=\(String(describing: err), privacy: .public)")
+                }
+            })
         }
+    }
+
+    /// 只读一眼关闭标记（send 的 debug 用）。
+    var isClosing: Bool {
+        sendQueue.sync { closing }
     }
 
     func close() {
@@ -163,6 +199,11 @@ final class DirectLinkService: NSObject {
     private var localID = ""
     private var localName = ""
     private var platform = "macos"
+    /// 聚会游戏的房主句柄。有它时，带 game 标记的入站通道交给游戏，而不是文件传输。
+    private var gameHost: OpaquePointer?
+    /// 传给 Rust 的连接器上下文必须活着：Rust 只存裸指针。
+    private var transferCtx: DLConnectorCtx?
+    private var gameCtx: DLConnectorCtx?
 
     private var listener: NWListener?
     private var browser: NWBrowser?
@@ -258,6 +299,7 @@ final class DirectLinkService: NSObject {
         running = true
         NSLog("direct: listener/browser 已启动, 名字=%@ id=%@", localName, localID)
         attachConnector(core)
+        installGameConnector()
 
         // 设备靠心跳续期；顺手把断掉的连接重连上。
         heartbeat?.invalidate()
@@ -297,8 +339,8 @@ final class DirectLinkService: NSObject {
     }
 
     func stop() {
-        NSLog("direct: stop 被调用 running=%@", running ? "yes" : "no")
         guard running else { return }
+        NSLog("direct: stop 被调用 running=%@", running ? "yes" : "no")
         running = false
         heartbeat?.invalidate()
         heartbeat = nil
@@ -325,7 +367,9 @@ final class DirectLinkService: NSObject {
     }
 
     private func attachConnector(_ core: OpaquePointer) {
-        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        let box = DLConnectorCtx(self, game: false)
+        transferCtx = box
+        let ctx = Unmanaged.passUnretained(box).toOpaque()
         let rc: Int32
         if isShell {
             rc = da_shell_set_direct_connector(core, ctx, dlOpen, dlRead, dlWrite, dlClose, dlFree)
@@ -335,6 +379,30 @@ final class DirectLinkService: NSObject {
         if rc != 0 {
             Self.log.error("direct connector attach failed: \(rc, privacy: .public)")
         }
+    }
+
+    /// 游戏那条出站通道。必须和「我是不是房主」解耦：
+    /// 进别人房间的设备没有房主句柄，但它照样要按设备 id 往外拨号。
+    private func installGameConnector() {
+        guard gameCtx == nil else { return }
+        let box = DLConnectorCtx(self, game: true)
+        gameCtx = box
+        let raw = Unmanaged.passUnretained(box).toOpaque()
+        let rc = da_game_set_direct_connector(raw, dlOpen, dlRead, dlWrite, dlClose, dlFree)
+        if rc != 0 {
+            Self.log.error("game connector attach failed: \(rc, privacy: .public)")
+        }
+    }
+
+    /// 把游戏房主交给直连服务：带 game 标记的入站通道分给它。
+    /// 传 nil 表示房间散了，之后带 game 标记的通道直接丢弃。
+    func attachGameHost(_ host: OpaquePointer?) {
+        NSLog("[GAME] attachGameHost %@", host == nil ? "nil" : "ok")
+        lock.lock()
+        gameHost = host
+        lock.unlock()
+        guard host != nil else { return }
+        installGameConnector()
     }
 
     private func tick() {
@@ -568,6 +636,11 @@ final class DirectLinkService: NSObject {
         guard frame.count >= 5 else { return }
         let chanID = frame.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
         let kind = frame[4]
+        if kind != dlKindData || dlRxDataLogged < 40 {
+            if kind == dlKindData { dlRxDataLogged += 1 }
+            NSLog("[GAME] 收到帧 kind=%u chan=%u len=%d from=%@",
+                  kind, chanID, frame.count, link.peerID ?? "未绑定")
+        }
         var payload = frame.count > 5 ? frame.subdata(in: 5..<frame.count) : Data()
 
         // 心跳是空的，只用来刷新 lastSeen，别拿去解密。
@@ -635,9 +708,23 @@ final class DirectLinkService: NSObject {
             let replaced = channels.updateValue(ch, forKey: key)
             lock.unlock()
             replaced?.markClosed()
-            // 对端开了一条通道：建队列交给 Rust 服务。
+            // 对端开了一条通道：按 OPEN 帧的用途交给对应的服务。
+            let wantGame = !payload.isEmpty && String(data: payload, encoding: .utf8) == dlUseGame
+            lock.lock()
+            let host = gameHost
+            lock.unlock()
             let rc: Int32
-            if isShell, let core {
+            NSLog("[GAME] inbound open chan=%u wantGame=%@ host=%@ 替换了旧通道=%@",
+                  chanID, wantGame ? "yes" : "no", host == nil ? "nil" : "ok",
+                  replaced == nil ? "no" : "yes")
+            if wantGame {
+                if let host {
+                    rc = da_game_host_serve_direct(host, Unmanaged.passRetained(ch).toOpaque(), dlRead, dlWrite, dlClose, dlFree)
+                } else {
+                    Self.log.error("game channel but no room, dropped")
+                    rc = -1
+                }
+            } else if isShell, let core {
                 rc = da_shell_serve_direct(core, Unmanaged.passRetained(ch).toOpaque(), dlRead, dlWrite, dlClose, dlFree)
             } else if let core {
                 rc = da_transfer_serve_direct(core, Unmanaged.passRetained(ch).toOpaque(), dlRead, dlWrite, dlClose, dlFree)
@@ -645,16 +732,24 @@ final class DirectLinkService: NSObject {
                 rc = -1
             }
             if rc != 0 {
-                Self.log.error("serve direct failed: \(rc, privacy: .public)")
+                NSLog("[GAME] serve direct failed rc=%d wantGame=%@", rc, wantGame ? "yes" : "no")
                 lock.lock()
                 channels.removeValue(forKey: key)
                 lock.unlock()
                 ch.markClosed()
             }
-            if !payload.isEmpty { ch.push(payload) }
+            // 不要把 open 帧的 payload 塞进通道：那只是用途标记（"game"），
+            // 不是数据。塞进去会让通道字节流多出 4 个字节，Rust 侧按帧长度解析
+            // 时得到天文数字，直接判成坏帧把连接关掉。
 
         case dlKindData:
-            channel(for: link, id: chanID)?.push(payload)
+            if let ch = channel(for: link, id: chanID) {
+                ch.push(payload)
+                dlTrace.debug("data 帧已投递 pid=\(ch.peerID, privacy: .public) chan=\(ch.id, privacy: .public) len=\(payload.count, privacy: .public)")
+            } else {
+                NSLog("[GAME] data 帧没找到通道 peer=%@ chan=%u len=%d",
+                      link.peerID ?? "nil", chanID, payload.count)
+            }
 
         case dlKindClose:
             lock.lock()
@@ -686,7 +781,10 @@ final class DirectLinkService: NSObject {
         lock.lock()
         let link = links[pid]
         lock.unlock()
-        guard let link else { return false }
+        guard let link else {
+            NSLog("[GAME] send 失败: 没有到 %@ 的链路 kind=%u", pid, kind)
+            return false
+        }
         var body = payload
         if kind != dlKindHello {
             guard let key = link.sendKey, let sealed = DLCrypto.seal(payload, key: key) else {
@@ -697,6 +795,7 @@ final class DirectLinkService: NSObject {
         }
         var frame = Data()
         appendFrame(kind: kind, channel: channel, payload: body, to: &frame)
+        dlTrace.debug("发帧 kind=\(kind, privacy: .public) chan=\(channel, privacy: .public) len=\(frame.count, privacy: .public) link=\(Int(bitPattern: Unmanaged.passUnretained(link).toOpaque()), privacy: .public) closing=\(link.isClosing ? "yes" : "no", privacy: .public)")
         link.send(frame)
         return true
     }
@@ -716,12 +815,18 @@ final class DirectLinkService: NSObject {
     }
 
     /// 发给某个设备时由 Rust 调用：在当前连接上开一条新通道。
-    fileprivate func openOutbound(coreID: String) -> UnsafeMutableRawPointer? {
-        guard running else { return nil }
+    fileprivate func openOutbound(coreID: String, game: Bool) -> UnsafeMutableRawPointer? {
+        guard running else {
+            NSLog("[GAME] openOutbound: 直连没在跑")
+            return nil
+        }
         lock.lock()
         let connected = links[coreID] != nil
         lock.unlock()
-        guard connected else { return nil }
+        guard connected else {
+            NSLog("[GAME] openOutbound: 没有到 %@ 的链路", coreID)
+            return nil
+        }
 
         // 通道号两端一起用，靠奇偶分开：拨号方用奇数，被连方用偶数。
         // 两边的计数器各走各的，但奇偶互斥，同一条链路上就不会撞号。
@@ -737,7 +842,9 @@ final class DirectLinkService: NSObject {
         lock.lock()
         channels[key] = ch
         lock.unlock()
-        guard send(kind: dlKindOpen, channel: id, to: coreID, payload: Data()) else {
+        let mark = game ? Data(dlUseGame.utf8) : Data()
+        NSLog("[GAME] openOutbound core=%@ game=%@ chan=%u", coreID, game ? "yes" : "no", id)
+        guard send(kind: dlKindOpen, channel: id, to: coreID, payload: mark) else {
             lock.lock()
             channels.removeValue(forKey: key)
             lock.unlock()
@@ -881,7 +988,11 @@ enum DLCrypto {
 private func dlRead(_ stream: UnsafeMutableRawPointer?, _ buf: UnsafeMutablePointer<UInt8>?, _ cap: Int32) -> Int32 {
     guard let stream, let buf, cap > 0 else { return -2 }
     let ch = Unmanaged<DirectChannel>.fromOpaque(stream).takeUnretainedValue()
-    return ch.read(into: buf, cap: Int(cap))
+    let n = ch.read(into: buf, cap: Int(cap))
+    if n > 0 {
+        dlTrace.debug("读回调 pid=\(ch.peerID, privacy: .public) chan=\(ch.id, privacy: .public) n=\(n, privacy: .public)")
+    }
+    return n
 }
 
 private func dlWrite(_ stream: UnsafeMutableRawPointer?, _ buf: UnsafePointer<UInt8>?, _ len: Int32) -> Int32 {
@@ -906,6 +1017,6 @@ private func dlFree(_ stream: UnsafeMutableRawPointer?) {
 
 private func dlOpen(_ ctx: UnsafeMutableRawPointer?, _ peerID: UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? {
     guard let ctx, let peerID else { return nil }
-    let link = Unmanaged<DirectLinkService>.fromOpaque(ctx).takeUnretainedValue()
-    return link.openOutbound(coreID: String(cString: peerID))
+    let box = Unmanaged<DLConnectorCtx>.fromOpaque(ctx).takeUnretainedValue()
+    return box.service.openOutbound(coreID: String(cString: peerID), game: box.game)
 }

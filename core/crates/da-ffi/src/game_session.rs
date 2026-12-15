@@ -3,7 +3,7 @@
 //! 和 `transfer_session` 一样的口味：Swift 只拿不透明指针，状态一律序列化成 JSON 字符串，
 //! 由壳子自己解析成 Swift 模型。房主与客户端分离，谁开局谁 `Host`，谁加入谁 `Client`。
 
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -42,6 +42,22 @@ fn write_c_string(text: &str, out: *mut c_char, cap: usize) -> i32 {
         *out.add(n) = 0;
     }
     0
+}
+
+/// 房主用的规则配置：能用已下载的卧底配置派生出 v1 等价配置就用它，
+/// 一份玩法都没装上时给个空壳——房间照样能开，只是开局会被大厅挡住。
+fn host_config() -> GameConfig {
+    config_store()
+        .and_then(|s| {
+            s.list()
+                .into_iter()
+                .find(|(id, c)| id == "undercover" && c.patterns.is_empty())
+        })
+        .and_then(|(_, v2)| GameConfig::from_v2(&v2).ok())
+        .unwrap_or_else(|| {
+            log::info!("还没有可用的卧底配置，先用空壳开房");
+            GameConfig::stub()
+        })
 }
 
 fn write_json(value: &Value, out: *mut c_char, cap: usize) -> i32 {
@@ -248,22 +264,13 @@ pub extern "C" fn da_game_config_sha8(id: *const c_char, out: *mut c_char, cap: 
 /// 开房。`port` 传 0 用系统分配；`name` 是房主自己的昵称。失败返回 NULL。
 #[no_mangle]
 pub extern "C" fn da_game_host_new(name: *const c_char, port: u16) -> *mut DaGameHost {
+    crate::init_log();
     let Some(name) = (unsafe { str_arg(name) }) else {
         return std::ptr::null_mut();
     };
     // 房主配置不再随包：能用已下载的卧底配置派生出来，就派生出 v1 等价配置；
     // 一份玩法都没装上时给个空壳，房间还能开，只是开局会被大厅挡住。
-    let cfg = config_store()
-        .and_then(|s| {
-            s.list()
-                .into_iter()
-                .find(|(id, c)| id == "undercover" && c.patterns.is_empty())
-        })
-        .and_then(|(_, v2)| GameConfig::from_v2(&v2).ok())
-        .unwrap_or_else(|| {
-            log::info!("还没有可用的卧底配置，先用空壳开房");
-            GameConfig::stub()
-        });
+    let cfg = host_config();
     let addr = format!("0.0.0.0:{port}");
     match Host::spawn(cfg, name, &addr) {
         Ok(host) => {
@@ -274,6 +281,51 @@ pub extern "C" fn da_game_host_new(name: *const c_char, port: u16) -> *mut DaGam
         }
         Err(e) => {
             log::warn!("开房失败: {e}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 纯直连恢复：房间码与座位照搬，但不绑 TCP，客人由直连通道推入。
+#[no_mangle]
+pub extern "C" fn da_game_host_restore_direct(
+    name: *const c_char,
+    path: *const c_char,
+) -> *mut DaGameHost {
+    let Some(room) = (unsafe { restore_room(name, path) }) else {
+        return std::ptr::null_mut();
+    };
+    match Host::resume_direct(room) {
+        Ok(host) => {
+            if let Some(store) = config_store() {
+                host.set_games(store.list());
+            }
+            Box::into_raw(Box::new(DaGameHost { host }))
+        }
+        Err(e) => {
+            log::warn!("直连恢复房间失败: {e}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 纯直连开房：不绑 TCP（无路由器直连时没有 IP 可绑），客人一律由
+/// `da_game_host_serve_direct` 推进来。`da_game_host_port` 报 0。
+#[no_mangle]
+pub extern "C" fn da_game_host_new_direct(name: *const c_char) -> *mut DaGameHost {
+    let Some(name) = (unsafe { str_arg(name) }) else {
+        return std::ptr::null_mut();
+    };
+    let cfg = host_config();
+    match Host::spawn_direct(cfg, name) {
+        Ok(host) => {
+            if let Some(store) = config_store() {
+                host.set_games(store.list());
+            }
+            Box::into_raw(Box::new(DaGameHost { host }))
+        }
+        Err(e) => {
+            log::warn!("直连开房失败: {e}");
             std::ptr::null_mut()
         }
     }
@@ -292,6 +344,21 @@ pub extern "C" fn da_game_host_save(host: *mut DaGameHost, path: *const c_char) 
     0
 }
 
+/// 读快照并还原成房间（房间码、座位、局内状态都照搬）。
+unsafe fn restore_room(name: *const c_char, path: *const c_char) -> Option<Room> {
+    let name = unsafe { str_arg(name) }?;
+    let path = unsafe { str_arg(path) }?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let snap = serde_json::from_str::<Value>(&text).ok()?;
+    match Room::restore(host_config(), snap, name, now_ms()) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            log::warn!("恢复房间失败: {e}");
+            None
+        }
+    }
+}
+
 /// 从快照文件恢复房间，并在同一个端口上继续服务（房间码也照搬）。
 #[no_mangle]
 pub extern "C" fn da_game_host_restore(
@@ -299,32 +366,8 @@ pub extern "C" fn da_game_host_restore(
     port: u16,
     path: *const c_char,
 ) -> *mut DaGameHost {
-    let Some(name) = (unsafe { str_arg(name) }) else {
+    let Some(room) = (unsafe { restore_room(name, path) }) else {
         return std::ptr::null_mut();
-    };
-    let Some(path) = (unsafe { str_arg(path) }) else {
-        return std::ptr::null_mut();
-    };
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return std::ptr::null_mut();
-    };
-    let Ok(snap) = serde_json::from_str::<Value>(&text) else {
-        return std::ptr::null_mut();
-    };
-    let cfg = config_store()
-        .and_then(|s| {
-            s.list()
-                .into_iter()
-                .find(|(id, c)| id == "undercover" && c.patterns.is_empty())
-        })
-        .and_then(|(_, v2)| GameConfig::from_v2(&v2).ok())
-        .unwrap_or_else(GameConfig::stub);
-    let room = match Room::restore(cfg, snap, name, now_ms()) {
-        Ok(r) => r,
-        Err(e) => {
-            log::warn!("恢复房间失败: {e}");
-            return std::ptr::null_mut();
-        }
     };
     let addr = format!("0.0.0.0:{port}");
     match Host::resume(room, &addr) {
@@ -339,6 +382,34 @@ pub extern "C" fn da_game_host_restore(
             std::ptr::null_mut()
         }
     }
+}
+
+/// 注入一条入站直连通道（对方经 AWDL 连到我）。和 TCP 连进来同等对待。
+#[no_mangle]
+pub extern "C" fn da_game_host_serve_direct(
+    host: *mut DaGameHost,
+    stream: *mut c_void,
+    read_fn: crate::direct::DaDirectReadFn,
+    write_fn: crate::direct::DaDirectWriteFn,
+    close_fn: crate::direct::DaDirectCloseFn,
+    free_fn: crate::direct::DaDirectFreeFn,
+) -> i32 {
+    crate::init_log();
+    if host.is_null() || stream.is_null() {
+        log::warn!(
+            "游戏直连: 句柄为空 host_null={} stream_null={}",
+            host.is_null(),
+            stream.is_null()
+        );
+        return -1;
+    }
+    let Some(h) = (unsafe { host.as_ref() }) else {
+        return -1;
+    };
+    h.host
+        .push(crate::direct::wrap_stream(stream, read_fn, write_fn, close_fn, free_fn));
+    log::info!("游戏直连: 通道已交给房主");
+    0
 }
 
 #[no_mangle]
@@ -480,6 +551,7 @@ pub extern "C" fn da_game_client_join(
     code: *const c_char,
     name: *const c_char,
 ) -> *mut DaGameClient {
+    crate::init_log();
     let (Some(addr), Some(code), Some(name)) =
         (unsafe { str_arg(addr) }, unsafe { str_arg(code) }, unsafe {
             str_arg(name)
@@ -506,6 +578,7 @@ pub extern "C" fn da_game_client_join_timeout(
     name: *const c_char,
     timeout_ms: u32,
 ) -> *mut DaGameClient {
+    crate::init_log();
     let (Some(addr), Some(code), Some(name)) = (
         unsafe { str_arg(addr) },
         unsafe { str_arg(code) },
@@ -520,6 +593,34 @@ pub extern "C" fn da_game_client_join_timeout(
         })),
         Err(e) => {
             log::warn!("加入房间失败（{addr}）: {e}");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// 按设备 id 加入：无路由器直连时没有 IP，通道由 `da_game_set_direct_connector` 给的工厂开。
+#[no_mangle]
+pub extern "C" fn da_game_client_join_peer(
+    peer_id: *const c_char,
+    code: *const c_char,
+    name: *const c_char,
+    timeout_ms: u32,
+) -> *mut DaGameClient {
+    crate::init_log();
+    let (Some(peer_id), Some(code), Some(name)) = (
+        unsafe { str_arg(peer_id) },
+        unsafe { str_arg(code) },
+        unsafe { str_arg(name) },
+    ) else {
+        return std::ptr::null_mut();
+    };
+    let timeout = std::time::Duration::from_millis(timeout_ms.clamp(100, 10_000) as u64);
+    match Client::join_peer(peer_id, code, name, timeout) {
+        Ok(client) => Box::into_raw(Box::new(DaGameClient {
+            client: Mutex::new(client),
+        })),
+        Err(e) => {
+            log::warn!("加入房间失败（直连 {peer_id}）: {e}");
             std::ptr::null_mut()
         }
     }
@@ -922,4 +1023,31 @@ mod tests {
         // 这个全局根是同一进程里共享的：用完清掉，别让别的用例拿着一个已删目录开房。
         assert_eq!(da_game_config_set_root(std::ptr::null()), 0);
     }
+}
+
+/// 本机设备 id（身份公钥派生）。进房时随 HELLO 发给房主，
+/// 房主据此认出「同一个人又连了一次」，不会让他占两个座位。
+#[no_mangle]
+pub extern "C" fn da_game_set_self_id(id: *const c_char) -> i32 {
+    let Some(id) = (unsafe { str_arg(id) }) else {
+        return -1;
+    };
+    da_game::net::set_self_id(id);
+    0
+}
+
+/// 装上「按设备 id 开通道」的工厂。Swift 侧在直连服务起来后调一次。
+#[no_mangle]
+pub extern "C" fn da_game_set_direct_connector(
+    ctx: *mut c_void,
+    open_fn: crate::direct::DaDirectOpenFn,
+    read_fn: crate::direct::DaDirectReadFn,
+    write_fn: crate::direct::DaDirectWriteFn,
+    close_fn: crate::direct::DaDirectCloseFn,
+    free_fn: crate::direct::DaDirectFreeFn,
+) -> i32 {
+    da_game::net::set_connector(crate::direct::connector(
+        ctx, open_fn, read_fn, write_fn, close_fn, free_fn,
+    ));
+    0
 }
