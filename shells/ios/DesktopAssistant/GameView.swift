@@ -2904,6 +2904,9 @@ struct GameRoomView: View {
         boardAim = BoardCell(r: r, c: c)
     }
 
+    /// 底部第二行的固定高度：要 ≥ 胶囊按钮（13pt 字 + 上下各 8）的实际高度。
+    private static let boardFooterRow: CGFloat = 36
+
     @ViewBuilder
     private func boardFooter(_ b: BoardView, showingOwn: Bool) -> some View {
         if b.deploying {
@@ -3022,87 +3025,93 @@ struct GameRoomView: View {
                             .monospacedDigit()
                     }
                 }
-                Group {
-                    if b.sharedBoard {
-                        if let aim = boardAim {
-                            HStack(spacing: 10) {
-                                Text("第 \(aim.r + 1) 行 · 第 \(aim.c + 1) 列")
-                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                                    .foregroundStyle(.white)
-                                Spacer()
-                                Button { boardAim = nil } label: {
-                                    Text("取消")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.white.opacity(0.6))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
-                                        .background(Color.white.opacity(0.08), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                Button {
-                                    game.boardAct(b.actionId, at: aim.r, aim.c)
-                                    boardAim = nil
-                                } label: {
-                                    Text(b.actionLabel)
-                                        .font(.system(size: 13, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 18)
-                                        .padding(.vertical, 8)
-                                        .background(Color(hex: 0xD6403C).opacity(0.9), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        } else {
-                            Text(b.myTurn ? "点一个空格选中，再点「\(b.actionLabel)」" : "等对手落子")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.white.opacity(0.4))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    } else if showingOwn {
-                        Text("被打中的格子会红起来，对手看不到这里")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.4))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else if let aim = boardAim {
-                        HStack(spacing: 10) {
-                            Text("第 \(aim.r + 1) 行 · 第 \(aim.c + 1) 列")
-                                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                                .foregroundStyle(.white)
-                            Spacer()
-                            Button { boardAim = nil } label: {
-                                Text("取消")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.white.opacity(0.6))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(Color.white.opacity(0.08), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            Button {
-                                game.boardAct(b.actionId, at: aim.r, aim.c)
-                                boardAim = nil
-                            } label: {
-                                Text(b.actionLabel)
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 18)
-                                    .padding(.vertical, 8)
-                                    .background(Color(hex: 0xD6403C).opacity(0.9), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    } else {
-                        Text(b.myTurn ? "点一格选中，再点「\(b.actionLabel)」" : "等对手应付这一手")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.4))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                // 选中态和提示态都是「底部第二行」：高度必须一样，否则点格子后
-                // 这行从 14pt 小字长成 34pt 的按钮行，会把上面的棋盘挤上去（看着像抖一下）。
-                .frame(height: 36, alignment: .leading)
+                boardActionRow(b, showingOwn: showingOwn)
             }
         }
+    }
+
+
+    /// 棋盘底部第二行：选中格子就出「取消 / 落子」，没选就一行提示。
+    /// 两种状态**必须同高**：棋盘是 maxHeight: .infinity 的 GeometryReader，
+    /// 这一行一长高就会把棋盘挤上去，看着像整盘抖了一下。
+    private func boardActionRow(_ b: BoardView, showingOwn: Bool) -> some View {
+        Group {
+            if b.sharedBoard {
+                if let aim = boardAim {
+                    HStack(spacing: 10) {
+                        Text("第 \(aim.r + 1) 行 · 第 \(aim.c + 1) 列")
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Button { boardAim = nil } label: {
+                            Text("取消")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.6))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.08), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        Button {
+                            game.boardAct(b.actionId, at: aim.r, aim.c)
+                            boardAim = nil
+                        } label: {
+                            Text(b.actionLabel)
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(Color(hex: 0xD6403C).opacity(0.9), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    Text(b.myTurn ? "点一个空格选中，再点「\(b.actionLabel)」" : "等对手落子")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.4))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else if showingOwn {
+                Text("被打中的格子会红起来，对手看不到这里")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.4))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let aim = boardAim {
+                HStack(spacing: 10) {
+                    Text("第 \(aim.r + 1) 行 · 第 \(aim.c + 1) 列")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Button { boardAim = nil } label: {
+                        Text("取消")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.6))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.08), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        game.boardAct(b.actionId, at: aim.r, aim.c)
+                        boardAim = nil
+                    } label: {
+                        Text(b.actionLabel)
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            .background(Color(hex: 0xD6403C).opacity(0.9), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                Text(b.myTurn ? "点一格选中，再点「\(b.actionLabel)」" : "等对手应付这一手")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.4))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(height: Self.boardFooterRow, alignment: .leading)
     }
 
     private func boardTab(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
