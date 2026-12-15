@@ -138,6 +138,8 @@ final class TransferStore: ObservableObject {
             needsNameSetup = true
         }
         // 核心日志落盘：真机上 stderr 不进系统日志，出问题时把这个文件拷出来看。
+        // 先告诉核心本地时区，否则日志里是 UTC，对着手机时间查一直差 8 小时。
+        _ = da_log_set_timezone_offset(Int32(TimeZone.current.secondsFromGMT()))
         if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             let logPath = caches.appendingPathComponent("da-core.log").path
             _ = logPath.withCString { da_log_set_file($0) }

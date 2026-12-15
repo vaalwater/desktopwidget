@@ -429,6 +429,10 @@ int32_t da_game_set_self_id(const char *id);
 /// 返回 0 成功，-1 路径无效或打不开。
 int32_t da_log_set_file(const char *path);
 
+/// 日志时间戳的时区偏移（秒，东八区 28800）。在 da_log_set_file 之前调，
+/// 这样文件里第一行就是本地时间。不调按 UTC 记。
+int32_t da_log_set_timezone_offset(int32_t seconds);
+
 /// 装上「按设备 id 开通道」的工厂，直连服务起来后调一次。0 成功。
 int32_t da_game_set_direct_connector(void *ctx, da_direct_open_fn open_fn,
                                      da_direct_read_fn read_fn, da_direct_write_fn write_fn,

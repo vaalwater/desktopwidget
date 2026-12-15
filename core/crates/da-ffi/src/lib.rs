@@ -155,6 +155,56 @@ struct StderrLogger {
 /// 可选的日志文件：真机上 stderr 进不了系统日志，只能落盘再从容器里拷。
 static LOG_FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 
+/// 日志时间戳用的时区偏移（秒），壳子启动时按系统时区设一次。
+/// 不设就是 UTC —— 排查时对着手机本地时间找日志会一直差 8 小时。
+static LOG_TZ_OFFSET: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// 攒够几行再 flush。日志量本来不大，但逐行 flush 会拖慢帧处理。
+static LOG_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 超过这个大小就把它挪成 `.1` 重新开始：装一次版本续写一次，
+/// 攒几个月就是几 MB 的混合历史，把真正要看的那段稀释掉。
+const LOG_ROTATE_BYTES: u64 = 1024 * 1024;
+
+/// Unix 天数 → (年, 月, 日)。Howard Hinnant 的 civil_from_days，
+/// 引一个时间库只为了这两个数字不值得。
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// 带日期的时间戳。以前只有 `HH:MM:SS`，而且是 UTC：
+/// 跨天的日志排不出先后，还得心算 −8 小时。
+fn stamp() -> String {
+    use std::sync::atomic::Ordering;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let tz = LOG_TZ_OFFSET.load(Ordering::Relaxed) as i64;
+    let local = now.as_secs() as i64 + tz;
+    let days = local.div_euclid(86_400);
+    let secs = local.rem_euclid(86_400);
+    let (y, mo, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        y,
+        mo,
+        d,
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60,
+        now.subsec_millis()
+    )
+}
+
 impl log::Log for StderrLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         metadata.level() <= self.level
@@ -164,16 +214,9 @@ impl log::Log for StderrLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let t = now.as_secs() % 86_400;
         let line = format!(
-            "{:02}:{:02}:{:02}.{:03} [{}] {}: {}",
-            t / 3600,
-            t % 3600 / 60,
-            t % 60,
-            now.subsec_millis(),
+            "{} [{}] {}: {}",
+            stamp(),
             record.level(),
             record.target(),
             record.args()
@@ -182,8 +225,14 @@ impl log::Log for StderrLogger {
         if let Ok(mut guard) = LOG_FILE.lock() {
             if let Some(f) = guard.as_mut() {
                 use std::io::Write as _;
+                use std::sync::atomic::Ordering;
                 let _ = writeln!(f, "{line}");
-                let _ = f.flush();
+                // 攒几行冲一次；warn 以上立刻落盘，别让出错那几行卡在缓冲里。
+                let pending = LOG_PENDING.fetch_add(1, Ordering::Relaxed) + 1;
+                if record.level() <= log::Level::Warn || pending >= 8 {
+                    LOG_PENDING.store(0, Ordering::Relaxed);
+                    let _ = f.flush();
+                }
             }
         }
     }
@@ -206,6 +255,15 @@ pub extern "C" fn da_log_set_file(path: *const c_char) -> i32 {
         return -1;
     };
     let path = path.to_string();
+    // 上一轮日志太大就先挪走，别让它一直长。
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > LOG_ROTATE_BYTES {
+            let mut old = path.clone();
+            old.push_str(".1");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&path, &old);
+        }
+    }
     match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -224,6 +282,15 @@ pub extern "C" fn da_log_set_file(path: *const c_char) -> i32 {
             -1
         }
     }
+}
+
+/// 设置日志时间戳的时区偏移（秒，东八区是 28800）。壳子启动时调一次；
+/// 不调就按 UTC 记，日志里也看得懂，只是要心算。
+#[no_mangle]
+pub extern "C" fn da_log_set_timezone_offset(seconds: i32) -> i32 {
+    use std::sync::atomic::Ordering;
+    LOG_TZ_OFFSET.store(seconds, Ordering::Relaxed);
+    0
 }
 
 /// 懒初始化：FFI 入口第一次被调用时装上，不用壳子额外调。

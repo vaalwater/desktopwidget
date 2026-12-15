@@ -438,7 +438,12 @@ fn host_loop(
                                 break;
                             }
                         }
-                        Ok(None) => continue,
+                        // 读超时：底层一般已经阻塞过（TCP 200ms / 直连 200ms 分片），
+                        // 但管道这类实现会立刻返回 WouldBlock，纯忙等会一直烧一个核。
+                        Ok(None) => {
+                            thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
                         Err(e) => {
                             log::warn!("游戏: 连接 #{id} 读取结束: {e}");
                             let _ = tx.send(Inbound {
