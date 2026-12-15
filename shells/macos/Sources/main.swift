@@ -652,8 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 互传服务开机即启动并立即广播：即使没打开网上邻居，Mac 也要能在手机端显示在线。
         _ = da_transfer_start(newShell)
         _ = da_transfer_announce(newShell)
-        // 直连是会话级开关：不记忆、不开机自启，只在用户于面板里手动勾上时运行。
-        UserDefaults.standard.set(false, forKey: "daMacDirectLinkEnabled")
+        // 直连是会话级开关：不记忆、不开机自启，只在用户于面板里手动打开时运行。
         // 调试钩子：`DA_WEATHER_AUDIO=1`（bit0 雨 bit1 风 bit2 水）开机即开天气床。
         if let raw = ProcessInfo.processInfo.environment["DA_WEATHER_AUDIO"],
            let mask = UInt32(raw) {

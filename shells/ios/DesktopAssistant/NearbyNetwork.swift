@@ -8,8 +8,6 @@ final class NetworkStatus: ObservableObject {
     static let shared = NetworkStatus()
 
     @Published private(set) var wifiConnected = true
-    /// 第一次网络状态回来之前不当成「无 Wi-Fi」，避免进页面闪一下红字。
-    @Published private(set) var checked = false
 
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "com.ziwoo.docklet.network")
@@ -19,7 +17,6 @@ final class NetworkStatus: ObservableObject {
             let onWifi = path.status == .satisfied && path.usesInterfaceType(.wifi)
             Task { @MainActor in
                 guard let self else { return }
-                self.checked = true
                 if self.wifiConnected != onWifi { self.wifiConnected = onWifi }
             }
         }

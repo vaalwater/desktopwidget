@@ -1071,45 +1071,6 @@ struct NearbyView: View {
         .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private var noWiFiState: some View {
-        VStack(spacing: 18) {
-            Image(systemName: "wifi.slash")
-                .font(.system(size: 44, weight: .light))
-                .foregroundStyle(.white.opacity(0.7))
-            VStack(spacing: 6) {
-                Text("无 Wi-Fi")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                Text("手机没有连接到 Wi-Fi，现在扫描不到附近的 Mac 或 iPhone。连上同一 Wi-Fi 后回来就行。")
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.65))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
-            }
-            Toggle(isOn: Binding(
-                get: { direct.enabled },
-                set: { direct.setEnabled($0) }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("无路由器直连", systemImage: "dot.radiowaves.left.and.right")
-                        .font(.subheadline.weight(.medium))
-                    Text(direct.enabled ? "已开启，可以扫描附近设备" : "关闭时会停止扫描与广播")
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.5))
-                }
-            }
-            .toggleStyle(.switch)
-            .padding(.horizontal, 34)
-
-            Text("两台苹果设备可以不经过路由器直接互连（AWDL / Network framework）。传送文件和局域网聚会都需要打开这个开关，默认关闭，可在「通用设置」里改。只支持苹果设备之间。")
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.45))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
     private var emptyState: some View {
         VStack(spacing: 18) {
             Image(systemName: "iphone.radiowaves.left.and.right")

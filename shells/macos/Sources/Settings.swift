@@ -588,7 +588,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         let shortcuts = SoftButton(title: "快捷键设置…", style: .quiet, target: self, action: #selector(openShortcuts))
         column.addArrangedSubview(leadingRow(shortcuts))
 
-        let reset = SoftButton(title: "重新进入引导设置", style: .quiet, target: self, action: #selector(resetOnboarding))
+        let reset = SoftButton(title: "重新设置", style: .quiet, target: self, action: #selector(resetOnboarding))
         column.addArrangedSubview(leadingRow(reset))
         column.addArrangedSubview(noteLabel("重新走一遍昵称、权限和偏好设置。"))
 

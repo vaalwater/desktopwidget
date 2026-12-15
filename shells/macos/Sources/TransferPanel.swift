@@ -141,14 +141,9 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var directLinkDeadline: Date?
     private var directLinkTimer: Timer?
     private var directLinkAutoClosed = false
-    private static let directLinkKey = "daMacDirectLinkEnabled"
     private static let directLinkMinutesKey = "daMacDirectLinkMinutes"
     /// 0 表示不自动关闭；没有存过值时按 10 分钟。
     private static let directLinkChoices = [10, 15, 30, 60, 0]
-
-    private var directLinkEnabled: Bool {
-        UserDefaults.standard.bool(forKey: Self.directLinkKey)
-    }
 
     private var directLinkMinutes: Int {
         guard UserDefaults.standard.object(forKey: Self.directLinkMinutesKey) != nil else { return 10 }
@@ -460,7 +455,6 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     @objc private func toggleDirectLink(_ sender: NSControl) {
         let on = (sender as? NSSwitch)?.state == .on || (sender as? NSButton)?.state == .on
         directLinkAutoClosed = false
-        UserDefaults.standard.set(on, forKey: Self.directLinkKey)
         if on {
             armDirectLinkCountdown()
         } else {
@@ -503,7 +497,6 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             directLinkDeadline = nil
             directLinkAutoClosed = true
             directLinkSwitch.state = .off
-            UserDefaults.standard.set(false, forKey: Self.directLinkKey)
             applyDirectLinkRuntime(false)
             applyDirectLinkState()
             return

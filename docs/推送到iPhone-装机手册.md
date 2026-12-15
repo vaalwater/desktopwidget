@@ -80,7 +80,36 @@ nohup "./build/仔坞Docklet.app/Contents/MacOS/DesktopAssistant" > /tmp/mac-dir
 
 改了 `core/` 的话先 `cargo build --release -p da-ffi`，再 `./build.sh`。
 
-## 4. 常见报错对照
+## 4. 模拟器（跟真机是两套安装路径）
+
+模拟器不需要签名、不碰账号，但**它不会跟着真机自动更新**——很容易出现「真机已经是 23，模拟器还停在 10」，
+然后在模拟器里验着旧行为。查一眼当前版本：
+
+```bash
+D=$(xcrun simctl list devices booted -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print([x["udid"] for v in d.values() for x in v if x["state"]=="Booted"][0])')
+P=$(xcrun simctl get_app_container "$D" com.rongweiwei.docklet app)
+/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$P/Info.plist"     # 跟 Info.plist 里的版本对一下
+```
+
+要更新就两条命令：
+
+```bash
+cd shells/ios
+xcodebuild -project DesktopAssistant.xcodeproj -scheme DesktopAssistant -configuration Debug \
+  -destination 'platform=iOS Simulator,id=<模拟器 udid>' \
+  -derivedDataPath /tmp/dd-sim build
+xcrun simctl install <模拟器 udid> /tmp/dd-sim/Build/Products/Debug-iphonesimulator/DesktopAssistant.app
+xcrun simctl launch <模拟器 udid> com.rongweiwei.docklet
+```
+
+模拟器 udid 用 `xcrun simctl list devices booted` 看（形如 `605B921D-D928-4F7D-8182-3DDF9C4BE518`）。
+改过 `core/` 同样要先跑 `build-ios.sh`，它会把 `aarch64-apple-ios-sim` 那份一起重建。
+
+**模拟器验不了什么**：它没有 Wi-Fi、也没有 AWDL，`NWBrowser` 扫不到任何东西。
+所以「无路由器直连」在这里只能验 UI 与状态流转（横幅、滑动开关、显隐、倒计时、自动关闭），
+真正的发现与收发必须上真机。模拟器里也不要指望 `NetworkStatus` 报出正常的有/无网。
+
+## 5. 常见报错对照
 
 | 现象 | 真实原因 | 处理 |
 | --- | --- | --- |
@@ -90,8 +119,9 @@ nohup "./build/仔坞Docklet.app/Contents/MacOS/DesktopAssistant" > /tmp/mac-dir
 | `This device is not currently reachable (CoreDeviceError 1011)` | 手机锁屏 / 休眠 / USB 抖了 | 唤醒解锁重插，再跑一次 |
 | 装完行为没变 | 装的是旧包，或核心没重编 | 看脚本最后打印的版本号；确认 `build-ios.sh` 跑过 |
 | 手机 App 一断开就退 | `devicectl --console` 进程被回收会连带杀掉 App | 调试才挂 console，平时直接 `device process launch` |
+| 模拟器里行为是老样子 | 真机和模拟器两套安装路径，模拟器不会自动跟着更新 | 按 §4 重新 `simctl install`，先看 `CFBundleVersion` 对不对 |
 
-## 5. 联调要看的两份日志
+## 6. 联调要看的两份日志
 
 - Mac：`/tmp/mac-direct.log`（含 `direct:` 前缀的 NSLog、Rust `eprintln!`）
 - 手机：`xcrun devicectl device process launch --console --device <udid> com.rongweiwei.docklet`（仅调试时用）

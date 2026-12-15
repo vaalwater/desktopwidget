@@ -111,9 +111,13 @@ final class DirectPeerLink {
     private let sendQueue = DispatchQueue(label: "docklet.direct.send")
     private var closing = false
 
-    init(connection: NWConnection, initiator: String) {
+    /// 这条链路是不是我们自己拨出去的：通道号按奇偶分给两端，靠它定自己用哪一边。
+    let outbound: Bool
+
+    init(connection: NWConnection, initiator: String, outbound: Bool) {
         self.connection = connection
         self.initiator = initiator
+        self.outbound = outbound
     }
 
     func send(_ frame: Data) {
@@ -174,7 +178,15 @@ final class DirectLinkService: NSObject {
     private var links: [String: DirectPeerLink] = [:]
     /// 还没握手的连接，按对象身份索引，hello 到了再挂到 links 上。
     private var unbound: [ObjectIdentifier: DirectPeerLink] = [:]
-    private var channels: [UInt32: DirectChannel] = [:]
+    /// 通道的键。通道号是每台设备自己分配的，只拿通道号当 key 会串台：
+    /// 两台设备都用 2 号，或者同一条链路上两边各自开的第一条都是 2 号，
+    /// 后来的会把先来的覆盖掉，数据就投喂给错的通道了。
+    private struct ChannelKey: Hashable {
+        let peer: String
+        let id: UInt32
+        let inbound: Bool
+    }
+    private var channels: [ChannelKey: DirectChannel] = [:]
     /// 发现到但还没连上的设备，心跳时拿来重连。
     /// 网络路径变化（拔网线 / 断 Wi-Fi / 连上路由）时要整层重建。
     private var pathMonitor: NWPathMonitor?
@@ -404,7 +416,8 @@ final class DirectLinkService: NSObject {
             return
         }
         // initiator 为空表示对端连进来的，握手前还不知道它是谁。
-        let link = DirectPeerLink(connection: connection, initiator: initiator ?? "")
+        // 有 initiator 说明是我们拨出去的；nil 是对端连进来。
+        let link = DirectPeerLink(connection: connection, initiator: initiator ?? "", outbound: initiator != nil)
         lock.lock()
         unbound[ObjectIdentifier(link)] = link
         lock.unlock()
@@ -490,6 +503,22 @@ final class DirectLinkService: NSObject {
         lock.unlock()
         link.close()
         victims.forEach { $0.markClosed() }
+    }
+
+    private func link(for peer: String) -> DirectPeerLink? {
+        lock.lock()
+        defer { lock.unlock() }
+        return links[peer]
+    }
+
+    /// 数据帧只带通道号，不知道是哪边开的：先按对端开的找，再按自己开的找。
+    private func channel(for link: DirectPeerLink, id: UInt32) -> DirectChannel? {
+        guard let pid = link.peerID else { return nil }
+        lock.lock()
+        let ch = channels[ChannelKey(peer: pid, id: id, inbound: true)]
+            ?? channels[ChannelKey(peer: pid, id: id, inbound: false)]
+        lock.unlock()
+        return ch
     }
 
     /// 取走某个设备名下所有通道（调用方持锁）。
@@ -599,11 +628,13 @@ final class DirectLinkService: NSObject {
             bind(link, peerID: pid, name: name, plat: plat)
 
         case dlKindOpen:
-            guard let pid = link.peerID else { return }
+            guard let pid = link.peerID, chanID != 0 else { return }
+            let key = ChannelKey(peer: pid, id: chanID, inbound: true)
             let ch = DirectChannel(id: chanID, peerID: pid, link: self)
             lock.lock()
-            channels[chanID] = ch
+            let replaced = channels.updateValue(ch, forKey: key)
             lock.unlock()
+            replaced?.markClosed()
             // 对端开了一条通道：建队列交给 Rust 服务。
             let rc: Int32
             if isShell, let core {
@@ -616,21 +647,21 @@ final class DirectLinkService: NSObject {
             if rc != 0 {
                 Self.log.error("serve direct failed: \(rc, privacy: .public)")
                 lock.lock()
-                channels.removeValue(forKey: chanID)
+                channels.removeValue(forKey: key)
                 lock.unlock()
                 ch.markClosed()
             }
             if !payload.isEmpty { ch.push(payload) }
 
         case dlKindData:
-            lock.lock()
-            let ch = channels[chanID]
-            lock.unlock()
-            ch?.push(payload)
+            channel(for: link, id: chanID)?.push(payload)
 
         case dlKindClose:
             lock.lock()
-            let ch = channels.removeValue(forKey: chanID)
+            var ch = channels.removeValue(forKey: ChannelKey(peer: link.peerID ?? "", id: chanID, inbound: true))
+            if ch == nil {
+                ch = channels.removeValue(forKey: ChannelKey(peer: link.peerID ?? "", id: chanID, inbound: false))
+            }
             lock.unlock()
             ch?.markClosed()
 
@@ -692,19 +723,23 @@ final class DirectLinkService: NSObject {
         lock.unlock()
         guard connected else { return nil }
 
+        // 通道号两端一起用，靠奇偶分开：拨号方用奇数，被连方用偶数。
+        // 两边的计数器各走各的，但奇偶互斥，同一条链路上就不会撞号。
+        let initiator = link(for: coreID)?.outbound ?? true
         var id = nextChannel
         nextChannel &+= 1
         if nextChannel == 0 { nextChannel = 1 }
-        id = (id << 1) & 0x7FFF_FFFF
-        if id == 0 { id = 2 }
+        id = (id << 1) | (initiator ? 1 : 0)
+        if id == 0 { id = 1 }
 
+        let key = ChannelKey(peer: coreID, id: id, inbound: false)
         let ch = DirectChannel(id: id, peerID: coreID, link: self)
         lock.lock()
-        channels[id] = ch
+        channels[key] = ch
         lock.unlock()
         guard send(kind: dlKindOpen, channel: id, to: coreID, payload: Data()) else {
             lock.lock()
-            channels.removeValue(forKey: id)
+            channels.removeValue(forKey: key)
             lock.unlock()
             ch.markClosed()
             return nil
