@@ -419,6 +419,8 @@ struct GameRoomView: View {
     @EnvironmentObject private var store: TransferStore
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var game = GameStore.shared
+    @ObservedObject private var net = NetworkStatus.shared
+    @ObservedObject private var direct = DirectLink.shared
     /// 开房后把端口写进发现广播；散房写回 0。
     private var gamePortBinding: some View {
         Color.clear
@@ -847,6 +849,13 @@ struct GameRoomView: View {
                         Text("让对方打开这个 App、连上同一个 Wi-Fi 再来")
                             .font(.system(size: 12))
                             .foregroundStyle(.white.opacity(0.45))
+                        if !net.wifiConnected && !direct.enabled {
+                            Text("手机现在没有 Wi-Fi：开个热点，或到设置里打开「无路由器直连」。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.orange.opacity(0.9))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 40)
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {

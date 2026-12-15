@@ -111,6 +111,7 @@ final class TransferStore: ObservableObject {
         DispatchQueue.main.async { store.coreStateChanged() }
     }
     private var powerObserver: NSObjectProtocol?
+    private var directObserver: NSObjectProtocol?
     private var lastEventSeq: UInt64 = 0
     private var peerCodes: [String: String] = [:]
 
@@ -142,6 +143,9 @@ final class TransferStore: ObservableObject {
         }
         session = s
         _ = deviceName.withCString { da_transfer_session_set_name(s, $0) }
+        // 设备 id 由本机身份公钥派生：重装/删数据后 id 会跟着身份一起变，不会出现
+        // 「id 还是旧的、钥匙是新的」这种把对端配对搞崩的组合。必须在 start 之前设置。
+        _ = DLCrypto.deviceIDHex().withCString { da_transfer_session_set_device_id(s, $0) }
         _ = da_transfer_session_start(s)
         _ = da_transfer_session_announce(s)
         // 事件驱动：core 一有变化就叫我们，不用再每秒钟拉一次快照。
@@ -167,10 +171,39 @@ final class TransferStore: ObservableObject {
         }
         timer?.tolerance = 0.2
         RunLoop.main.add(timer!, forMode: .common)
+
+        // 无路由器直连（AWDL）：开关一变就起停，别等下次启动。
+        directObserver = NotificationCenter.default.addObserver(
+            forName: .daDirectLinkChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.syncDirectLink() }
+        }
+        syncDirectLink()
+    }
+
+    /// 把会话交给直连层：本机 id + 设备名一起带过去，开关开着才真起广播。
+    func syncDirectLink() {
+        guard let session else { return }
+        var buf = [CChar](repeating: 0, count: 64)
+        guard da_transfer_session_self_id(session, &buf, buf.count) == 0 else { return }
+        let ownID = String(cString: buf)
+        DirectLinkService.shared.attach(
+            core: session,
+            localID: ownID,
+            name: deviceName,
+            platform: "ios",
+            shell: false
+        )
+        if DirectLink.shared.enabled {
+            DirectLinkService.shared.start()
+        } else {
+            DirectLinkService.shared.stop()
+        }
     }
 
     deinit {
         if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
+        if let directObserver { NotificationCenter.default.removeObserver(directObserver) }
         timer?.invalidate()
         if let session { da_transfer_session_free(session) }
     }

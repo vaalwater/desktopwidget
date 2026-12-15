@@ -647,9 +647,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(
             forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main
         ) { [weak self] _ in self?.applyPowerPolicy() }
+        // 设备 id 由本机身份公钥派生，必须在互传服务启动之前交给 core。
+        _ = DLCrypto.deviceIDHex().withCString { da_shell_set_device_id(newShell, $0) }
         // 互传服务开机即启动并立即广播：即使没打开网上邻居，Mac 也要能在手机端显示在线。
         _ = da_transfer_start(newShell)
         _ = da_transfer_announce(newShell)
+        // 直连是会话级开关：不记忆、不开机自启，只在用户于面板里手动勾上时运行。
+        UserDefaults.standard.set(false, forKey: "daMacDirectLinkEnabled")
         // 调试钩子：`DA_WEATHER_AUDIO=1`（bit0 雨 bit1 风 bit2 水）开机即开天气床。
         if let raw = ProcessInfo.processInfo.environment["DA_WEATHER_AUDIO"],
            let mask = UInt32(raw) {

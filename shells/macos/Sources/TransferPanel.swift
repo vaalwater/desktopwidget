@@ -5,6 +5,7 @@
 
 import AppKit
 import CoreText
+import Network
 import PDFKit
 
 private struct Conversation {
@@ -114,6 +115,8 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var lastConvSig = ""
     private var lastMsgSig = ""
     private var lastMessageCount = 0
+    /// 上一次渲染的是哪个设备的会话：切会话要贴底，别沿用上一个会话的滚动位置。
+    private var lastMsgPeerId: String?
     /// 每个气泡在文档视图里的位置，单击时用来判断点到了哪一条。
     private var messageBubbleFrames: [(row: Int, rect: NSRect)] = []
     /// 消息操作产生的临时窗口，必须强持有到关闭（关闭回调里清理临时文件）。
@@ -123,6 +126,35 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     private var timer: Timer?
     /// 面板关闭后的后台通知轮询降到 1s；面板可见时仍保持 0.5s。
     private var backgroundTick = 0
+
+    // 无路由器直连（AWDL）：临时开关，倒计时到点自动关。
+    private var directLinkSwitch: NSSwitch!
+    private var directLinkMinutesLabel: NSTextField!
+    private var directLinkMinutesPopup: NSPopUpButton!
+    private var directLinkNote: NSTextField!
+    private var directLinkTitle: NSTextField!
+    private var sidebarScroll: NSScrollView!
+    /// 本机是否有网络：有网就不该出现 AWDL 开关，恢复网络也要把直连关掉。
+    private let netMonitor = NWPathMonitor()
+    private var netOnline = true
+    private var sidebarSubtitle: NSTextField!
+    private var directLinkDeadline: Date?
+    private var directLinkTimer: Timer?
+    private var directLinkAutoClosed = false
+    private static let directLinkKey = "daMacDirectLinkEnabled"
+    private static let directLinkMinutesKey = "daMacDirectLinkMinutes"
+    /// 0 表示不自动关闭；没有存过值时按 10 分钟。
+    private static let directLinkChoices = [10, 15, 30, 60, 0]
+
+    private var directLinkEnabled: Bool {
+        UserDefaults.standard.bool(forKey: Self.directLinkKey)
+    }
+
+    private var directLinkMinutes: Int {
+        guard UserDefaults.standard.object(forKey: Self.directLinkMinutesKey) != nil else { return 10 }
+        let v = UserDefaults.standard.integer(forKey: Self.directLinkMinutesKey)
+        return Self.directLinkChoices.contains(v) ? v : 10
+    }
 
     init(shellProvider: @escaping () -> OpaquePointer?) {
         self.shellProvider = shellProvider
@@ -184,6 +216,7 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         subtitle.font = NSFont.systemFont(ofSize: 10.5)
         subtitle.textColor = .secondaryLabelColor
         sidebar.addSubview(subtitle)
+        sidebarSubtitle = subtitle
 
         // 标题右侧的小按钮：和「网上邻居」同一行，把纵向空间让给设备列表。
         let addButton = NSButton(title: "添加", target: self, action: #selector(addPeer))
@@ -225,13 +258,56 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         col.width = 204
         conversationTable.addTableColumn(col)
 
-        let scroll = NSScrollView(frame: NSRect(x: 8, y: 88, width: 204, height: 458))
+        let scroll = NSScrollView(frame: NSRect(x: 8, y: 146, width: 204, height: 400))
         scroll.documentView = conversationTable
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         sidebar.addSubview(scroll)
+        sidebarScroll = scroll
+
+        // 无路由器直连：放设备列表上方，用滑动开关。默认关，开了才露「倒计时自动关闭」。
+        directLinkTitle = NSTextField(labelWithString: "无路由器直连（AWDL）")
+        directLinkTitle.frame = NSRect(x: 12, y: 532, width: 160, height: 16)
+        directLinkTitle.font = NSFont.systemFont(ofSize: 11)
+        directLinkTitle.textColor = .secondaryLabelColor
+        sidebar.addSubview(directLinkTitle)
+
+        directLinkSwitch = NSSwitch(frame: NSRect(x: 172, y: 530, width: 36, height: 20))
+        directLinkSwitch.controlSize = .small
+        directLinkSwitch.target = self
+        directLinkSwitch.action = #selector(toggleDirectLink(_:))
+        directLinkSwitch.toolTip = "没有 Wi-Fi 时让两台苹果设备直接互传；只支持苹果设备之间"
+        directLinkSwitch.state = .off
+        sidebar.addSubview(directLinkSwitch)
+
+        directLinkMinutesLabel = NSTextField(labelWithString: "自动关闭")
+        directLinkMinutesLabel.frame = NSRect(x: 12, y: 508, width: 96, height: 16)
+        directLinkMinutesLabel.font = NSFont.systemFont(ofSize: 11)
+        directLinkMinutesLabel.textColor = .secondaryLabelColor
+        sidebar.addSubview(directLinkMinutesLabel)
+
+        directLinkMinutesPopup = NSPopUpButton(
+            frame: NSRect(x: 104, y: 506, width: 104, height: 22),
+            pullsDown: false
+        )
+        directLinkMinutesPopup.controlSize = .small
+        directLinkMinutesPopup.font = NSFont.systemFont(ofSize: 11)
+        for m in Self.directLinkChoices {
+            directLinkMinutesPopup.addItem(withTitle: m == 0 ? "不自动关闭" : "\(m) 分钟")
+        }
+        directLinkMinutesPopup.selectItem(at: Self.directLinkChoices.firstIndex(of: directLinkMinutes) ?? 0)
+        directLinkMinutesPopup.target = self
+        directLinkMinutesPopup.action = #selector(directLinkMinutesChanged(_:))
+        sidebar.addSubview(directLinkMinutesPopup)
+
+        directLinkNote = NSTextField(labelWithString: "")
+        directLinkNote.frame = NSRect(x: 12, y: 492, width: 196, height: 12)
+        directLinkNote.font = NSFont.systemFont(ofSize: 9.5)
+        directLinkNote.textColor = .tertiaryLabelColor
+        directLinkNote.lineBreakMode = .byTruncatingTail
+        sidebar.addSubview(directLinkNote)
 
         filesButton = NSButton(title: "文件", target: self, action: #selector(toggleFiles(_:)))
         filesButton.bezelStyle = .rounded
@@ -333,6 +409,155 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         chatViews = [chatTitle, chatStatus, sep, messagesScroll, emptyLabel, composer]
 
         buildFilesPane(content: content)
+
+        // 直连是「临时无网」的应急手段：默认关，且只在本机没网时才露出来。
+        directLinkSwitch.state = .off
+        applyDirectLinkState()
+        startNetworkWatch()
+    }
+
+    // MARK: - 无路由器直连（AWDL）
+
+    private func startNetworkWatch() {
+        netMonitor.pathUpdateHandler = { [weak self] path in
+            let online = path.status == .satisfied
+            DispatchQueue.main.async { self?.networkChanged(online) }
+        }
+        netMonitor.start(queue: DispatchQueue(label: "docklet.mac.network"))
+        applyDirectLinkVisibility()
+    }
+
+    private func networkChanged(_ online: Bool) {
+        guard online != netOnline else { return }
+        netOnline = online
+        // 网络回来了就不需要直连：自动关掉，避免下次无网时它还在悄悄跑。
+        if online, directLinkSwitch.state == .on {
+            directLinkSwitch.state = .off
+            toggleDirectLink(directLinkSwitch)
+        }
+        applyDirectLinkVisibility()
+    }
+
+    private func applyDirectLinkVisibility() {
+        let show = !netOnline
+        directLinkSwitch.isHidden = !show
+        directLinkTitle.isHidden = !show
+        let expanded = show && directLinkSwitch.state == .on
+        directLinkMinutesLabel.isHidden = !expanded
+        directLinkMinutesPopup.isHidden = !expanded
+        directLinkNote.isHidden = !expanded
+        if !expanded { directLinkNote.stringValue = "" }
+        // 倒计时那两行要占地方，展开时把列表压矮一点，收起来就恢复。
+        if let scroll = sidebarScroll {
+            let height: CGFloat = show ? (expanded ? 336 : 380) : 400
+            if scroll.frame.height != height {
+                scroll.frame = NSRect(x: scroll.frame.minX, y: scroll.frame.minY,
+                                      width: scroll.frame.width, height: height)
+            }
+        }
+    }
+
+    @objc private func toggleDirectLink(_ sender: NSControl) {
+        let on = (sender as? NSSwitch)?.state == .on || (sender as? NSButton)?.state == .on
+        directLinkAutoClosed = false
+        UserDefaults.standard.set(on, forKey: Self.directLinkKey)
+        if on {
+            armDirectLinkCountdown()
+        } else {
+            directLinkDeadline = nil
+            directLinkTimer?.invalidate()
+            directLinkTimer = nil
+        }
+        applyDirectLinkRuntime(on)
+        applyDirectLinkState()
+        applyDirectLinkVisibility()
+    }
+
+    @objc private func directLinkMinutesChanged(_ sender: NSPopUpButton) {
+        let idx = min(max(0, sender.indexOfSelectedItem), Self.directLinkChoices.count - 1)
+        let minutes = Self.directLinkChoices[idx]
+        UserDefaults.standard.set(minutes, forKey: Self.directLinkMinutesKey)
+        if directLinkSwitch.state == .on { armDirectLinkCountdown() }
+        applyDirectLinkState()
+    }
+
+    private func armDirectLinkCountdown() {
+        let minutes = directLinkMinutes
+        directLinkDeadline = minutes > 0 ? Date().addingTimeInterval(Double(minutes) * 60) : nil
+        directLinkTimer?.invalidate()
+        directLinkTimer = nil
+        guard directLinkDeadline != nil else { return }
+        let t = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.tickDirectLink()
+        }
+        t.tolerance = 0.3
+        directLinkTimer = t
+    }
+
+    private func tickDirectLink() {
+        guard let deadline = directLinkDeadline else { return }
+        let left = deadline.timeIntervalSinceNow
+        guard left > 0 else {
+            directLinkTimer?.invalidate()
+            directLinkTimer = nil
+            directLinkDeadline = nil
+            directLinkAutoClosed = true
+            directLinkSwitch.state = .off
+            UserDefaults.standard.set(false, forKey: Self.directLinkKey)
+            applyDirectLinkRuntime(false)
+            applyDirectLinkState()
+            return
+        }
+        directLinkNote.stringValue = "剩余 \(Self.countdownText(left)) · 到点自动关"
+    }
+
+    private func applyDirectLinkState() {
+        let on = directLinkSwitch.state == .on
+        directLinkMinutesLabel.isHidden = !on
+        directLinkMinutesPopup.isHidden = !on
+        sidebarSubtitle.stringValue = on ? "直连模式 · 仅苹果设备" : "局域网设备"
+
+        if on {
+            if let deadline = directLinkDeadline {
+                let left = deadline.timeIntervalSinceNow
+                directLinkNote.stringValue = left > 0
+                    ? "剩余 \(Self.countdownText(left)) · 到点自动关"
+                    : "正在关闭…"
+            } else {
+                directLinkNote.stringValue = "已开启 · 不自动关闭"
+            }
+            directLinkNote.textColor = .tertiaryLabelColor
+        } else if directLinkAutoClosed {
+            directLinkNote.stringValue = "倒计时结束，已自动关闭"
+            directLinkNote.textColor = .systemOrange
+        } else {
+            directLinkNote.stringValue = ""
+            directLinkNote.textColor = .tertiaryLabelColor
+        }
+    }
+
+    /// 把开关状态交给直连层：起/停 NWListener 与 NWBrowser。
+    private func applyDirectLinkRuntime(_ on: Bool) {
+        guard let shell = shellProvider() else { return }
+        var buf = [CChar](repeating: 0, count: 64)
+        let id = da_shell_self_id(shell, &buf, buf.count) == 0 ? String(cString: buf) : ""
+        DirectLinkService.shared.attach(
+            core: shell,
+            localID: id,
+            name: OnboardingWindowController.savedNickname(),
+            platform: "macos",
+            shell: true
+        )
+        if on {
+            DirectLinkService.shared.start()
+        } else {
+            DirectLinkService.shared.stop()
+        }
+    }
+
+    private static func countdownText(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 
     /// 文件页：和会话页共用右侧区域，靠显示/隐藏切换。
@@ -527,6 +752,13 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
 
         peers = obj["peers"] as? [[String: Any]] ?? []
+        // 配对时互存的口令由 core 带下来：已配对的设备直接发，不再弹框问口令。
+        for p in peers {
+            guard let pid = p["id"] as? String else { continue }
+            if let code = p["code"] as? String, code.count == 4 {
+                peerCodes[pid] = code
+            }
+        }
         jobs = obj["jobs"] as? [[String: Any]] ?? []
         // 调试钩子：`DA_DEMO_MSGS=1` 用一组固定消息替换真实数据，专做气泡布局回归
         // （样式问题往往要靠真实会话才复现，有了这个钩子就能稳定复现）。
@@ -710,7 +942,11 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         var map: [String: Conversation] = [:]
         for p in peers {
             guard let id = p["id"] as? String else { continue }
-            guard !forgottenPeers.contains(id) else { continue }
+            // 核心侧已经是信任设备（对方加我时双向配对，口令双方各留一份），
+            // 就不能再被「删除过的设备」名单挡住：否则明明配对好了还逼着输口令。
+            if forgottenPeers.contains(id) {
+                if p["trusted"] as? Bool == true { unforget(id) } else { continue }
+            }
             map[id] = Conversation(
                 id: id,
                 name: p["name"] as? String ?? "未命名",
@@ -858,13 +1094,28 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         doc.addGestureRecognizer(click)
 
         let oldCount = lastMessageCount
+        let peerChanged = lastMsgPeerId != selectedPeerId
+        // 换 documentView 会把滚动位置丢回顶部：重建前先记下用户在哪，重建后照原样回去。
+        let clip = messagesScroll.contentView
+        let oldOffset = clip.bounds.origin.y
+        let oldHeight = messagesScroll.documentView?.frame.height ?? 0
+        let wasAtBottom = oldHeight - (oldOffset + clip.bounds.height) < 40
         messagesScroll.documentView = doc
-        if list.count != oldCount || force {
-            doc.layoutSubtreeIfNeeded()
-            messagesScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, doc.frame.height - messagesScroll.contentView.bounds.height)))
-            messagesScroll.reflectScrolledClipView(messagesScroll.contentView)
+        doc.layoutSubtreeIfNeeded()
+        let maxOffset = max(0, doc.frame.height - clip.bounds.height)
+        if peerChanged || list.count != oldCount || force {
+            // 有新消息：跟到底。
+            clip.scroll(to: NSPoint(x: 0, y: maxOffset))
+        } else if wasAtBottom {
+            // 只是状态变化（发送中→已送达、失败→待发）：本来就在底部，继续贴底。
+            clip.scroll(to: NSPoint(x: 0, y: maxOffset))
+        } else {
+            // 用户停在中间看历史：保持原来的位置，别把人弹走。
+            clip.scroll(to: NSPoint(x: 0, y: min(oldOffset, maxOffset)))
         }
+        messagesScroll.reflectScrolledClipView(clip)
         lastMessageCount = list.count
+        lastMsgPeerId = selectedPeerId
     }
 
     private func isText(_ j: [String: Any]) -> Bool {
@@ -876,7 +1127,10 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         if text.contains("\n") { return maxWidth }
         let font = NSFont.systemFont(ofSize: 12.5)
         let oneLine = (text as NSString).size(withAttributes: [.font: font]).width
-        return min(maxWidth, max(96, ceil(oneLine) + 48))
+        // 底下那行「14:22 · 15:07 已送达」也得放得下，不然短消息会把送达时间截掉。
+        let metaWidth = (metaText(j) as NSString)
+            .size(withAttributes: [.font: NSFont.systemFont(ofSize: 9.5)]).width
+        return min(maxWidth, max(96, ceil(oneLine) + 48, ceil(metaWidth) + 52))
     }
 
     private func bubbleHeight(_ j: [String: Any], width: CGFloat) -> CGFloat {
@@ -989,14 +1243,49 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         return state
     }
 
-    private func metaText(_ j: [String: Any]) -> String {
-        let at = (j["updated_at"] as? NSNumber)?.doubleValue ?? 0
+    /// 格式化器只建一次：每条消息每次重建都要算宽度和文案，现建 DateFormatter 太贵。
+    private static let clockFormat: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df
+    }()
+    private static let dayFormat: DateFormatter = {
         let df = DateFormatter()
         df.dateFormat = "MM-dd HH:mm"
-        let time = at > 0 ? df.string(from: Date(timeIntervalSince1970: at)) : ""
+        return df
+    }()
+
+    /// 今天的消息只写时间，隔天才补上日期，扫一眼不会一列全是重复的日期。
+    private func stamp(_ seconds: Double) -> String {
+        guard seconds > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: seconds)
+        return Calendar.current.isDateInToday(date)
+            ? Self.clockFormat.string(from: date)
+            : Self.dayFormat.string(from: date)
+    }
+
+    /// 只取时分，用于「x 已送达」。
+    private func clock(_ seconds: Double) -> String {
+        guard seconds > 0 else { return "" }
+        return Self.clockFormat.string(from: Date(timeIntervalSince1970: seconds))
+    }
+
+    private func metaText(_ j: [String: Any]) -> String {
+        let created = (j["created_at"] as? NSNumber)?.doubleValue ?? 0
+        let updated = (j["updated_at"] as? NSNumber)?.doubleValue ?? 0
         let outgoing = (j["direction"] as? String) == "send"
-        var parts = [time]
-        if outgoing { parts.append("已发送") }
+        // 离线排队后由 core 自动补发的那几条：created_at 是用户点发送的时间，
+        // updated_at 才是真正发出去的时间，两个都写出来才看得出在队列里等了多久。
+        let wasQueued = (j["auto_sent"] as? Bool) == true
+        var parts: [String] = []
+        if wasQueued, outgoing {
+            parts.append(stamp(created > 0 ? created : updated))
+            let sent = clock(updated)
+            if !sent.isEmpty { parts.append("\(sent) 已送达") }
+        } else {
+            parts.append(stamp(updated))
+            if outgoing { parts.append("已发送") }
+        }
         if let err = j["error"] as? String, !err.isEmpty { parts.append(err) }
         return parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }

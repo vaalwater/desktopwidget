@@ -792,10 +792,15 @@ struct NearbyView: View {
     @State private var isProbing = false
     /// 侧滑删除设备前的确认：会连这台设备的消息一起删，得说清楚。
     @State private var deletingPeer: Peer?
+    @ObservedObject private var net = NetworkStatus.shared
+    @ObservedObject private var direct = DirectLink.shared
+
+    /// 没 Wi-Fi、又没开直连：页面只说「无 Wi-Fi」，不铺设备列表也不放扫描。
+    private var noWiFi: Bool { !net.wifiConnected && !direct.enabled }
 
     /// 手工探活：给记得地址的设备各发一个发现包，等一秒再拉快照。
     private func probePeers() {
-        guard !isProbing else { return }
+        guard !isProbing, !noWiFi else { return }
         isProbing = true
         store.announce()
         Task {
@@ -832,6 +837,8 @@ struct NearbyView: View {
                 .background(.ultraThinMaterial, in: Circle())
         }
         .accessibilityLabel("局域网聚会")
+        .disabled(noWiFi)
+        .opacity(noWiFi ? 0.5 : 1)
         .padding(.trailing, 8)
         Button { showScanner = true } label: {
             Image(systemName: "plus")
@@ -841,6 +848,8 @@ struct NearbyView: View {
                 .background(.ultraThinMaterial, in: Circle())
         }
         .accessibilityLabel("添加设备")
+        .disabled(noWiFi)
+        .opacity(noWiFi ? 0.5 : 1)
     }
 
     private var tableSubtitle: String {
@@ -916,6 +925,12 @@ struct NearbyView: View {
                 .padding(.bottom, 8)
             }
 
+            // 无 Wi-Fi 时不再整页替换：开关做成横幅挂在列表上方，设备列表照常显示。
+            if !net.wifiConnected {
+                noWiFiBanner
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+            }
             Group {
                 if addedPeers.isEmpty {
                     emptyState
@@ -1023,6 +1038,78 @@ struct NearbyView: View {
         }
     }
 
+    private var noWiFiBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: direct.enabled ? "dot.radiowaves.left.and.right" : "wifi.slash")
+                    .font(.footnote)
+                Text(direct.enabled ? "无 Wi-Fi · 直连模式" : "无 Wi-Fi")
+                    .font(.subheadline.weight(.semibold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.white.opacity(0.85))
+
+            Text(direct.enabled
+                 ? "正在靠无路由器直连找附近的设备，只支持苹果设备之间互连。"
+                 : "扫描不到附近的设备。两台苹果设备可以不经过路由器直连（AWDL / Network framework），只支持苹果设备之间。")
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.5))
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle(isOn: Binding(
+                get: { direct.enabled },
+                set: { direct.setEnabled($0) }
+            )) {
+                Text("无路由器直连")
+                    .font(.footnote.weight(.medium))
+            }
+            .toggleStyle(.switch)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var noWiFiState: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "wifi.slash")
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(.white.opacity(0.7))
+            VStack(spacing: 6) {
+                Text("无 Wi-Fi")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Text("手机没有连接到 Wi-Fi，现在扫描不到附近的 Mac 或 iPhone。连上同一 Wi-Fi 后回来就行。")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+            Toggle(isOn: Binding(
+                get: { direct.enabled },
+                set: { direct.setEnabled($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("无路由器直连", systemImage: "dot.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.medium))
+                    Text(direct.enabled ? "已开启，可以扫描附近设备" : "关闭时会停止扫描与广播")
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+            }
+            .toggleStyle(.switch)
+            .padding(.horizontal, 34)
+
+            Text("两台苹果设备可以不经过路由器直接互连（AWDL / Network framework）。传送文件和局域网聚会都需要打开这个开关，默认关闭，可在「通用设置」里改。只支持苹果设备之间。")
+                .font(.caption2)
+                .foregroundStyle(.white.opacity(0.45))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private var emptyState: some View {
         VStack(spacing: 18) {
             Image(systemName: "iphone.radiowaves.left.and.right")
@@ -1032,7 +1119,7 @@ struct NearbyView: View {
                 Text("还没有添加设备")
                     .font(.headline)
                     .foregroundStyle(.white)
-                Text("点右上角 +，扫描同一 Wi-Fi 下的 Mac 或 iPhone。")
+                Text("点右上角 +，扫描同一 Wi-Fi 下的 Mac 或 iPhone；没有 Wi-Fi 时先打开「无路由器直连」。")
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.65))
                     .multilineTextAlignment(.center)
@@ -1068,6 +1155,11 @@ struct ScanNearbyView: View {
     var onAdded: (Peer) -> Void
 
     @State private var debugTarget: Peer?
+    @ObservedObject private var net = NetworkStatus.shared
+    @ObservedObject private var direct = DirectLink.shared
+
+    /// 没 Wi-Fi 又没开直连：扫描页只说「无 Wi-Fi」，不发发现包。
+    private var noWiFi: Bool { !net.wifiConnected && !direct.enabled }
 
     private var candidates: [Peer] {
         store.snapshot.peers.filter { !$0.trusted }
@@ -1076,7 +1168,9 @@ struct ScanNearbyView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if candidates.isEmpty {
+                if noWiFi {
+                    noWiFiState
+                } else if candidates.isEmpty {
                     VStack(spacing: 14) {
                         ProgressView()
                         Text("正在扫描附近设备…")
@@ -1122,6 +1216,7 @@ struct ScanNearbyView: View {
                         Image(systemName: "arrow.clockwise")
                     }
                     .accessibilityLabel("重新扫描")
+                    .disabled(noWiFi)
                 }
             }
             .navigationDestination(item: $debugTarget) { peer in
@@ -1130,11 +1225,36 @@ struct ScanNearbyView: View {
                 }
             }
             .onChange(of: candidates) { maybeOpenDebugTarget() }
+            .onChange(of: noWiFi) { _, blocked in
+                // 刚连上 Wi-Fi（或刚打开直连）就补一次发现，不用手点刷新。
+                if !blocked { store.announce() }
+            }
             .onAppear {
-                store.announce()
+                if !noWiFi { store.announce() }
                 maybeOpenDebugTarget()
             }
         }
+    }
+
+    private var noWiFiState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "wifi.slash")
+                .font(.system(size: 40, weight: .light))
+                .foregroundStyle(.secondary)
+            Text("无 Wi-Fi")
+                .font(.headline)
+            Text("没有连接到 Wi-Fi，扫描不到附近设备。连上同一 Wi-Fi 后再试；两台苹果设备也可以打开「无路由器直连」面对面互传。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            Button("打开无路由器直连") {
+                direct.setEnabled(true)
+                store.announce()
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func maybeOpenDebugTarget() {

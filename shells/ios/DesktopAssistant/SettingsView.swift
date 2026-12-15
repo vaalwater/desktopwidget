@@ -18,6 +18,8 @@ struct SettingsView: View {
     @State private var pruneConfirmDays: Int?
     @State private var powerMode = PowerMode.current
     @State private var keepAwake = KeepAwake.enabled
+    @ObservedObject private var net = NetworkStatus.shared
+    @ObservedObject private var direct = DirectLink.shared
 
     /// 三档各自的说明，切档时正文跟着变。
     private var powerModeHint: String {
@@ -252,6 +254,25 @@ struct SettingsView: View {
                     Text("接收")
                 } footer: {
                     Text("收到的文件保存在「文件 → 我的 iPhone → 仔坞 → Received」。iOS 在后台会暂停局域网接收，回到前台自动恢复。")
+                }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { direct.enabled },
+                        set: { direct.setEnabled($0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("无路由器直连")
+                            Text("AWDL · 仅苹果设备")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    LabeledContent("当前网络", value: net.wifiConnected ? "Wi-Fi 已连接" : "无 Wi-Fi")
+                } header: {
+                    Text("无路由器直连（实验）")
+                } footer: {
+                    Text("默认关闭。没有 Wi-Fi、也不方便开热点时，两台苹果设备打开这个开关就能直接互连；传送文件和局域网聚会都需要它。只支持苹果设备之间，Windows 和安卓设备接不进来。开启后无线网卡会持续唤醒、比较耗电，用完记得关。")
                 }
 
                 Section {

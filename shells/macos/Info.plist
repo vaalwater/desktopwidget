@@ -28,5 +28,12 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>仔坞在网上邻居里发现附近的 Mac 或 iPhone，用于收发文件；打开「无路由器直连」后也会通过 Apple 的点对点通道直连。只在本机局域网内使用。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_ziwoo-da._tcp</string>
+		<string>_ziwoo-da._udp</string>
+	</array>
 </dict>
 </plist>
