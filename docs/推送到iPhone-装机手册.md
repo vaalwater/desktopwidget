@@ -128,3 +128,58 @@ xcrun simctl launch <模拟器 udid> com.rongweiwei.docklet
 
 直连协议：service type `_ziwoo-da._tcp`，帧格式 `4B 长度 + 4B 通道号 + 1B 类型 + 负载`，
 类型 0 data / 1 open / 2 close / 3 hello / 4 ping / 5 bye。
+
+## 7. 直连 / 聚会游戏进不去时怎么查
+
+先分清「链路没通」和「通道通了但协议层失败」，这是两套完全不同的怀疑对象。
+
+### 7.1 拿 Rust 侧日志（真机唯一可靠途径）
+
+Rust 的 `eprintln!` 进不了 iOS 系统日志，所以核心把日志同时写文件：
+App 启动时调 `da_log_set_file(<容器>/Library/Caches/da-core.log)`。
+
+```
+# 真机
+xcrun devicectl device copy from --device <UDID> \
+  --domain-type appDataContainer --domain-identifier com.rongweiwei.docklet \
+  --source "Library/Caches/da-core.log" --destination /tmp/iphone-core.log
+# 模拟器
+c=$(xcrun simctl get_app_container <SIM> com.rongweiwei.docklet data)
+tail -50 "$c/Library/Caches/da-core.log"
+```
+
+每行带 UTC 时分秒毫秒，减 8 小时换算成本地时间，能和 `log show` 对齐。
+日志是追加模式，重装后容器换了路径，拷到的才是这一轮的。
+
+### 7.2 Swift 侧探针（`[GAME]` 前缀）
+
+```
+xcrun simctl spawn <SIM> log show --last 10m \
+  --predicate 'process CONTAINS "DesktopAssistant"' --style compact | grep "\[GAME\]"
+```
+
+一条游戏通道的完整正常序列应该是：
+
+| 顺序 | 日志 | 含义 |
+| --- | --- | --- |
+| 1 | `openOutbound core=… game=yes chan=N` | 客人要开通道 |
+| 2 | `inbound open chan=N wantGame=yes host=ok` | 房主接住，并交给房主 |
+| 3 | `data 帧已投递 pid=… chan=N len=…` | Hello 字节进了通道缓冲 |
+| 4 | 核心日志 `游戏: 读线程启动 #1` | Rust 开始读 |
+| 5 | 核心日志 `游戏: hello conn=1 code=… device=…` | 房主读到了 Hello |
+| 6 | 核心日志 `游戏: 已回 accept conn=1 seat=1` | 房主回话 |
+
+断在哪一行，就查那一段：
+
+- 卡在 1 之后没有 2：open 帧没到房主。查 `send 失败: 没有到 … 的链路`、链路是否 `链路就绪`。
+- 有 2、有 3，但没有 5：**通道字节流被污染或读线程没起来**。核对「3 的 len 之和」是否等于「5 之前读回调的 n」。曾经就栽在这里：open 帧的 `game` 标记被当成数据 push 进通道，多出 4 个字节，Rust 按帧长度解析得到天文数字，直接判坏帧关连接。
+- 有 5 但没 6：房间码不符或连接已不在，看 `游戏: 房间码不符 收到 X 实际 Y`。
+- 客人侧 1 秒就失败：正常（900ms 握手超时）。如果以前要等 20 秒，是通道读一次阻塞 20s 把超时吞了，现在按 200ms 分片。
+
+逐帧日志（`发帧` / `读回调` / `data 帧已投递`）是 `debug` 级别，默认不输出；
+要开就临时改成 `notice` 重新装。
+
+### 7.3 别忘了核心要先重建
+
+改了 `core/` 之后必须 `cd core && ./build-ios.sh`，再装；只 Xcode 重编拿到的是旧静态库，
+表现是「代码看了半天没问题，但行为一点没变」。
