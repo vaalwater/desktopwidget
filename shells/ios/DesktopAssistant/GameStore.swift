@@ -1508,7 +1508,7 @@ enum PartyInvite {
             URLQueryItem(name: "addr", value: address),
             URLQueryItem(name: "from", value: from)
         ]
-        var text = comps.string ?? "\(scheme)?code=\(code)&addr=\(address)&from=\(from)"
+        let text = comps.string ?? "\(scheme)?code=\(code)&addr=\(address)&from=\(from)"
         // 给聊天窗口里一眼能读的说明行，解析时只看第一行。
         return "【聚会邀请】\(from) 开了个房间，点这里加入\n" + text
     }
