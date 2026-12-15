@@ -57,8 +57,9 @@ private func dlControlFrame(_ kind: UInt8) -> Data {
 private let dlMaxFrame = 64 * 1024
 /// 握手后每个帧的负载都走 ChaChaPoly：12 字节 nonce + 密文 + 16 字节 tag。
 private let dlProtoVersion = "ziwoo-da-v1"
-private let dlReadTimeout: TimeInterval = 20
-/// 通道读一次最多阻塞这么久就交还控制权，让 Rust 侧的 deadline 说了算。
+/// 通道读一次最多阻塞这么久就交还控制权（返回 -1 当 WouldBlock），
+/// 让 Rust 侧的 deadline 说了算。以前这里用 20 秒一次性阻塞，把上层的
+/// 900ms / 10s 超时全吞掉了。
 private let dlReadPoll: TimeInterval = 0.2
 /// 数据帧日志限流（只报前 40 条，够看清握手就够了）。
 private var dlRxDataLogged = 0
@@ -100,8 +101,7 @@ final class DirectChannel {
     func read(into buf: UnsafeMutablePointer<UInt8>, cap: Int) -> Int32 {
         cond.lock()
         defer { cond.unlock() }
-        // 一轮最多等一小片就交还 -1：Rust 侧靠 WouldBlock 自己算 deadline，
-        // 这里若一次等满 dlReadTimeout，外面的 900ms / 10s 超时全都会失真。
+        // 一轮最多等一小片就交还 -1：Rust 侧靠 WouldBlock 自己算 deadline。
         let deadline = Date().addingTimeInterval(dlReadPoll)
         while inbox.isEmpty && !closed {
             if !cond.wait(until: deadline) && inbox.isEmpty {
@@ -231,10 +231,26 @@ final class DirectLinkService: NSObject {
     /// 发现到但还没连上的设备，心跳时拿来重连。
     /// 网络路径变化（拔网线 / 断 Wi-Fi / 连上路由）时要整层重建。
     private var pathMonitor: NWPathMonitor?
+    /// 防抖：切网时接口连跳好几次，攒一次重建。
+    private var rebuildWork: DispatchWorkItem?
+    /// 上一次浏览结果的条数，仅用于日志降噪。
+    private var lastSeenCount = -1
     private var pathKey = ""
     /// 正在拨号的端点 + 起始时间，防重复拨号。
     private var dialing: [String: Date] = [:]
-    private var discovered: [String: (name: String, plat: String, at: Date, endpoint: NWEndpoint?)] = [:]
+    private var discovered: [String: Seen] = [:]
+
+    /// 发现到的一台设备。`backoff` / `lastTry` 只给「发现却没连上」的重拨用，
+    /// 不这样就会每 8 秒全量重拨一次，攒出一堆 NWConnection。
+    private struct Seen {
+        var name: String
+        var plat: String
+        /// 最后一次被浏览到的时间。
+        var at: Date
+        var endpoint: NWEndpoint?
+        var lastTry: Date
+        var backoff: TimeInterval
+    }
     private var nextChannel: UInt32 = 1
     private var heartbeat: Timer?
 
@@ -261,7 +277,27 @@ final class DirectLinkService: NSObject {
             NSLog("direct: start 跳过（core/本地 id 未就绪，或已在跑）")
             return
         }
+        _ = core
 
+        startDiscovery()
+
+        running = true
+        NSLog("direct: listener/browser 已启动, 名字=%@ id=%@", localName, localID)
+        attachConnector(core)
+        installGameConnector()
+
+        // 设备靠心跳续期；顺手把断掉的连接重连上。
+        heartbeat?.invalidate()
+        let t = Timer.scheduledTimer(withTimeInterval: dlHeartbeat, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        t.tolerance = 2
+        heartbeat = t
+        watchPath()
+    }
+
+    /// 起「发现层」：listener + browser。路径变化时只重建这两样。
+    private func startDiscovery() {
         do {
             let l = try NWListener(using: parameters)
             l.service = NWListener.Service(
@@ -295,23 +331,8 @@ final class DirectLinkService: NSObject {
         }
         b.start(queue: .main)
         browser = b
-
-        running = true
-        NSLog("direct: listener/browser 已启动, 名字=%@ id=%@", localName, localID)
-        attachConnector(core)
-        installGameConnector()
-
-        // 设备靠心跳续期；顺手把断掉的连接重连上。
-        heartbeat?.invalidate()
-        let t = Timer.scheduledTimer(withTimeInterval: dlHeartbeat, repeats: true) { [weak self] _ in
-            self?.tick()
-        }
-        t.tolerance = 2
-        heartbeat = t
-        watchPath()
     }
 
-    /// 网络一换，旧链路和旧端点全是废的：整个直连层重建一次，逼浏览器重新发现。
     private func watchPath() {
         guard pathMonitor == nil else { return }
         let pm = NWPathMonitor()
@@ -325,22 +346,39 @@ final class DirectLinkService: NSObject {
             }
             guard key != self.pathKey else { return }
             self.pathKey = key
-            NSLog("direct: 网络路径变化 → 重建直连层 (%@)", key)
-            self.restart()
+            NSLog("direct: 网络路径变化 (%@)", key)
+            self.scheduleDiscoveryRebuild()
         }
         pm.start(queue: .main)
         pathMonitor = pm
     }
 
-    private func restart() {
+    /// 网络路径变了：listener/browser 绑的是旧接口，必须重建才能重新发现。
+    /// 但已有链路不能碰 —— 整层 stop+start 会把正在进行的传输、正在打的游戏
+    /// 一起断掉（对端还显示在线，数据却发不出去）。真挂掉的连接自己会走
+    /// .failed / .cancelled，由 drop(link:) 收尾。
+    private func rebuildDiscovery() {
         guard running else { return }
-        stop()
-        start()
+        NSLog("direct: 网络路径变化 → 重建发现层（已有链路保留）")
+        listener?.cancel()
+        browser?.cancel()
+        listener = nil
+        browser = nil
+        startDiscovery()
+    }
+
+    /// 切网时接口会连跳好几次（Wi-Fi 掉 → awdl0 起来 → 再变化），
+    /// 攒 1.5 秒再重建一次，别跟着跳几次建几次。
+    private func scheduleDiscoveryRebuild() {
+        rebuildWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.rebuildDiscovery() }
+        rebuildWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
     func stop() {
-        guard running else { return }
         NSLog("direct: stop 被调用 running=%@", running ? "yes" : "no")
+        guard running else { return }
         running = false
         heartbeat?.invalidate()
         heartbeat = nil
@@ -414,8 +452,12 @@ final class DirectLinkService: NSObject {
         // 只有链路真挂着的设备才续期在线状态；断网后还一直喂 last_seen 的话，
         // 核心会永远认为对方在线，消息就发进黑洞。
         let confirmed = discovered.filter { alive.contains($0.key) }
+        let now = Date()
         let retry = discovered.filter {
-            !alive.contains($0.key) && Date().timeIntervalSince($0.value.at) < 45
+            // 只有「最近还看得见（45s 内）」且「退避时间到了」的才重拨。
+            !alive.contains($0.key)
+                && now.timeIntervalSince($0.value.at) < 45
+                && now.timeIntervalSince($0.value.lastTry) >= $0.value.backoff
         }
         lock.unlock()
 
@@ -428,14 +470,27 @@ final class DirectLinkService: NSObject {
             register(coreID: id, name: item.name, plat: item.plat)
         }
         for (id, item) in retry {
-            if let endpoint = item.endpoint { dial(pid: id, endpoint: endpoint) }
+            guard let endpoint = item.endpoint else { continue }
+            // 拨一次就把退避翻倍（上限 32s），连上之后由 bind 重置回心跳间隔。
+            lock.lock()
+            if var fresh = discovered[id] {
+                fresh.lastTry = now
+                fresh.backoff = min(32, fresh.backoff * 2)
+                discovered[id] = fresh
+            }
+            lock.unlock()
+            dial(pid: id, endpoint: endpoint)
         }
     }
 
     // MARK: - 发现与连接
 
     private func handle(_ results: Set<NWBrowser.Result>) {
-        NSLog("direct: 浏览结果 %d 条", results.count)
+        // Bonjour 结果集变动很勤，只在条数真变了的时候记一行，别刷日志。
+        if results.count != lastSeenCount {
+            lastSeenCount = results.count
+            dlTrace.debug("浏览结果 \(results.count, privacy: .public) 条")
+        }
         guard running else { return }
         for result in results {
             let pid = Self.peerID(of: result)
@@ -452,7 +507,15 @@ final class DirectLinkService: NSObject {
             let busy = dialing[key] != nil || (!pid.isEmpty && links[pid] != nil)
             if !busy { dialing[key] = Date() }
             if !pid.isEmpty {
-                discovered[pid] = (name.isEmpty ? pid : name, plat.isEmpty ? "ios" : plat, Date(), result.endpoint)
+                let old = discovered[pid]
+                discovered[pid] = Seen(
+                    name: name.isEmpty ? pid : name,
+                    plat: plat.isEmpty ? "ios" : plat,
+                    at: Date(),
+                    endpoint: result.endpoint,
+                    lastTry: old?.lastTry ?? .distantPast,
+                    backoff: old?.backoff ?? dlHeartbeat
+                )
             }
             lock.unlock()
 
@@ -544,10 +607,19 @@ final class DirectLinkService: NSObject {
             item.name = name.isEmpty ? pid : name
             item.plat = plat.isEmpty ? "ios" : plat
             item.at = Date()
+            item.lastTry = Date()
+            item.backoff = dlHeartbeat
             discovered[pid] = item
         } else {
             // 对端主动连进来的：路径里没有它的端点，靠链路本身维持在线。
-            discovered[pid] = (name.isEmpty ? pid : name, plat.isEmpty ? "ios" : plat, Date(), nil)
+            discovered[pid] = Seen(
+                name: name.isEmpty ? pid : name,
+                plat: plat.isEmpty ? "ios" : plat,
+                at: Date(),
+                endpoint: nil,
+                lastTry: Date(),
+                backoff: dlHeartbeat
+            )
         }
         lock.unlock()
 
@@ -579,14 +651,37 @@ final class DirectLinkService: NSObject {
         return links[peer]
     }
 
-    /// 数据帧只带通道号，不知道是哪边开的：先按对端开的找，再按自己开的找。
+    /// 数据帧只带通道号，得先判断它属于「对端开的」还是「本端开的」。
+    /// 通道号按奇偶分开：拨号方用奇数、被连方用偶数，看这一位就够。
+    /// （以前是先试对端、再试本端，两边号一旦撞上就会把数据投给错的通道。）
     private func channel(for link: DirectPeerLink, id: UInt32) -> DirectChannel? {
-        guard let pid = link.peerID else { return nil }
+        guard id != 0, let pid = link.peerID else { return nil }
+        // link.outbound = 这条连接是本端拨出去的 → 本端用奇数、对端用偶数。
+        let peerUsesOdd = !link.outbound
+        let inbound = (id % 2 == 1) == peerUsesOdd
         lock.lock()
-        let ch = channels[ChannelKey(peer: pid, id: id, inbound: true)]
-            ?? channels[ChannelKey(peer: pid, id: id, inbound: false)]
+        var ch = channels[ChannelKey(peer: pid, id: id, inbound: inbound)]
+        if ch == nil {
+            // 奇偶没对上：说明对端的号不按约定分配（旧版本对端、或者号被手工塞过）。
+            // 退回两边都试一次，宁可这条数据投得慢，也别直接丢掉——
+            // 同时留一条 notice，联调时一眼能看出「这里本来不该发生」。
+            let other = !inbound
+            ch = channels[ChannelKey(peer: pid, id: id, inbound: other)]
+            if ch != nil {
+                dlTrace.notice("通道号奇偶不符 pid=\(pid, privacy: .public) chan=\(id, privacy: .public) 按另一侧命中")
+            }
+        }
         lock.unlock()
         return ch
+    }
+
+    /// 通道用完就摘掉。Rust 侧 close 之后如果这里还留着引用，
+    /// 通道表会随着一局一局游戏线性变大。
+    fileprivate func forget(_ ch: DirectChannel) {
+        lock.lock()
+        let keys = channels.filter { $0.value === ch }.map(\.key)
+        keys.forEach { channels.removeValue(forKey: $0) }
+        lock.unlock()
     }
 
     /// 取走某个设备名下所有通道（调用方持锁）。
@@ -737,6 +832,9 @@ final class DirectLinkService: NSObject {
                 channels.removeValue(forKey: key)
                 lock.unlock()
                 ch.markClosed()
+                // rc<0 表示 Rust 没接管这条通道（它只在接管成功后才负责 free），
+                // 上面 passRetained 的那次引用得自己还回去，否则每失败一次漏一个对象。
+                Unmanaged.passUnretained(ch).release()
             }
             // 不要把 open 帧的 payload 塞进通道：那只是用途标记（"game"），
             // 不是数据。塞进去会让通道字节流多出 4 个字节，Rust 侧按帧长度解析
@@ -752,13 +850,12 @@ final class DirectLinkService: NSObject {
             }
 
         case dlKindClose:
-            lock.lock()
-            var ch = channels.removeValue(forKey: ChannelKey(peer: link.peerID ?? "", id: chanID, inbound: true))
-            if ch == nil {
-                ch = channels.removeValue(forKey: ChannelKey(peer: link.peerID ?? "", id: chanID, inbound: false))
+            // 以前这里用 `link.peerID ?? ""` 直接查表，未握手的链路上进来一条
+            // close 会静默匹配不到；统一走 channel(for:)，顺带校验 chanID。
+            if let ch = channel(for: link, id: chanID) {
+                forget(ch)
+                ch.markClosed()
             }
-            lock.unlock()
-            ch?.markClosed()
 
         default:
             break
@@ -840,8 +937,10 @@ final class DirectLinkService: NSObject {
         let key = ChannelKey(peer: coreID, id: id, inbound: false)
         let ch = DirectChannel(id: id, peerID: coreID, link: self)
         lock.lock()
-        channels[key] = ch
+        // 和入站那边一样：同键覆盖时把旧通道关掉，别留一个没人管的对象。
+        let replaced = channels.updateValue(ch, forKey: key)
         lock.unlock()
+        replaced?.markClosed()
         let mark = game ? Data(dlUseGame.utf8) : Data()
         NSLog("[GAME] openOutbound core=%@ game=%@ chan=%u", coreID, game ? "yes" : "no", id)
         guard send(kind: dlKindOpen, channel: id, to: coreID, payload: mark) else {
@@ -1007,6 +1106,8 @@ private func dlClose(_ stream: UnsafeMutableRawPointer?) {
     guard let stream else { return }
     let ch = Unmanaged<DirectChannel>.fromOpaque(stream).takeUnretainedValue()
     ch.markClosed()
+    // 关掉就从通道表里摘掉，否则一局一局下来表只会变长。
+    ch.link?.forget(ch)
     ch.link?.send(kind: dlKindClose, channel: ch.id, to: ch.peerID, payload: Data())
 }
 

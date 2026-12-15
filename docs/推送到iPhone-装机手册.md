@@ -183,3 +183,37 @@ xcrun simctl spawn <SIM> log show --last 10m \
 
 改了 `core/` 之后必须 `cd core && ./build-ios.sh`，再装；只 Xcode 重编拿到的是旧静态库，
 表现是「代码看了半天没问题，但行为一点没变」。
+
+### 7.4 改直连实现必须两端一起改
+
+`NearbyDirect.swift` 在 iOS 和 macOS 各有一份（两端工程结构不同，没法直接共享源文件），
+靠手工同步。只要一边改了没同步，症状就是「Mac 连得上、iPhone 连不上」这类最难查的错。
+
+约定：macOS 版只允许比 iOS 版多两处平台差异 —— `platform` 字段的值，和 `stop()` 里那句
+macOS 独有的 `NSLog`。改完任一端后跑一次校验：
+
+```bash
+./scripts/check-direct-sync.sh
+```
+
+退出码 0 表示一致，1 会把差异按 unified diff 打出来。同步的惯例是以 iOS 版为底稿：
+
+```bash
+# 改完 iOS 版之后，重新生成 macOS 版（只替换这两处平台差异）
+python3 - <<'PY'
+src='shells/ios/DesktopAssistant/NearbyDirect.swift'
+dst='shells/macos/Sources/NearbyDirect.swift'
+s=open(src).read()
+s=s.replace('    private var platform = "ios"','    private var platform = "macos"',1)
+s=s.replace('    func stop() {\n        guard running else { return }',
+            '    func stop() {\n        NSLog("direct: stop 被调用 running=%@", running ? "yes" : "no")\n        guard running else { return }',1)
+open(dst,'w').write(s)
+PY
+```
+
+### 7.5 核心日志的时间戳
+
+`da-core.log` 每行开头是 `2026-12-15 17:58:13.149 [INFO] target: msg`，**本地时间**：
+壳子启动时调 `da_log_set_timezone_offset(TimeZone.current.secondsFromGMT())`，不调就是 UTC。
+
+文件超过 1MB 会在下次启动时被挪成 `da-core.log.1`（旧的 `.1` 直接覆盖），不会无限长。
