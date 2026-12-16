@@ -13,6 +13,7 @@ fn main() {
             "holdem".into(),
             "battleship".into(),
             "airplane".to_string(), "gomoku".to_string(),
+            "bieqi".to_string(),
         ]
     } else {
         args

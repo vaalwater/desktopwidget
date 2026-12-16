@@ -254,9 +254,52 @@ fn decide_board(view: &Value) -> Option<Value> {
     Some(serde_json::json!({"act":"pass"}))
 }
 
+fn decide_chain(seat: u8, view: &Value) -> Option<Value> {
+    let _ = seat;
+    if view.get("over").map(|o| !o.is_null()).unwrap_or(false) {
+        return None;
+    }
+    if view.get("my_turn").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let legal: Vec<String> = view
+        .get("legal")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    match legal.first() {
+        Some(id) => Some(serde_json::json!({"act":"play","card":id})),
+        None => Some(serde_json::json!({"act":"pass"})),
+    }
+}
+
+fn decide_holdem(seat: u8, view: &Value) -> Option<Value> {
+    let _ = seat;
+    if view.get("over").map(|o| !o.is_null()).unwrap_or(false) {
+        return None;
+    }
+    if view.get("my_turn").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let to_call = view.get("to_call").and_then(Value::as_i64).unwrap_or(0);
+    if to_call > 0 {
+        Some(serde_json::json!({"act":"call"}))
+    } else {
+        Some(serde_json::json!({"act":"check"}))
+    }
+}
+
 fn decide(seat: u8, view: &Value) -> Option<Value> {
     if view.get("kind").and_then(Value::as_str) == Some("board") {
         return decide_board(view);
+    }
+    if view.get("kind").and_then(Value::as_str) == Some("chain") {
+        return decide_chain(seat, view);
+    }
+    if view.get("kind").and_then(Value::as_str) == Some("holdem") {
+        return decide_holdem(seat, view);
     }
     if view.get("kind").and_then(Value::as_str) == Some("trick") {
         return decide_trick(seat, view);

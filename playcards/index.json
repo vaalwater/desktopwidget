@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "rev": 10,
+  "rev": 15,
   "items": [
     {
       "id": "undercover",
@@ -32,11 +32,11 @@
     {
       "id": "holdem",
       "name": "德州扑克",
-      "sha256": "9d29df7bd4556b33406ce02a3850f9900c1dc5bf02f9dfe726cb19b775a7ee62",
+      "sha256": "cc9465052dbd8bd27e7f6556e77f6de3004c97fac804385cbf57afaa1eec1c70",
       "url": "holdem.json",
-      "min_abi": 20,
+      "min_abi": 22,
       "revoked": false,
-      "show": false
+      "show": true
     },
     {
       "id": "battleship",
@@ -62,6 +62,15 @@
       "sha256": "d92b18517bd85c52f5bee2c203f3f01fb5d8e5649abf941ef2ece87583c7b1dc",
       "url": "gomoku.json",
       "min_abi": 21,
+      "revoked": false,
+      "show": true
+    },
+    {
+      "id": "bieqi",
+      "name": "憋七",
+      "sha256": "85d3be1d8e27ccf4112b2f33c2d2a64a30d32bb857b700ffbb7f06f135db0884",
+      "url": "bieqi.json",
+      "min_abi": 22,
       "revoked": false,
       "show": true
     }

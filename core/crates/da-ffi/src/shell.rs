@@ -2209,7 +2209,7 @@ mod tests {
 
     #[test]
     fn abi_version_is_current() {
-        assert_eq!(da_abi_version(), 21);
+        assert_eq!(da_abi_version(), 22);
     }
 
     #[test]

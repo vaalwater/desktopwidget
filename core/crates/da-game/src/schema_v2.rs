@@ -90,6 +90,92 @@ pub struct V2Config {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// 憋七这类"链接龙"的参数，配置里写成 `"chain": {...}`。
+#[derive(Debug, Clone)]
+pub struct ChainSpec {
+    pub suits: Vec<String>,
+    pub start: i64,
+    pub points: i64,
+    /// 每人发几张。整副发完的话每张牌最后都能出去，憋七就没得算了。
+    pub hand: i64,
+    /// 结算公式，写在配置的 `chain.settle` 里，见 `CHAIN_SETTLES`。
+    pub settle: String,
+}
+
+/// 憋七支持的结算公式：都是"输家按手里剩牌付，赢家收池"。
+pub const CHAIN_SETTLES: [&str; 4] = [
+    "per_card",               // 剩牌数 × 每张分
+    "per_card_plus_stake",    // 剩牌数 × 每张分 + 每局底分
+    "per_card_times_stake",   // 剩牌数 × 每张分 × 每局底分
+    "stake",                  // 每个输家只付一份每局底分
+];
+
+/// 德州这类"底牌 + 公共牌比大小"的参数，配置里写成 `"holdem": {...}`。
+#[derive(Debug, Clone, Copy)]
+pub struct HoldemSpec {
+    pub small_blind: i64,
+    pub big_blind: i64,
+    pub stack: i64,
+}
+
+impl V2Config {
+    pub fn chain_spec(&self) -> ChainSpec {
+        let v = self.extra.get("chain");
+        let suits = v
+            .and_then(|c| c.get("suits"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    "spade".into(),
+                    "heart".into(),
+                    "club".into(),
+                    "diamond".into(),
+                ]
+            });
+        ChainSpec {
+            suits,
+            start: v
+                .and_then(|c| c.get("start"))
+                .and_then(Value::as_i64)
+                .unwrap_or(7),
+            points: v
+                .and_then(|c| c.get("points"))
+                .and_then(Value::as_i64)
+                .unwrap_or(1),
+            hand: v
+                .and_then(|c| c.get("hand"))
+                .and_then(Value::as_i64)
+                .unwrap_or(5)
+                .max(1),
+            settle: v
+                .and_then(|c| c.get("settle"))
+                .and_then(Value::as_str)
+                .unwrap_or("per_card_plus_stake")
+                .to_string(),
+        }
+    }
+
+    pub fn holdem_spec(&self) -> HoldemSpec {
+        let v = self.extra.get("holdem");
+        let num = |k: &str, d: i64| {
+            v.and_then(|c| c.get(k))
+                .and_then(Value::as_i64)
+                .unwrap_or(d)
+        };
+        HoldemSpec {
+            small_blind: num("small_blind", 5),
+            big_blind: num("big_blind", 10),
+            stack: num("stack", 200),
+        }
+    }
+}
+
 /// 玩法说明。配置下发的玩法必须自带这一块，否则界面上只有个名字，没人知道怎么玩。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Intro {
@@ -102,6 +188,9 @@ pub struct Intro {
     /// 容易吵起来的点（判负条件、能不能弃权之类）。
     #[serde(default)]
     pub tips: Vec<String>,
+    /// 牌型大小之类需要单独列一段的说明（德扑用）。
+    #[serde(default)]
+    pub ranks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -488,6 +577,26 @@ impl V2Config {
                 );
             }
 
+            // 链接龙 / 德州这两类自己发牌自己算账，卡牌那几段（牌堆、手牌、阶段、牌型）
+            // 都不适用，别再拿它们拦。
+            if let Some(chain) = self.extra.get("chain") {
+                // 结算公式必须是内核认识的那几种，写错别等开局才发现。
+                let settle = chain
+                    .get("settle")
+                    .and_then(Value::as_str)
+                    .unwrap_or("per_card_plus_stake");
+                if !CHAIN_SETTLES.contains(&settle) {
+                    push(
+                        "$.chain.settle",
+                        format!("未知结算公式 `{settle}`，可用：{}", CHAIN_SETTLES.join(" / ")),
+                    );
+                }
+            }
+            if self.extra.get("chain").is_some() || self.extra.get("holdem").is_some() {
+                self.check_scoring(&mut push);
+                self.check_presets(&mut push);
+                return out;
+            }
             if let Some(board) = &self.board {
                 // 棋盘玩法不洗牌、不发手牌：卡牌那几段整体不适用，别再拿它们的规则拦。
                 // 胜负也写在 `board.win` 里，上面那套 win 段不参与。

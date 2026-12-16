@@ -686,6 +686,10 @@ struct GameRoomView: View {
     private var content: some View {
         if game.mode == .idle {
             entry
+        } else if let c = game.chain {
+            chainTable(c)
+        } else if let h = game.holdem {
+            holdemTable(h)
         } else if let b = game.board {
             boardTable(b)
         } else if let d = game.ddz {
@@ -1169,6 +1173,26 @@ struct GameRoomView: View {
                             }
                         }
                     }
+                }
+                if let ranks = info?.ranks, !ranks.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("牌型从大到小")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.4))
+                        ForEach(Array(ranks.enumerated()), id: \.offset) { idx, rank in
+                            HStack(alignment: .top, spacing: 9) {
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                                    .foregroundStyle(Color(hex: 0xE8B34B))
+                                    .frame(width: 16, alignment: .leading)
+                                Text(rank)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
                 }
                 if let tips = info?.tips, !tips.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
@@ -1675,6 +1699,9 @@ struct GameRoomView: View {
 
     @State private var showPicker = false
     @State private var showRules = false
+    /// 憋七：哪几门刚接完（收牌动画中）与已经收起来的。
+    @State private var chainCollapsing: Set<String> = []
+    @State private var chainDone: Set<String> = []
     @State private var unoFlying = false
     @State private var unoFlash: Set<Int> = []
     @State private var unoBalanceNew = false
@@ -1684,6 +1711,9 @@ struct GameRoomView: View {
     @State private var ddzFlash: Set<Int> = []
     @State private var ddzBalanceNew = false
     @State private var ddzHintMiss = false
+    @State private var holdemFlying = false
+    @State private var holdemFlash: Set<Int> = []
+    @State private var holdemBalanceNew = false
     @State private var wildPick: ShedCard?
 
     private func unoColor(_ name: String) -> Color {
@@ -2484,9 +2514,14 @@ struct GameRoomView: View {
 
     private func ddzGhostCard(_ id: String) -> some View {
         let suits = ["S": "spade", "H": "heart", "C": "club", "D": "diamond"]
+        if id.hasPrefix("joker") {
+            let rank = id.contains("big") ? 17 : 16
+            return ddzMiniCard(DdzCard(id: id, suit: "joker", rank: rank,
+                                       label: DdzView.rankLabel(rank)))
+        }
         let head = String(id.prefix(1))
         let rank = Int(id.dropFirst()) ?? 0
-        return ddzMiniCard(DdzCard(id: id, suit: suits[head] ?? "joker", rank: rank,
+        return ddzMiniCard(DdzCard(id: id, suit: suits[head] ?? "spade", rank: rank,
                                    label: DdzView.rankLabel(rank)))
     }
 
@@ -3122,6 +3157,686 @@ struct GameRoomView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(active ? Color.white.opacity(0.14) : Color.clear, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+
+    // MARK: 憋七（链接龙）
+
+    private func chainTable(_ c: ChainView) -> some View {
+        let names = Dictionary(uniqueKeysWithValues: game.seats.map { ($0.seat, $0) })
+        return GeometryReader { geo in
+            // 竖屏把空间给纵向：四门并成四列，每列从上往下接；横屏反过来一行一行铺开。
+            let wide = geo.size.width > geo.size.height
+            VStack(spacing: wide ? 6 : 10) {
+                chainTopBar(c, wide: wide, names: names)
+                if wide {
+                    // 横屏够宽：四门花色一行一行往下摞，每行从左往右接。
+                    VStack(spacing: 6) {
+                        ForEach(c.chains) { slot in
+                            chainRow(slot, start: c.start)
+                        }
+                    }
+                } else {
+                    // 竖屏够高：四门花色并成四列，每列从上往下接。
+                    HStack(alignment: .top, spacing: 6) {
+                        ForEach(c.chains) { slot in
+                            chainColumn(slot, start: c.start)
+                        }
+                    }
+                    .frame(maxHeight: .infinity)
+                }
+                chainBottom(c, names: names, wide: wide)
+            }
+            .padding(.top, 6)
+            .padding(.bottom, 8)
+        }
+        .sheet(isPresented: $showRules) { rulesSheet }
+        .onChange(of: c.chains.map { "\($0.suit)-\($0.done)" }) { _, _ in
+            for slot in c.chains where slot.done {
+                guard !chainDone.contains(slot.suit) else { continue }
+                chainDone.insert(slot.suit)
+                chainCollapsing.insert(slot.suit)
+                Task { @MainActor in
+                    // 先把这一门的牌收拢，再把整条通道折成一张完成牌。
+                    try? await Task.sleep(nanoseconds: 520_000_000)
+                    withAnimation(.easeOut(duration: 0.22)) { _ = chainCollapsing.remove(slot.suit) }
+                }
+            }
+        }
+        .onChange(of: c.chains.contains(where: { $0.done })) { _, any in
+            if !any { chainDone = []; chainCollapsing = [] }
+        }
+        .onDisappear { restorePortrait() }
+    }
+
+    private func chainTopBar(_ c: ChainView, wide: Bool, names: [Int: GameSeat]) -> some View {
+        HStack(spacing: 8) {
+            Button { showRules = true } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "questionmark.circle")
+                    Text("憋七")
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.8))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.07), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Text("牌堆 \(c.pile)")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(c.pile > 0 ? .white.opacity(0.65) : Color(hex: 0xE8B34B))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Color.white.opacity(0.05), in: Capsule())
+
+            Spacer()
+
+            Text(c.over == nil ? (c.myTurn ? "轮到你了" : "等 \(names[c.turn]?.name ?? "对方")") : "本局结束")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(c.myTurn && c.over == nil ? Color(hex: 0xFF6B6B) : .white.opacity(0.55))
+
+            if game.roomTotal > 0 {
+                Text("底分 \(game.roomTotal)")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Color(hex: 0xE8B34B))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color(hex: 0xE8B34B).opacity(0.12), in: Capsule())
+            }
+
+            Button { toggleLandscape(!wide) } label: {
+                Image(systemName: wide ? "rectangle.portrait.arrowtriangle.2.inward" : "rectangle.landscape.rotate")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.8))
+                    .padding(6)
+                    .background(Color.white.opacity(0.07), in: Circle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .overlay(alignment: .bottomLeading) {
+            // 积分条：谁还剩多少分，一眼能看到；轮到谁就用红线框一下。
+            if !c.credits.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(Array(c.credits.enumerated()), id: \.offset) { seat, credit in
+                        HStack(spacing: 3) {
+                            Text(names[seat]?.name ?? "座位\(seat)")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.6))
+                            Text("\(credit)")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundStyle(Color(hex: 0xE8B34B))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.05), in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(
+                                seat == c.turn && c.over == nil ? Color(hex: 0xFF6B6B) : Color.clear,
+                                lineWidth: 1
+                            )
+                        )
+                    }
+                }
+                .padding(.top, 4)
+                .offset(y: 24)
+            }
+        }
+        .padding(.bottom, c.credits.isEmpty ? 0 : 26)
+    }
+
+    @ViewBuilder
+    private func chainBottom(_ c: ChainView, names: [Int: GameSeat], wide: Bool) -> some View {
+        if let o = c.over {
+            chainResult(o, c, names: names)
+        } else {
+            VStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(c.hand) { card in
+                            chainCardFace(card, big: wide)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(c.legal.contains(card.id) && c.myTurn ? Color(hex: 0x58D68D) : .white.opacity(0.08), lineWidth: 2)
+                                )
+                                .opacity(c.myTurn && !c.legal.contains(card.id) ? 0.55 : 1)
+                                .onTapGesture {
+                                    if c.myTurn, c.legal.contains(card.id) { game.chainPlay(card.id) }
+                                }
+                        }
+                        // 横屏高度紧，摸牌/憋牌做成一张牌大小，贴在手牌最右边，别单独占一行。
+                        if wide, c.myTurn, c.legal.isEmpty {
+                            chainActionCard(c, big: true)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                }
+                if !wide || !(c.myTurn && c.legal.isEmpty) {
+                    chainActionButton(c)
+                        .padding(.horizontal, 10)
+                }
+            }
+        }
+    }
+
+    /// 没牌可接先摸；牌堆空了才允许憋。
+    private func chainActionButton(_ c: ChainView) -> some View {
+        let title: String
+        let enabled: Bool
+        if !c.myTurn {
+            title = "等对方行动"
+            enabled = false
+        } else if !c.legal.isEmpty {
+            title = "选一张能接的牌"
+            enabled = false
+        } else if c.canDraw {
+            title = "摸一张（牌堆还剩 \(c.pile)）"
+            enabled = true
+        } else {
+            title = "憋一手（过牌）"
+            enabled = true
+        }
+        return Button {
+            guard c.myTurn, c.legal.isEmpty else { return }
+            if c.canDraw { game.chainDraw() } else { game.chainPass() }
+        } label: {
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(enabled ? .white : .white.opacity(0.45))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(
+                    enabled ? Color(hex: c.canDraw ? 0x2F5A8C : 0x8C3A3A) : Color.white.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    /// 摸一张 / 憋一手：横屏时做成一张牌，跟手牌并排。
+    private func chainActionCard(_ c: ChainView, big: Bool) -> some View {
+        let draw = c.canDraw
+        return VStack(spacing: 3) {
+            Image(systemName: draw ? "square.and.arrow.down" : "hand.raised")
+                .font(.system(size: big ? 20 : 15, weight: .semibold))
+            Text(draw ? "摸一张" : "憋一手")
+                .font(.system(size: big ? 11 : 9, weight: .semibold))
+            if draw {
+                Text("剩 \(c.pile)")
+                    .font(.system(size: 9, design: .rounded))
+                    .opacity(0.75)
+            }
+        }
+        .foregroundStyle(.white)
+        .frame(width: big ? 54 : 44, height: big ? 76 : 62)
+        .background(Color(hex: draw ? 0x2F5A8C : 0x8C3A3A), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(.white.opacity(0.35), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .onTapGesture {
+            if draw { game.chainDraw() } else { game.chainPass() }
+        }
+    }
+
+    /// 横屏的一列：花色头在上，已接的牌从上往下排。
+    private func chainColumn(_ slot: ChainSlot, start: Int) -> some View {
+        let red = slot.suit == "heart" || slot.suit == "diamond"
+        return VStack(spacing: 4) {
+            Text("\(slot.sym) \(slot.label)")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(red ? Color(hex: 0xFF8A8A) : .white.opacity(0.85))
+            if slot.started && (!slot.done || chainCollapsing.contains(slot.suit)) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 3) {
+                        ForEach(Array(slot.cards.sorted().enumerated()), id: \.offset) { _, r in
+                            Text(chainRankLabel(r))
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .frame(minWidth: 26)
+                                .padding(.vertical, 4)
+                                .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .scaleEffect(chainCollapsing.contains(slot.suit) ? 0.04 : 1, anchor: spinningAnchor(slot.suit, portrait: false))
+                .opacity(chainCollapsing.contains(slot.suit) ? 0 : 1)
+                .animation(.easeInOut(duration: 0.46), value: chainCollapsing.contains(slot.suit))
+            } else if slot.done {
+                chainDoneBadge(slot, portrait: false)
+                Spacer(minLength: 0)
+            } else {
+                Text("未开链")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.3))
+                Text(chainRankLabel(start))
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .frame(minWidth: 26)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func chainRow(_ slot: ChainSlot, start: Int) -> some View {
+        let collapsing = chainCollapsing.contains(slot.suit)
+        return HStack(spacing: 8) {
+            Text("\(slot.sym) \(slot.label)")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(slot.suit == "heart" || slot.suit == "diamond" ? Color(hex: 0xFF8A8A) : .white.opacity(0.85))
+                .frame(width: 54, alignment: .leading)
+            if slot.started && (!slot.done || collapsing) {
+                let ranks = slot.cards.sorted()
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(Array(ranks.enumerated()), id: \.offset) { _, r in
+                            Text(chainRankLabel(r))
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .frame(minWidth: 24)
+                                .padding(.vertical, 5)
+                                .padding(.horizontal, 3)
+                                .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+                .scaleEffect(collapsing ? 0.04 : 1, anchor: spinningAnchor(slot.suit, portrait: true))
+                .opacity(collapsing ? 0 : 1)
+                .animation(.easeInOut(duration: 0.46), value: collapsing)
+            } else if slot.done {
+                chainDoneBadge(slot, portrait: true)
+                Spacer()
+            } else {
+                Text("还没开链 · 出 \(chainRankLabel(start)) 起头")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.35))
+                Spacer()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 6)
+    }
+
+    /// 收牌时朝自己那一侧缩进去：竖屏往左，横屏往上。
+    private func spinningAnchor(_ suit: String, portrait: Bool) -> UnitPoint {
+        portrait ? .leading : .top
+    }
+
+    /// 一门接完（A→K 全在）后的完成牌：牌面收成一张，点一下还能展开看。
+    private func chainDoneBadge(_ slot: ChainSlot, portrait: Bool) -> some View {
+        let red = slot.suit == "heart" || slot.suit == "diamond"
+        return HStack(spacing: 5) {
+            Text(slot.sym)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(red ? Color(hex: 0xFF8A8A) : .white.opacity(0.9))
+            Text(portrait ? "\(slot.label) · A→K 已完成" : "A→K")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color(hex: 0x58D68D))
+            Image(systemName: "checkmark.seal.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(Color(hex: 0x58D68D))
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(
+            LinearGradient(
+                colors: [Color(hex: 0x58D68D).opacity(0.22), Color(hex: 0x58D68D).opacity(0.06)],
+                startPoint: .leading, endPoint: .trailing
+            ),
+            in: Capsule()
+        )
+        .overlay(Capsule().strokeBorder(Color(hex: 0x58D68D).opacity(0.4), lineWidth: 1))
+        .transition(.scale(scale: 0.7).combined(with: .opacity))
+    }
+
+    private func chainRankLabel(_ r: Int) -> String {
+        switch r {
+        case 1: return "A"
+        case 11: return "J"
+        case 12: return "Q"
+        case 13: return "K"
+        default: return "\(r)"
+        }
+    }
+
+    private func chainCardFace(_ card: ChainCard, big: Bool = false) -> some View {
+        let red = card.suit == "heart" || card.suit == "diamond"
+        return VStack(spacing: 2) {
+            Text(card.label)
+                .font(.system(size: big ? 20 : 16, weight: .bold, design: .rounded))
+            Text(card.sym)
+                .font(.system(size: big ? 15 : 12))
+        }
+        .foregroundStyle(red ? Color(hex: 0xE04B4B) : Color(hex: 0x1B2430))
+        .frame(width: big ? 54 : 44, height: big ? 76 : 62)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func chainResult(_ o: ChainOver, _ c: ChainView, names: [Int: GameSeat]) -> some View {
+        let deltas = game.lastDeltas
+        return VStack(spacing: 8) {
+            Text(o.winners.map { names[$0]?.name ?? "座位\($0)" }.joined(separator: "、") + " 剩得最少，收走这一池")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+            ForEach(Array(o.remaining.enumerated()), id: \.offset) { seat, left in
+                HStack {
+                    Text(names[seat]?.name ?? "座位\(seat)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.75))
+                    Spacer()
+                    Text("剩 \(left) 张")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.6))
+                    if let d = deltas[seat], d != 0 {
+                        Text(d > 0 ? "+\(d)" : "\(d)")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(d > 0 ? Color(hex: 0x58D68D) : Color(hex: 0xFF6B6B))
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 6)
+            }
+        }
+    }
+
+    // MARK: 德州
+
+    private func holdemTable(_ h: HoldemView) -> some View {
+        let names = Dictionary(uniqueKeysWithValues: game.seats.map { ($0.seat, $0) })
+        let deltas = game.lastDeltas
+        let moves = creditTransfers(deltas)
+        let dots = h.seats.map { row -> SeatDot in
+            let info = names[row.seat]
+            let mine = row.seat == h.seat
+            // 结算时先按老余额显示，飞完再跳到新值。
+            let fresh = h.credits.indices.contains(row.seat) ? h.credits[row.seat] : nil
+            let shown = holdemBalanceNew ? fresh : fresh.map { $0 - (deltas[row.seat] ?? 0) }
+            return SeatDot(
+                seat: row.seat,
+                name: info?.name ?? (mine ? "我" : "座位\(row.seat)"),
+                host: info?.host ?? (row.seat == 0),
+                online: info?.online ?? true,
+                alive: !row.folded,
+                tag: row.folded ? "弃牌" : nil,
+                count: nil,
+                credits: game.roomTotal > 0 && !h.credits.isEmpty ? shown : nil,
+                paused: game.pausedSeats.contains(row.seat)
+            )
+        }
+        return GeometryReader { geo in
+            // 横屏：牌桌铺开、手牌大一档，操作按钮竖在右侧。
+            let wide = geo.size.width > geo.size.height
+            VStack(spacing: wide ? 4 : 8) {
+                holdemTopBar(h, wide: wide, names: names) { toggleLandscape(!wide) }
+                if h.over != nil { holdemBanner(h, names: names) }
+                SeatRing(
+                    seats: dots,
+                    mySeat: h.seat,
+                    speaking: h.over == nil ? h.turn : nil,
+                    transfers: holdemFlying ? moves : [],
+                    flashSeats: holdemFlash
+                ) {
+                    holdemCenter(h, wide: wide)
+                }
+                .frame(maxHeight: .infinity)
+                if h.over != nil {
+                    holdemResult(names: names)
+                } else {
+                    holdemHand(h, wide: wide)
+                }
+            }
+            .padding(.top, 4)
+            .padding(.bottom, 6)
+        }
+        .task(id: "holdem-\(h.over?.pot ?? -1)-\(h.credits)") {
+            guard h.over != nil else {
+                holdemFlying = false
+                holdemFlash = []
+                holdemBalanceNew = false
+                return
+            }
+            holdemBalanceNew = false
+            holdemFlash = []
+            holdemFlying = !moves.isEmpty
+            guard holdemFlying else {
+                holdemBalanceNew = true
+                return
+            }
+            // 输家的分先飞到赢家，落袋后余额跳到新值，最后闪一下。
+            try? await Task.sleep(nanoseconds: 820_000_000)
+            withAnimation(.easeOut(duration: 0.26)) {
+                holdemBalanceNew = true
+                holdemFlying = false
+            }
+            try? await Task.sleep(nanoseconds: 170_000_000)
+            holdemFlash = Set(deltas.filter { $0.value != 0 }.keys)
+            try? await Task.sleep(nanoseconds: 620_000_000)
+            withAnimation(.easeOut(duration: 0.3)) { holdemFlash = [] }
+        }
+        .sheet(isPresented: $showRules) { rulesSheet }
+        .onDisappear { restorePortrait() }
+    }
+
+    /// 顶栏：玩法说明、第几条街、底池，右边一个横竖屏切换。
+    private func holdemTopBar(_ h: HoldemView, wide: Bool, names: [Int: GameSeat], rotate: @escaping () -> Void) -> some View {
+        let rounds = ["翻牌前", "翻牌", "转牌", "河牌"]
+        return HStack(spacing: 8) {
+            Button { showRules = true } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(h.over == nil ? "德州" : "本局结束")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.white.opacity(0.8))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.07), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Text(rounds[min(h.round, 3)])
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(Color(hex: 0x58A6FF))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color(hex: 0x58A6FF).opacity(0.15), in: Capsule())
+
+            Text("底池 \(h.pot)")
+                .font(.system(size: 12, weight: .bold, design: .rounded))
+                .foregroundStyle(Color(hex: 0xE8B34B))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(Color(hex: 0xE8B34B).opacity(0.15), in: Capsule())
+
+            Spacer()
+
+            Button(action: rotate) {
+                Image(systemName: wide ? "rectangle.portrait" : "rectangle")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .padding(6)
+                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 6)
+    }
+
+    /// 桌面中央：公共牌 + 底池 + 等谁行动。
+    private func holdemCenter(_ h: HoldemView, wide: Bool) -> some View {
+        VStack(spacing: wide ? 5 : 7) {
+            HStack(spacing: 4) {
+                ForEach(0..<5, id: \.self) { i in
+                    if i < h.community.count {
+                        chainCardFace(h.community[i], big: wide)
+                    } else {
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.white.opacity(0.12), style: StrokeStyle(lineWidth: 1, dash: [3]))
+                            .frame(width: wide ? 50 : 40, height: wide ? 70 : 56)
+                    }
+                }
+            }
+            if h.over == nil {
+                Text(h.myTurn ? "轮到你" : "等 \(holdemName(h.turn))")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(h.myTurn ? Color(hex: 0x3DDC97) : .white.opacity(0.45))
+                if h.toCall > 0 {
+                    Text("要跟 \(h.toCall)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.4))
+                }
+            }
+        }
+    }
+
+    private func holdemName(_ seat: Int) -> String {
+        if seat == game.mySeat { return "我" }
+        return game.seats.first(where: { $0.seat == seat })?.name ?? "座位\(seat)"
+    }
+
+    /// 结算横幅：谁赢、什么牌、赢多少，外加每家这一局的增减。
+    private func holdemBanner(_ h: HoldemView, names: [Int: GameSeat]) -> some View {
+        let o = h.over
+        let winNames = (o?.winners ?? []).map { names[$0]?.name ?? holdemName($0) }.joined(separator: "、")
+        return VStack(spacing: 3) {
+            HStack(spacing: 8) {
+                Text(winNames.isEmpty ? "本局结束" : "\(winNames) 赢")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(Color(hex: 0xE8B34B))
+                if let o, !o.hand.isEmpty {
+                    Text(o.hand)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+            }
+            if let o, o.won > 0 {
+                Text("底池 \(o.won)")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            if !game.lastDeltas.isEmpty {
+                Text(game.lastDeltas.filter { $0.value != 0 }.sorted { $0.key < $1.key }
+                    .map { "\(holdemName($0.key)) \($0.value > 0 ? "+" : "") \($0.value)" }
+                    .joined(separator: " · "))
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.7))
+            } else if game.roomTotal > 0 {
+                Text("这局没有产生分数变化")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            } else {
+                Text("纯玩局 · 不计分")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 7)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 6)
+    }
+
+    private func holdemResult(names: [Int: GameSeat]) -> some View {
+        VStack(spacing: 6) {
+            if game.roomTotal > 0 {
+                Text(seatBalances)
+                    .font(.system(size: 11, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            if game.isHost {
+                primaryButton(title: "再来一局", enabled: true) { game.restart() }
+                    .padding(.top, 4)
+            } else {
+                Text("等房主再开一局")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
+        }
+        .padding(.horizontal, 6)
+    }
+
+    /// 自己的底牌 + 操作按钮（跟注/过牌/加注/弃牌）。
+    private func holdemHand(_ h: HoldemView, wide: Bool) -> some View {
+        let cards = HStack(spacing: 8) {
+            ForEach(h.hand) { card in chainCardFace(card, big: wide) }
+            if h.hand.isEmpty {
+                Text("本局结束")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.4))
+            }
+        }
+        let buttons = Group {
+            if h.myTurn {
+                if wide {
+                    VStack(spacing: 4) {
+                        holdemButton("弃牌", tint: 0x8C3A3A) { game.holdem("fold") }
+                        if h.toCall > 0 {
+                            holdemButton("跟注 \(h.toCall)", tint: 0x2F6F4F) { game.holdem("call") }
+                        } else {
+                            holdemButton("过牌", tint: 0x2F4F6F) { game.holdem("check") }
+                        }
+                        holdemButton("加注 \(h.minRaise)", tint: 0x6F5A2F) { game.holdem("raise", amount: h.minRaise) }
+                    }
+                    .frame(width: 104)
+                } else {
+                    HStack(spacing: 8) {
+                        holdemButton("弃牌", tint: 0x8C3A3A) { game.holdem("fold") }
+                        if h.toCall > 0 {
+                            holdemButton("跟注 \(h.toCall)", tint: 0x2F6F4F) { game.holdem("call") }
+                        } else {
+                            holdemButton("过牌", tint: 0x2F4F6F) { game.holdem("check") }
+                        }
+                        holdemButton("加注 \(h.minRaise)", tint: 0x6F5A2F) { game.holdem("raise", amount: h.minRaise) }
+                    }
+                }
+            } else {
+                Text("等 \(holdemName(h.turn)) 行动…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+            }
+        }
+        return Group {
+            if wide {
+                HStack(alignment: .center, spacing: 8) { cards; buttons }
+            } else {
+                VStack(spacing: 8) { cards; buttons }
+            }
+        }
+        .padding(.horizontal, 6)
+    }
+
+    private func holdemButton(_ title: String, tint: UInt32, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .background(Color(hex: tint), in: RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
     }

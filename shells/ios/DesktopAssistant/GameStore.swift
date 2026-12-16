@@ -118,6 +118,83 @@ struct ShedView: Equatable {
     var credits: [Int]
 }
 
+
+/// 憋七（链接龙）里的一张牌。
+struct ChainCard: Identifiable, Equatable {
+    var id: String
+    var suit: String
+    var rank: Int
+    var label: String
+    var sym: String
+}
+
+/// 一条花色链：还没开链时 started=false，开了以后两头是 low/high。
+struct ChainSlot: Identifiable, Equatable {
+    var suit: String
+    var label: String
+    var sym: String
+    var started: Bool
+    var low: Int?
+    var high: Int?
+    var cards: [Int]
+    var done: Bool
+    var id: String { suit }
+}
+
+struct ChainOver: Equatable {
+    var remaining: [Int]
+    var winners: [Int]
+}
+
+struct ChainView: Equatable {
+    var seat: Int
+    var turn: Int
+    var myTurn: Bool
+    var start: Int
+    var perCard: Int
+    var hand: [ChainCard]
+    var legal: Set<String>
+    var chains: [ChainSlot]
+    var others: [Int: Int]
+    var passes: Int
+    var pile: Int
+    var canDraw: Bool
+    var over: ChainOver?
+    var credits: [Int]
+}
+
+/// 德州的一个座位。
+struct HoldemSeat: Identifiable, Equatable {
+    var seat: Int
+    var stack: Int
+    var bet: Int
+    var folded: Bool
+    var count: Int
+    var id: Int { seat }
+}
+
+struct HoldemOver: Equatable {
+    var winners: [Int]
+    var hand: String
+    var pot: Int
+    var won: Int
+}
+
+struct HoldemView: Equatable {
+    var seat: Int
+    var turn: Int
+    var myTurn: Bool
+    var round: Int
+    var pot: Int
+    var toCall: Int
+    var minRaise: Int
+    var hand: [ChainCard]
+    var community: [ChainCard]
+    var seats: [HoldemSeat]
+    var over: HoldemOver?
+    var credits: [Int]
+}
+
 /// 斗地主（trick 引擎）里的一张牌。
 struct DdzCard: Identifiable, Equatable {
     var id: String
@@ -376,6 +453,8 @@ struct GameInfo: Equatable, Identifiable {
     var oneLine: String = ""
     var steps: [String] = []
     var tips: [String] = []
+    /// 牌型大小说明（德扑这类需要单独讲牌型的玩法）。
+    var ranks: [String] = []
 
     init?(json: [String: Any]) {
         guard let id = json["id"] as? String, let name = json["name"] as? String else { return nil }
@@ -389,6 +468,7 @@ struct GameInfo: Equatable, Identifiable {
         oneLine = intro["one_line"] as? String ?? ""
         steps = intro["steps"] as? [String] ?? []
         tips = intro["tips"] as? [String] ?? []
+        ranks = intro["ranks"] as? [String] ?? []
     }
 }
 
@@ -446,6 +526,8 @@ final class GameStore: ObservableObject {
     @Published private(set) var ddz: DdzView?
     /// 棋盘类玩法的桌面（海战棋等）。
     @Published private(set) var board: BoardView?
+    @Published private(set) var chain: ChainView?
+    @Published private(set) var holdem: HoldemView?
     @Published private(set) var view: GameView?
     @Published private(set) var outcome: GameOutcome?
     /// 现在挂着的人（座位号）：空 = 没有暂停。
@@ -894,6 +976,8 @@ final class GameStore: ObservableObject {
         shed = nil
         ddz = nil
         board = nil
+        chain = nil
+        holdem = nil
         outcome = nil
         playing = false
         connected = false
@@ -1045,6 +1129,14 @@ final class GameStore: ObservableObject {
                 self.polling = false
                 self.connected = true
                 guard let json = self.decode(text) else { return }
+                #if DEBUG
+                // 调试用：把每帧的 kind/phase/game 记一行，排查"客人看到别人的牌桌"这类问题。
+                let kind = json["kind"] as? String ?? "-"
+                let phase = json["phase"] as? String ?? "-"
+                let gid = (json["game"] as? [String: Any])?["id"] as? String ?? "-"
+                let hasView = json["view"] != nil
+                GameStore.frameLog("c guest kind=\(kind) phase=\(phase) game=\(gid) view=\(hasView)")
+                #endif
                 self.apply(snapshot: json, isHost: false)
             }
         }
@@ -1070,19 +1162,50 @@ final class GameStore: ObservableObject {
         // 客人这边内核直接把「视图」当一帧发回来，外面没有 view 字段；房主那边是
         // 整份房间快照、视图在 snapshot["view"] 里。先分流，别拿房主的形状去套客人。
         if !isHost, snapshot["view"] == nil, snapshot["role"] as? String == "player" {
-            let isLobbyFrame = snapshot["game"] != nil || snapshot["seats"] != nil
+            // 牌桌帧和"带座位表的大厅帧"都可能有 seats：德州的视图里本来就有一排座位筹码。
+            // 所以先看它有没有视图特征（kind / self / others / chains），有的一律按牌桌处理。
+            let looksLikeTable = snapshot["kind"] != nil
+                || snapshot["self"] != nil
+                || snapshot["others"] != nil
+                || snapshot["chains"] != nil
+            let isLobbyFrame = !looksLikeTable
+                && (snapshot["game"] != nil || snapshot["seats"] != nil)
             if isLobbyFrame {
                 let phase = snapshot["phase"] as? String ?? ""
+                let gid = (snapshot["game"] as? [String: Any])?["id"] as? String ?? ""
+                if !gid.isEmpty, gid != lobbyGameId {
+                    // 换了玩法：上一局的桌子立刻收掉，别留着让人以为这局就是这个。
+                    lobbyGameId = gid
+                    playing = false
+                    board = nil
+                    shed = nil
+                    ddz = nil
+                    chain = nil
+                    holdem = nil
+                    view = nil
+                }
                 if phase == "lobby" {
                     // 回到大厅：下一局还没开，牌桌收起来。
                     playing = false
                     board = nil
                     shed = nil
                     ddz = nil
+                    chain = nil
+                    holdem = nil
                     view = nil
                 }
-            } else {
+            } else if looksLikeTable {
                 apply(viewJSON: snapshot)
+                return
+            } else {
+                // 握手、提示、暂停这类小帧：只有 role/seat/notice，既不是牌桌也不是大厅，
+                // 落到下面会被卧底那套解析器套上，屏幕上就冒出一副空卧底桌。
+                // 但这类帧里的提示（"小明暂时离桌"之类）要照常弹。
+                if let notice = snapshot["notice"] as? String, !notice.isEmpty,
+                   notice != lastNoticeSeen {
+                    lastNoticeSeen = notice
+                    self.notice = notice
+                }
                 return
             }
         }
@@ -1168,6 +1291,30 @@ final class GameStore: ObservableObject {
         apply(viewJSON: v)
     }
 
+    /// 这套程序认识的牌桌种类；卧室/UNO 的视图没有 kind，走下面的老分支。
+    static let tableKinds: Set<String> = ["chain", "holdem", "board", "trick"]
+
+    #if DEBUG
+    private static let frameLogURL = FileManager.default
+        .urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("frames.log")
+    /// 调试日志：一行一帧，追加写。
+    static func frameLog(_ line: String) {
+        let text = line + "\n"
+        guard let data = text.data(using: .utf8) else { return }
+        if let fh = try? FileHandle(forWritingTo: frameLogURL) {
+            fh.seekToEndOfFile()
+            fh.write(data)
+            try? fh.close()
+        } else {
+            try? data.write(to: frameLogURL)
+        }
+    }
+    #endif
+
+    /// 大厅帧里房主选的玩法 id，用来识别"换了玩法"。
+    private var lobbyGameId = ""
+
     private func apply(viewJSON v: [String: Any]) {
         guard let seat = v["seat"] as? Int else { return }
         // 牌桌视图里带的座位表：局中有人暂停/回来/掉线时，头像状态靠它刷新，
@@ -1179,6 +1326,29 @@ final class GameStore: ObservableObject {
                 let p = list.filter(\.paused).map(\.seat)
                 if p != pausedSeats { pausedSeats = p }
             }
+        }
+        // 不认识的牌桌：宁可停在"等人/同步中"，也别落到下面那套卧底解析器里——
+        // 新房主换了玩法、这台还没更新时，套错解析器看起来就像"在玩我是卧底"。
+        if let k = v["kind"] as? String, !Self.tableKinds.contains(k) {
+            chain = nil
+            holdem = nil
+            board = nil
+            ddz = nil
+            shed = nil
+            view = nil
+            playing = false
+            hint("这局的牌桌这台设备还不认识（\(k)），更新一下聚会玩法再进")
+            return
+        }
+        // 憋七：四门链 + 自己手里那几张。
+        if v["kind"] as? String == "chain" {
+            applyChain(v, seat: seat)
+            return
+        }
+        // 德州：底牌 + 公共牌 + 各家的筹码。
+        if v["kind"] as? String == "holdem" {
+            applyHoldem(v, seat: seat)
+            return
         }
         // 棋盘引擎的视图自带 grids/layers，形状和牌桌都不是一回事，先按 kind 摘出去。
         if v["kind"] as? String == "board" {
@@ -1198,6 +1368,9 @@ final class GameStore: ObservableObject {
             applyShed(v, seat: seat)
             return
         }
+        #if DEBUG
+        GameStore.frameLog("c applyUndercover seat=\(seat)")
+        #endif
         let me = v["self"] as? [String: Any] ?? [:]
         let phaseJSON = v["phase"] as? [String: Any] ?? [:]
         let tableJSON = v["table"] as? [String: Any] ?? [:]
@@ -1341,6 +1514,119 @@ final class GameStore: ObservableObject {
     /// 棋盘类：布一艘船（锚点 + 横竖）。位置合不合法由房主判，驳回会走 notice。
     /// 棋盘类：把一件兵器摆在 (row,col)，rot 是 90° 的旋转次数（直线兵种 0 横 1 竖）。
     /// 点的那一格直接当机头（形状兵种）；锚点由服务端反推。
+    private func applyChain(_ v: [String: Any], seat: Int) {
+        func card(_ d: [String: Any]) -> ChainCard? {
+            guard let id = d["id"] as? String else { return nil }
+            return ChainCard(
+                id: id,
+                suit: d["suit"] as? String ?? "",
+                rank: d["rank"] as? Int ?? 0,
+                label: d["label"] as? String ?? "",
+                sym: d["sym"] as? String ?? ""
+            )
+        }
+        let hand = (v["hand"] as? [[String: Any]] ?? []).compactMap(card)
+        let chains: [ChainSlot] = (v["chains"] as? [[String: Any]] ?? []).map { row in
+            ChainSlot(
+                suit: row["suit"] as? String ?? "",
+                label: row["label"] as? String ?? "",
+                sym: row["sym"] as? String ?? "",
+                started: row["started"] as? Bool ?? false,
+                low: row["low"] as? Int,
+                high: row["high"] as? Int,
+                cards: row["cards"] as? [Int] ?? [],
+                done: row["done"] as? Bool ?? false
+            )
+        }
+        var others: [Int: Int] = [:]
+        for row in v["others"] as? [[String: Any]] ?? [] {
+            if let s = row["seat"] as? Int, let c = row["count"] as? Int { others[s] = c }
+        }
+        var over: ChainOver?
+        if let o = v["over"] as? [String: Any] {
+            over = ChainOver(
+                remaining: o["remaining"] as? [Int] ?? [],
+                winners: o["winners"] as? [Int] ?? []
+            )
+        }
+        chain = ChainView(
+            seat: seat,
+            turn: v["turn"] as? Int ?? 0,
+            myTurn: v["my_turn"] as? Bool ?? false,
+            start: v["start"] as? Int ?? 7,
+            perCard: v["per_card"] as? Int ?? 1,
+            hand: hand,
+            legal: Set(v["legal"] as? [String] ?? []),
+            chains: chains,
+            others: others,
+            passes: v["passes"] as? Int ?? 0,
+            pile: v["pile"] as? Int ?? 0,
+            canDraw: v["can_draw"] as? Bool ?? false,
+            over: over,
+            credits: v["credits"] as? [Int] ?? []
+        )
+        board = nil
+        shed = nil
+        ddz = nil
+        view = nil
+        mySeat = seat
+        playing = true
+    }
+
+    private func applyHoldem(_ v: [String: Any], seat: Int) {
+        func card(_ d: [String: Any]) -> ChainCard? {
+            guard let id = d["id"] as? String else { return nil }
+            return ChainCard(
+                id: id,
+                suit: d["suit"] as? String ?? "",
+                rank: d["rank"] as? Int ?? 0,
+                label: d["label"] as? String ?? "",
+                sym: ""
+            )
+        }
+        let hand = (v["hand"] as? [[String: Any]] ?? []).compactMap(card)
+        let community = (v["community"] as? [[String: Any]] ?? []).compactMap(card)
+        let seats: [HoldemSeat] = (v["seats"] as? [[String: Any]] ?? []).map { row in
+            HoldemSeat(
+                seat: row["seat"] as? Int ?? 0,
+                stack: row["stack"] as? Int ?? 0,
+                bet: row["bet"] as? Int ?? 0,
+                folded: row["folded"] as? Bool ?? false,
+                count: row["count"] as? Int ?? 0
+            )
+        }
+        var over: HoldemOver?
+        if let o = v["over"] as? [String: Any] {
+            over = HoldemOver(
+                winners: o["winners"] as? [Int] ?? [],
+                hand: o["hand"] as? String ?? "",
+                pot: o["pot"] as? Int ?? 0,
+                won: o["won"] as? Int ?? 0
+            )
+        }
+        holdem = HoldemView(
+            seat: seat,
+            turn: v["turn"] as? Int ?? 0,
+            myTurn: v["my_turn"] as? Bool ?? false,
+            round: v["round"] as? Int ?? 0,
+            pot: v["pot"] as? Int ?? 0,
+            toCall: v["to_call"] as? Int ?? 0,
+            minRaise: v["min_raise"] as? Int ?? 0,
+            hand: hand,
+            community: community,
+            seats: seats,
+            over: over,
+            credits: v["credits"] as? [Int] ?? []
+        )
+        board = nil
+        shed = nil
+        ddz = nil
+        view = nil
+        chain = nil
+        mySeat = seat
+        playing = true
+    }
+
     func deployShip(_ ship: String, at row: Int, _ col: Int, rot: Int, byHead: Bool = false) {
         var act: [String: Any] = ["act": "deploy", "ship": ship, "rot": rot]
         if byHead {
@@ -1366,6 +1652,18 @@ final class GameStore: ObservableObject {
 
     /// 一键布阵（房主和客人都能用，走的是房主那套超时代打逻辑）。
     func autoDeploy() { send(["act": "auto_deploy"]) }
+
+    /// 憋七：出一张牌 / 摸一张 / 憋一手。
+    func chainPlay(_ id: String) { send(["act": "play", "card": id]) }
+    func chainDraw() { send(["act": "draw"]) }
+    func chainPass() { send(["act": "pass"]) }
+
+    /// 德州：弃牌、过牌、跟注、加注（加注传"加到多少"）。
+    func holdem(_ act: String, amount: Int = 0) {
+        var d: [String: Any] = ["act": act]
+        if act == "raise" { d["amount"] = amount }
+        send(d)
+    }
 
     /// 斗地主：手牌可多选，别人只给张数，桌面留着上一手和底牌。
     private func applyDdz(_ v: [String: Any], seat: Int) {

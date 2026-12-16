@@ -1023,6 +1023,171 @@ mod tests {
         // 这个全局根是同一进程里共享的：用完清掉，别让别的用例拿着一个已删目录开房。
         assert_eq!(da_game_config_set_root(std::ptr::null()), 0);
     }
+
+    /// 房主开憋七，客人拿到的每一帧都该是 chain 的牌桌，不能被兜底成卧底。
+    #[test]
+    fn bieqi_guest_sees_chain_table() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("da-ffi-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        assert_eq!(da_game_config_set_root(root.as_ptr()), 0);
+
+        let raw = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../playcards/bieqi.json"
+        ))
+        .expect("读 playcards/bieqi.json");
+        let cfg: Value = serde_json::from_slice(&raw).unwrap();
+        let id = std::ffi::CString::new(cfg["id"].as_str().unwrap()).unwrap();
+        // 清单里的哈希：用同一条命令生成，省得在这引一个新依赖。
+        let out = std::process::Command::new("shasum")
+            .arg("-a")
+            .arg("256")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../playcards/bieqi.json"))
+            .output()
+            .expect("跑 shasum");
+        let sha = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .expect("shasum 输出")
+            .to_string();
+        let sha_c = std::ffi::CString::new(sha).unwrap();
+        let name_c = std::ffi::CString::new(cfg["name"].as_str().unwrap()).unwrap();
+        let rc = da_game_config_install(
+            id.as_ptr(),
+            sha_c.as_ptr(),
+            name_c.as_ptr(),
+            22,
+            1,
+            raw.as_ptr(),
+            raw.len(),
+        );
+        assert_eq!(rc, 0, "装配置失败：{rc}");
+
+        let host = da_game_host_new(c"房主".as_ptr(), 0);
+        assert!(!host.is_null());
+        assert_eq!(da_game_host_select_game(host, id.as_ptr()), 0);
+        let port = da_game_host_port(host);
+        let code = read(|p, c| da_game_host_code(host, p, c));
+        let addr = std::ffi::CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let code_c = std::ffi::CString::new(code).unwrap();
+        let client = da_game_client_join(addr.as_ptr(), code_c.as_ptr(), c"客".as_ptr());
+        assert!(!client.is_null());
+        let ready = c"{\"act\":\"ready\",\"ready\":true}";
+        let _ = da_game_client_send(client, ready.as_ptr());
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(da_game_host_start(host), 0);
+
+        let mut kinds = Vec::new();
+        let mut buf = [0 as std::os::raw::c_char; 1 << 16];
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(40));
+            let rc = da_game_client_poll(client, buf.as_mut_ptr(), buf.len());
+            if rc != 0 {
+                continue;
+            }
+            let v: Value = serde_json::from_str(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap())
+                .unwrap_or(Value::Null);
+            if let Some(k) = v.get("kind").and_then(Value::as_str) {
+                if kinds.last().map(|s: &String| s != k).unwrap_or(true) {
+                    kinds.push(k.to_string());
+                }
+            }
+            if kinds.contains(&"chain".to_string()) {
+                break;
+            }
+        }
+        assert!(kinds.iter().any(|k| k == "chain"), "客人收到的 kind：{kinds:?}");
+        assert!(!kinds.iter().any(|k| k == "deduction"), "不该退回卧底：{kinds:?}");
+
+        da_game_client_free(client);
+        da_game_host_free(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// 房主开德州，客人拿到的每一帧都该是 holdem 的牌桌，不能被兜底成卧底。
+    #[test]
+    fn holdem_guest_sees_holdem_table() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("da-ffi-holdem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        assert_eq!(da_game_config_set_root(root.as_ptr()), 0);
+
+        let raw = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../playcards/holdem.json"
+        ))
+        .expect("读 playcards/holdem.json");
+        let cfg: Value = serde_json::from_slice(&raw).unwrap();
+        let id = std::ffi::CString::new(cfg["id"].as_str().unwrap()).unwrap();
+        // 清单里的哈希：用同一条命令生成，省得在这引一个新依赖。
+        let out = std::process::Command::new("shasum")
+            .arg("-a")
+            .arg("256")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../playcards/holdem.json"))
+            .output()
+            .expect("跑 shasum");
+        let sha = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .expect("shasum 输出")
+            .to_string();
+        let sha_c = std::ffi::CString::new(sha).unwrap();
+        let name_c = std::ffi::CString::new(cfg["name"].as_str().unwrap()).unwrap();
+        let rc = da_game_config_install(
+            id.as_ptr(),
+            sha_c.as_ptr(),
+            name_c.as_ptr(),
+            22,
+            1,
+            raw.as_ptr(),
+            raw.len(),
+        );
+        assert_eq!(rc, 0, "装配置失败：{rc}");
+
+        let host = da_game_host_new(c"房主".as_ptr(), 0);
+        assert!(!host.is_null());
+        assert_eq!(da_game_host_select_game(host, id.as_ptr()), 0);
+        let port = da_game_host_port(host);
+        let code = read(|p, c| da_game_host_code(host, p, c));
+        let addr = std::ffi::CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let code_c = std::ffi::CString::new(code).unwrap();
+        let client = da_game_client_join(addr.as_ptr(), code_c.as_ptr(), c"客".as_ptr());
+        assert!(!client.is_null());
+        let ready = c"{\"act\":\"ready\",\"ready\":true}";
+        let _ = da_game_client_send(client, ready.as_ptr());
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(da_game_host_start(host), 0);
+
+        let mut kinds = Vec::new();
+        let mut buf = [0 as std::os::raw::c_char; 1 << 16];
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(40));
+            let rc = da_game_client_poll(client, buf.as_mut_ptr(), buf.len());
+            if rc != 0 {
+                continue;
+            }
+            let v: Value = serde_json::from_str(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap())
+                .unwrap_or(Value::Null);
+            if let Some(k) = v.get("kind").and_then(Value::as_str) {
+                if kinds.last().map(|s: &String| s != k).unwrap_or(true) {
+                    kinds.push(k.to_string());
+                }
+            }
+            if kinds.contains(&"holdem".to_string()) {
+                break;
+            }
+        }
+        assert!(kinds.iter().any(|k| k == "holdem"), "客人收到的 kind：{kinds:?}");
+        assert!(!kinds.iter().any(|k| k == "deduction"), "不该退回卧底：{kinds:?}");
+
+        da_game_client_free(client);
+        da_game_host_free(host);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// 本机设备 id（身份公钥派生）。进房时随 HELLO 发给房主，

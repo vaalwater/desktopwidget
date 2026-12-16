@@ -9,9 +9,11 @@
 pub mod config;
 pub mod config_store;
 pub mod board;
+pub mod chain;
 pub mod deduction;
 pub mod engine;
 pub mod fixtures;
+pub mod holdem;
 pub mod model;
 pub mod net;
 pub mod rng;
@@ -30,7 +32,7 @@ pub use room::{LobbySeat, Msg, Room};
 
 /// 与 App 的 ABI 版本对齐（`da_abi_version` 直接返回它），配置下发用它判断 `min_abi`。
 /// 改 FFI 签名时这里和 `da_ffi.h` 一起改。
-pub const ABI_VERSION: u32 = 21;
+pub const ABI_VERSION: u32 = 22;
 
 #[cfg(test)]
 mod smoke {
