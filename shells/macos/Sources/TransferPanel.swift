@@ -86,6 +86,8 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     /// 程序化选中会话（恢复选中、刷新后重排）不应被当成用户点击，
     /// 否则每次刷新都会把文件页弹回会话页，看起来像在两张页面之间来回跳。
     private var syncingSelection = false
+    /// 「引用已复制」那类一次性提示。
+    private var toastView: NSView?
     /// `DA_DEMO_FILES=1` 只在启动后自动翻一次文件页，避免和用户操作打架。
     private var didAutoOpenFiles = false
     private var fileSort: FileSort = .time
@@ -584,7 +586,13 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         sep2.boxType = .separator
         pane.addSubview(sep2)
 
-        filesTable = NSTableView(frame: NSRect(x: 0, y: 0, width: 512, height: 0))
+        filesTable = RowMenuTableView(frame: NSRect(x: 0, y: 0, width: 512, height: 0))
+        (filesTable as? RowMenuTableView)?.rowMenuProvider = { [weak self] row in
+            guard let self else { return nil }
+            let list = self.sortedFiles()
+            guard row >= 0, row < list.count else { return nil }
+            return self.actionMenu(for: list[row])
+        }
         filesTable.rowHeight = 34
         // 不让表格按宽度拉伸列：否则最后一列（收藏）会被推到可视区外面。
         filesTable.columnAutoresizingStyle = .noColumnAutoresizing
@@ -1126,16 +1134,41 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         return min(maxWidth, max(96, ceil(oneLine) + 48, ceil(metaWidth) + 52))
     }
 
+    /// 随文件一起发的那句留言。收 / 发两侧都要显示，否则看起来像「文字丢了」。
+    private func noteText(_ j: [String: Any]) -> String? {
+        let s = ((j["note"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
+    }
+
+    private func noteHeight(_ text: String, width: CGFloat) -> CGFloat {
+        let rect = (text as NSString).boundingRect(
+            with: NSSize(width: width - 24, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: NSFont.systemFont(ofSize: 12)]
+        )
+        return min(ceil(rect.height), 60)
+    }
+
     private func bubbleHeight(_ j: [String: Any], width: CGFloat) -> CGFloat {
-        guard isText(j) else { return 84 }
+        guard isText(j) else {
+            var h: CGFloat = 84
+            if let note = noteText(j) {
+                h += noteHeight(note, width: width) + 8
+            }
+            return h
+        }
         let text = j["text"] as? String ?? ""
         let font = NSFont.systemFont(ofSize: 12.5)
-        let rect = (text as NSString).boundingRect(
+        // 邀请卡片只画第一行文字，下面还有一行按钮，得单独留高度。
+        let shown = LedgerInviteLink.ledgerID(in: text) != nil
+            ? (text.split(separator: "\n").first.map(String.init) ?? text)
+            : text
+        let rect = (shown as NSString).boundingRect(
             with: NSSize(width: width - 24, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: font]
         )
-        return max(52, ceil(rect.height) + 34)
+        return max(52, ceil(rect.height) + (LedgerInviteLink.ledgerID(in: text) != nil ? 62 : 34))
     }
 
     private func makeBubble(_ j: [String: Any], row: Int, frame: NSRect) -> MessageBubbleView {
@@ -1160,7 +1193,38 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         }
 
         if isText(j) {
-            let body = NSTextField(wrappingLabelWithString: j["text"] as? String ?? "")
+            let text = j["text"] as? String ?? ""
+            // 邀请类消息不把链接晾在气泡里：正文只留「谁把哪本共享给你」，
+            // 底下给一个按钮，点开直达那本备忘。
+            if let ledger = LedgerInviteLink.ledgerID(in: text) {
+                let head = text.split(separator: "\n").first.map(String.init) ?? "备忘邀请"
+                let body = NSTextField(wrappingLabelWithString: head)
+                body.frame = NSRect(x: 12, y: 44, width: frame.width - 24, height: frame.height - 62)
+                body.font = NSFont.systemFont(ofSize: 12.5)
+                body.textColor = .labelColor
+                body.maximumNumberOfLines = 0
+                bubble.addSubview(body)
+
+                let open = NSButton(title: "打开这份备忘", target: self, action: #selector(openInvitedLedger(_:)))
+                open.identifier = NSUserInterfaceItemIdentifier(ledger)
+                open.bezelStyle = .inline
+                open.controlSize = .small
+                open.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+                open.sizeToFit()
+                open.frame = NSRect(x: 12, y: 22, width: min(open.frame.width, frame.width - 60), height: 20)
+                bubble.addSubview(open)
+
+                let meta = NSTextField(labelWithString: metaText(j))
+                meta.frame = NSRect(x: 12, y: 4, width: frame.width - 46, height: 14)
+                meta.font = NSFont.systemFont(ofSize: 9.5)
+                meta.textColor = .tertiaryLabelColor
+                meta.lineBreakMode = .byTruncatingTail
+                bubble.addSubview(meta)
+                bubble.addSubview(favButton(j, row: row, x: frame.width - 26, y: 0))
+                return bubble
+            }
+
+            let body = NSTextField(wrappingLabelWithString: text)
             body.frame = NSRect(x: 12, y: 22, width: frame.width - 24, height: frame.height - 32)
             body.font = NSFont.systemFont(ofSize: 12.5)
             body.textColor = .labelColor
@@ -1203,6 +1267,17 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         meta.lineBreakMode = .byTruncatingTail
         bubble.addSubview(meta)
         bubble.addSubview(favButton(j, row: row, x: frame.width - 26, y: 6))
+
+        // 留言画在气泡顶部，文件名那一块整体留在下面。
+        if let note = noteText(j) {
+            let nh = noteHeight(note, width: frame.width)
+            let body = NSTextField(wrappingLabelWithString: note)
+            body.font = NSFont.systemFont(ofSize: 12)
+            body.textColor = .labelColor
+            body.maximumNumberOfLines = 3
+            body.frame = NSRect(x: 12, y: frame.height - 12 - nh, width: frame.width - 24, height: nh)
+            bubble.addSubview(body)
+        }
 
         return bubble
     }
@@ -1371,6 +1446,11 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         default:
             tf.stringValue = ""
         }
+        // 表格自己的 menu 传不到单元格里的文字控件上，右键就什么都不弹；
+        // 每个单元格（和它的 textField）各挂一份按行现拼的菜单。
+        let rowMenu = actionMenu(for: job)
+        tf.menu = rowMenu
+        cell?.menu = rowMenu
         return cell
     }
 
@@ -1794,7 +1874,14 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         let list = selectedJobs()
         guard row >= 0, row < list.count else { return }
         let job = list[row]
-        guard !isText(job) else { return }
+        if isText(job) {
+            // 文本里可能是一条「备忘邀请」：点一下就把那本备忘开出来。
+            if let text = job["text"] as? String,
+               let id = LedgerInviteLink.ledgerID(in: text) {
+                NotificationCenter.default.post(name: .daOpenLedgerRequested, object: id)
+            }
+            return
+        }
         guard let url = localURL(for: job) else {
             alertSheet("这个文件不在本机（可能是你发出去的，源文件在你自己选的位置）。")
             return
@@ -1808,6 +1895,11 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
             alertSheet("系统打不开「\(url.lastPathComponent)」，可能没有对应的 App。")
             return
         }
+    }
+
+    @objc private func openInvitedLedger(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue, !id.isEmpty else { return }
+        NotificationCenter.default.post(name: .daOpenLedgerRequested, object: id)
     }
 
     private func alertSheet(_ text: String) {
@@ -1952,6 +2044,56 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         return f.string(fromByteCount: n)
     }
 
+    @objc private func copyReference(_ sender: NSMenuItem) {
+        guard let job = sender.representedObject as? [String: Any],
+              let url = localURL(for: job)
+        else { return }
+        let link = LedgerFileRef.make(path: url.path)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(link, forType: .string)
+        showToast("引用已复制，粘到备忘里点一下就能打开")
+    }
+
+    /// 备忘里点了文件引用：把「文件」页翻出来，并选中那一条。
+    func showFiles(selecting path: String?) {
+        if panel == nil { build() }
+        show()
+        setShowingFiles(true)
+        guard let path else { return }
+        let list = sortedFiles()
+        if let index = list.firstIndex(where: { ($0["save_path"] as? String) == path }) {
+            filesTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            filesTable.scrollRowToVisible(index)
+        }
+    }
+
+    /// 底部一闪而过的提示：复制这种动作用它回一句，比弹框轻。
+    private func showToast(_ text: String) {
+        guard let panel, let content = panel.contentView else { return }
+        toastView?.removeFromSuperview()
+        let label = NSTextField(labelWithString: text)
+        label.font = NSFont.systemFont(ofSize: 11.5)
+        label.textColor = .white
+        label.alignment = .center
+        label.sizeToFit()
+        let width = label.frame.width + 26
+        let box = NSView(frame: NSRect(x: (content.bounds.width - width) / 2, y: 70, width: width, height: 28))
+        box.wantsLayer = true
+        box.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.76).cgColor
+        box.layer?.cornerRadius = 14
+        box.autoresizingMask = [.minXMargin, .maxXMargin]
+        label.frame.origin = NSPoint(x: 13, y: (28 - label.frame.height) / 2)
+        box.addSubview(label)
+        content.addSubview(box)
+        toastView = box
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self, weak box] in
+            guard let self, let box, self.toastView === box else { return }
+            box.removeFromSuperview()
+            self.toastView = nil
+        }
+    }
+
     private func prettyPath(_ p: String) -> String {
         guard !p.isEmpty else { return "未设置" }
         let home = NSHomeDirectory()
@@ -1982,6 +2124,9 @@ extension TransferPanel {
         add("分享给微信", #selector(shareToWeChat(_:)))
         if !isText(job) {
             add("打开", #selector(openJobMessage(_:)), enabled: file != nil)
+            // 把这一份文件复制成一条链接，粘进备忘里就能点开——图片直接预览，
+            // 其它类型跳到文件页并选中它。
+            add("复制引用链接", #selector(copyReference(_:)), enabled: file != nil)
             add("另存为…", #selector(saveAsMessage(_:)), enabled: file != nil)
             add("在访达中显示", #selector(revealJobFile(_:)), enabled: file != nil)
         }

@@ -187,7 +187,9 @@ impl Chain {
             {
                 let seven = rest.remove(pos);
                 if !self.hands[0].is_empty() {
-                    self.hands[0][0] = seven;
+                    // 换出来的那张回牌堆，别凭空少一张。
+                    let old = std::mem::replace(&mut self.hands[0][0], seven);
+                    rest.push(old);
                 } else {
                     self.hands[0].push(seven);
                 }

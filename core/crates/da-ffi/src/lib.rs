@@ -12,6 +12,7 @@ mod transfer_session;
 
 /// 无路由器直连（AWDL / MultipeerConnectivity）的通道桥，两个壳共用。
 mod direct;
+mod ledger;
 
 /// 局域网卡牌游戏（iOS 壳接入；纯 Rust，无渲染依赖）。
 mod game_session;

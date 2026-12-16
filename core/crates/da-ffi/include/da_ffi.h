@@ -455,6 +455,78 @@ int32_t da_game_client_config(DaGameClient *client, char *out, size_t cap);
 int32_t da_game_client_poll(DaGameClient *client, char *out, size_t cap);
 int32_t da_game_client_send(DaGameClient *client, const char *act_json);
 
+/* ------------------------------------------------------------------
+ * 共享台账（da-ledger）
+ *
+ * 两个前缀一一对应：`da_shell_ledger_*` 给 macOS（DaShell），
+ * `da_ledger_*` 给 iOS（DaTransferSession）。返回值都是 JSON。
+ * ------------------------------------------------------------------ */
+
+/* 台账列表 + 回收站 JSON */
+int32_t da_shell_ledger_list(void *handle, char *out, size_t cap);
+/* 一本台账的完整视图 JSON */
+int32_t da_shell_ledger_detail(void *handle, const char *ledger_id, char *out, size_t cap);
+/* 分享弹层设备列表 JSON */
+int32_t da_shell_ledger_peers(void *handle, const char *ledger_id, char *out, size_t cap);
+/* 新建台账 */
+int32_t da_shell_ledger_create(void *handle, const char *title, char *out, size_t cap);
+/* 加一行 */
+int32_t da_shell_ledger_add_row(void *handle, const char *ledger_id, const char *text, char *out, size_t cap);
+/* 改一行文字 */
+int32_t da_shell_ledger_set_row(void *handle, const char *ledger_id, const char *row_id, const char *text, char *out, size_t cap);
+/* 改行高亮色，空串取消 */
+int32_t da_shell_ledger_set_row_color(void *handle, const char *ledger_id, const char *row_id, const char *color, char *out, size_t cap);
+/* 删一行 */
+int32_t da_shell_ledger_remove_row(void *handle, const char *ledger_id, const char *row_id, char *out, size_t cap);
+/* 撤销删行 */
+int32_t da_shell_ledger_restore_row(void *handle, const char *ledger_id, const char *row_id, char *out, size_t cap);
+/* 邀请共享，逗号分隔设备 id */
+int32_t da_shell_ledger_share(void *handle, const char *ledger_id, const char *peer_ids_csv, char *out, size_t cap);
+/* 停止共享 */
+int32_t da_shell_ledger_unshare(void *handle, const char *ledger_id, const char *peer_id, char *out, size_t cap);
+/* 删除台账 */
+int32_t da_shell_ledger_delete(void *handle, const char *ledger_id, char *out, size_t cap);
+/* 从回收站捞回 */
+int32_t da_shell_ledger_restore_ledger(void *handle, const char *ledger_id, char *out, size_t cap);
+/* 处置冲突：mine/theirs/both */
+/* 手动同步这一本（只对在线共同所有人） */
+int32_t da_shell_ledger_sync_now(void *handle, const char *ledger_id, char *out, size_t cap);
+int32_t da_shell_ledger_resolve(void *handle, const char *ledger_id, const char *conflict_id, const char *choice, char *out, size_t cap);
+/* 对一次表，返回有变化的台账 id JSON */
+int32_t da_shell_ledger_tick(void *handle, char *out, size_t cap);
+/* 台账列表 + 回收站 JSON */
+int32_t da_ledger_list(void *handle, char *out, size_t cap);
+/* 一本台账的完整视图 JSON */
+int32_t da_ledger_detail(void *handle, const char *ledger_id, char *out, size_t cap);
+/* 分享弹层设备列表 JSON */
+int32_t da_ledger_peers(void *handle, const char *ledger_id, char *out, size_t cap);
+/* 新建台账 */
+int32_t da_ledger_create(void *handle, const char *title, char *out, size_t cap);
+/* 加一行 */
+int32_t da_ledger_add_row(void *handle, const char *ledger_id, const char *text, char *out, size_t cap);
+/* 改一行文字 */
+int32_t da_ledger_set_row(void *handle, const char *ledger_id, const char *row_id, const char *text, char *out, size_t cap);
+/* 改行高亮色，空串取消 */
+int32_t da_ledger_set_row_color(void *handle, const char *ledger_id, const char *row_id, const char *color, char *out, size_t cap);
+/* 删一行 */
+int32_t da_ledger_remove_row(void *handle, const char *ledger_id, const char *row_id, char *out, size_t cap);
+/* 撤销删行 */
+int32_t da_ledger_restore_row(void *handle, const char *ledger_id, const char *row_id, char *out, size_t cap);
+/* 邀请共享，逗号分隔设备 id */
+int32_t da_ledger_share(void *handle, const char *ledger_id, const char *peer_ids_csv, char *out, size_t cap);
+/* 停止共享 */
+int32_t da_ledger_unshare(void *handle, const char *ledger_id, const char *peer_id, char *out, size_t cap);
+/* 删除台账 */
+int32_t da_ledger_delete(void *handle, const char *ledger_id, char *out, size_t cap);
+/* 从回收站捞回 */
+int32_t da_ledger_restore_ledger(void *handle, const char *ledger_id, char *out, size_t cap);
+/* 处置冲突：mine/theirs/both */
+/* 手动同步这一本（只对在线共同所有人） */
+int32_t da_ledger_sync_now(void *handle, const char *ledger_id, char *out, size_t cap);
+int32_t da_ledger_resolve(void *handle, const char *ledger_id, const char *conflict_id, const char *choice, char *out, size_t cap);
+/* 对一次表，返回有变化的台账 id JSON */
+int32_t da_ledger_tick(void *handle, char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

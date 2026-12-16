@@ -15,9 +15,11 @@ PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/9f77d884-d
 OUT="build-signless/Build/Products/Debug-iphoneos/DesktopAssistant.app"
 
 echo "==> 编译（不签名）"
+# 关掉 Xcode 16 的「调试动态库」：Debug 会额外产出一个 DesktopAssistant.debug.dylib，
+# 用这套免账号手工签名时它拿不到有效签名，装上去就是启动即闪退（dyld: Library not loaded）。
 xcodebuild -project DesktopAssistant.xcodeproj -scheme DesktopAssistant -configuration Debug \
   -destination 'generic/platform=iOS' -derivedDataPath build-signless \
-  CODE_SIGNING_ALLOWED=NO build | tail -2
+  ENABLE_DEBUG_DYLIB=NO CODE_SIGNING_ALLOWED=NO build | tail -2
 
 echo "==> 手动签名"
 cat > /tmp/docklet-ent.plist <<EOF
@@ -38,9 +40,12 @@ cat > /tmp/docklet-ent.plist <<EOF
 EOF
 
 cp "$PROFILE" "$OUT/embedded.mobileprovision"
-codesign -f -s "$CERT" "$OUT/__preview.dylib"
-codesign -f -s "$CERT" "$OUT/DesktopAssistant.debug.dylib"
+# 先把包里所有动态库/框架/插件签一遍（xcframework 里来的 .dylib 一个都不能漏，
+# 漏一个 dyld 就报「missing code signature」），最后再签 App 本体。
+find "$OUT" -depth \( -name "*.dylib" -o -name "*.framework" -o -name "*.bundle" -o -name "*.appex" \) -print0 |
+  while IFS= read -r -d '' f; do codesign -f -s "$CERT" "$f"; done
 codesign -f -s "$CERT" --entitlements /tmp/docklet-ent.plist --generate-entitlement-der "$OUT"
+codesign --verify --deep --strict "$OUT"
 
 echo "==> 安装到 $DEVICE"
 xcrun devicectl device install app --device "$DEVICE" "$OUT" | tail -4

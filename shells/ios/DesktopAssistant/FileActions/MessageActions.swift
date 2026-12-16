@@ -2,6 +2,7 @@
 // 菜单矩阵与桌面端一致：文本 / 任意文件 / 文档 / PDF / DOCX / ZIP 各追加对应动作。
 
 import SwiftUI
+import UIKit
 
 enum FileActionSheet: Identifiable {
     case split(URL)
@@ -75,6 +76,7 @@ struct MessageActionItem: Identifiable {
     let id: String
     let title: String
     let systemImage: String
+    var enabled: Bool = true
     let run: () -> Void
 }
 
@@ -100,13 +102,26 @@ enum MessageActionCatalog {
             ]
         }
 
-        guard let url = store.localURL(for: job) else { return [] }
+        // 文件已经不在本机（重装 / 换过接收目录）时，不能把菜单留空：
+        // iOS 会弹出一个只有预览、没有任何条目的浮层，看着像「菜单位置错了、也没操作项」。
+        // 这里保留入口，但把依赖本机文件的操作灰掉。
+        guard let url = store.localURL(for: job) else {
+            return [
+                MessageActionItem(id: "missing", title: "文件已不在本机", systemImage: "exclamationmark.triangle", enabled: false) {},
+                MessageActionItem(id: "refcopy-name", title: "复制文件名", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = job.fileName
+                },
+            ]
+        }
         var items: [MessageActionItem] = [
             MessageActionItem(id: "forward", title: "转发…", systemImage: "arrowshape.turn.up.right") {
                 SheetPresentation.present(.forward(ForwardRequest(fileURL: url, text: nil, title: "转发文件")), into: sheet)
             },
             MessageActionItem(id: "share", title: "分享给微信", systemImage: "square.and.arrow.up") {
                 SheetPresentation.present(.share(DocumentDelivery.share(items: [url])), into: sheet)
+            },
+            MessageActionItem(id: "refcopy", title: "复制引用链接", systemImage: "link") {
+                UIPasteboard.general.string = LedgerFileRef.make(path: url.path)
             },
             MessageActionItem(id: "export", title: "另存为…", systemImage: "folder.badge.plus") {
                 SheetPresentation.present(.export(url), into: sheet)
@@ -160,6 +175,7 @@ struct MessageActionMenu: View {
             } label: {
                 Label(item.title, systemImage: item.systemImage)
             }
+            .disabled(!item.enabled)
         }
     }
 }

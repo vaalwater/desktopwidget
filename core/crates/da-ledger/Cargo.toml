@@ -1,0 +1,11 @@
+[package]
+name = "da-ledger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "共享台账：行模型 / 三路合并 / 冲突 / 本地存储。纯数据，不联网、不读系统时钟。"
+
+[dependencies]
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

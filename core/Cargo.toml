@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/da-types",
+    "crates/da-ledger",
     "crates/da-env",
     "crates/da-world",
     "crates/da-audio",

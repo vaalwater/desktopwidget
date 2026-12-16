@@ -81,7 +81,9 @@ fn card_json(c: &Card) -> Value {
 
 /// 一手牌的强弱：先比类别，再比踢脚。返回可比较的分数。
 fn score5(cards: &[Card]) -> (u8, Vec<i64>) {
-    let mut ranks: Vec<i64> = cards.iter().map(|c| c.rank).collect();
+    // 牌堆里 A 记 1，比大小时一律按 14 算；否则 A 会变成最小牌，顺子也会算错。
+    let norm = |r: i64| if r == 1 { 14 } else { r };
+    let mut ranks: Vec<i64> = cards.iter().map(|c| norm(c.rank)).collect();
     ranks.sort_unstable_by(|a, b| b.cmp(a));
     let mut counts: Vec<(i64, usize)> = Vec::new();
     for r in &ranks {
@@ -99,8 +101,8 @@ fn score5(cards: &[Card]) -> (u8, Vec<i64>) {
     if uniq.len() == 5 {
         if uniq[0] - uniq[4] == 4 {
             straight_high = uniq[0];
-        } else if uniq[0] == 13 && uniq[1] == 4 {
-            // A2345
+        } else if uniq[0] == 14 && uniq[1] == 5 && uniq[2] == 4 && uniq[3] == 3 && uniq[4] == 2 {
+            // A2345（轮子顺）：按 5 高算，比 23456 这类真顺子都小。
             straight_high = 5;
         }
     }
@@ -549,5 +551,95 @@ impl Holdem {
     /// 每个座位这一局投进去多少（结算时扣分用）。
     pub fn contributed(&self) -> Vec<i64> {
         self.paid.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn suited(id: &str, suit: &str, rank: i64) -> Card {
+        Card {
+            id: id.into(),
+            suit: suit.into(),
+            rank,
+            attrs: Default::default(),
+        }
+    }
+
+    #[test]
+    fn ace_is_high_not_low() {
+        // A K 7 3 2 必须赢 K Q J 9 8：A 不能当成 1。
+        let a_high = vec![
+            suited("A", "spade", 1),
+            suited("K", "heart", 13),
+            suited("7", "club", 7),
+            suited("3", "diamond", 3),
+            suited("2", "spade", 2),
+        ];
+        let k_high = vec![
+            suited("K", "heart", 13),
+            suited("Q", "spade", 12),
+            suited("J", "club", 11),
+            suited("9", "diamond", 9),
+            suited("8", "heart", 8),
+        ];
+        let (ca, ka) = score5(&a_high);
+        let (cb, kb) = score5(&k_high);
+        assert_eq!((ca, cb), (0, 0));
+        assert!(ka > kb, "A 高的散牌要更大：{ka:?} vs {kb:?}");
+    }
+
+    #[test]
+    fn royal_flush_counts_as_straight_flush() {
+        let hand = vec![
+            suited("10", "heart", 10),
+            suited("J", "heart", 11),
+            suited("Q", "heart", 12),
+            suited("K", "heart", 13),
+            suited("A", "heart", 1),
+        ];
+        let (cat, kick) = score5(&hand);
+        assert_eq!(cat, 8, "10-J-Q-K-A 同花要算同花顺");
+        assert_eq!(kick, vec![14]);
+    }
+
+    #[test]
+    fn wheel_is_five_high() {
+        let wheel = vec![
+            suited("A", "spade", 1),
+            suited("2", "heart", 2),
+            suited("3", "club", 3),
+            suited("4", "diamond", 4),
+            suited("5", "spade", 5),
+        ];
+        let (cat, kick) = score5(&wheel);
+        assert_eq!(cat, 4, "A2345 是顺子");
+        assert_eq!(kick, vec![5], "轮子顺按 5 高");
+
+        // 23456 要压过轮子顺。
+        let six_high = vec![
+            suited("2", "spade", 2),
+            suited("3", "heart", 3),
+            suited("4", "club", 4),
+            suited("5", "diamond", 5),
+            suited("6", "spade", 6),
+        ];
+        let (_, k2) = score5(&six_high);
+        assert!(k2 > kick, "23456 比 A2345 大");
+    }
+
+    #[test]
+    fn king_high_is_not_a_wheel() {
+        // K 4 3 2 A 不是顺子（A 只当 14），别误判成 5 高。
+        let hand = vec![
+            suited("K", "spade", 13),
+            suited("4", "heart", 4),
+            suited("3", "club", 3),
+            suited("2", "diamond", 2),
+            suited("A", "spade", 1),
+        ];
+        let (cat, _) = score5(&hand);
+        assert_eq!(cat, 0, "K 4 3 2 A 只能是高牌");
     }
 }

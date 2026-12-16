@@ -9,6 +9,7 @@ import MediaPlayer
 import Metal
 import QuartzCore
 import ServiceManagement
+import UserNotifications
 
 private let ballSize: CGFloat = 250
 /// 位移超过这个距离就当成拖拽，而不是"点一下"
@@ -176,13 +177,13 @@ final class AudioVolumeRow: NSView {
 
 /// 自定义环境音：左标题，右滑动开关；打开后才显示各路音效设置。
 final class CustomAmbienceRow: NSView {
-    let toggle = TourSwitch()
+    let toggle = TourSwitch(scale: 0.7)
 
     init(enabled: Bool) {
         super.init(frame: NSRect(x: 0, y: 0, width: audioRowWidth, height: audioRowHeight))
         addSubview(makeAudioRowLabel("自定义环境音", width: 132))
         toggle.translatesAutoresizingMaskIntoConstraints = true
-        toggle.frame = NSRect(x: 218, y: 1, width: 44, height: 26)
+        toggle.frame = NSRect(x: 231, y: 5, width: 31, height: 18)
         toggle.state = enabled ? .on : .off
         addSubview(toggle)
     }
@@ -297,10 +298,45 @@ final class WeatherAudioRow: NSView {
     }
 }
 
+/// 系统通知的代言人：前台也要显示（不然球在角落里根本没提示），
+/// 点一下回到备忘面板。
+final class ReminderPresenter: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = ReminderPresenter()
+    var onOpen: ((String) -> Void)?
+
+    func install() {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        if let ledger = response.notification.request.content.userInfo["ledger"] as? String {
+            let open = onOpen
+            DispatchQueue.main.async { open?(ledger) }
+        }
+        completionHandler()
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var window: NSWindow!
     private var ballView: BallView!
     private var shell: OpaquePointer?
+    /// 菜单里的「备忘…」：有未读改动时改成「备忘（2）…」并标红。
+    private var ledgerMenuItem: NSMenuItem?
     private var frameTimer: Timer?
     private var statusItem: NSStatusItem!
     private var settingsPanel: SettingsPanel!
@@ -362,6 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastMusicSignature = ""
     private var weatherMapPanel: WeatherMapPanel?
     private var transferPanel: TransferPanel?
+    private var ledgerPanel: LedgerWindowController?
     private var muted = false
     private var musicItem: NSMenuItem!
     private var repeatOneItem: NSMenuItem!
@@ -388,15 +425,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 箭头悬停强度（0 无 / 1 球内 / 2 箭头热区），逐帧平滑后推给 core。
     private var hoverValue: Float = 0
     private var lastHoverSent: Float = -1
+    /// 备忘收件箱的轮询定时器。
+    ///
+    /// 以前挂在帧循环里：球被别的窗口盖住 / 浮球隐藏时 `frameTick` 直接 return，
+    /// 收件箱就没人来取，攒到 64 帧开始丢最旧的——后台放一会儿再回来就少同步。
+    /// 现在独立成 App 级 Timer，跟渲染暂停、窗口可见性都无关。
+    private var ledgerTimer: Timer?
+    private var reminderTimer: Timer?
+
+    /// 内核日志也写一份到盘上：mac 端以前只有 stderr，出了问题只能靠猜。
+    /// `~/Library/Logs/仔坞Docklet/da-core.log`，超过 4MB 自动轮转一份 `.1`。
+    private func startLogFile() {
+        let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs/仔坞Docklet", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        da_log_set_file(base.appendingPathComponent("da-core.log").path)
+        da_log_set_timezone_offset(8 * 3600)
+    }
+
+    /// 菜单栏 App 默认只有一条应用菜单，没有「编辑」一项，于是所有文本框里
+    /// ⌘C / ⌘V / ⌘X / ⌘A / ⌘Z 都不起作用。补上一条标准编辑菜单。
+    private func installEditMenu() {
+        let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(
+            withTitle: "关于 仔坞Docklet",
+            action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+            keyEquivalent: ""
+        )
+        appMenu.addItem(.separator())
+        appMenu.addItem(
+            withTitle: "退出 仔坞Docklet",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        )
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(redo)
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        NSApp.mainMenu = main
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        installEditMenu()
+        startLogFile()
         // 首次启动（或 DA_ONBOARDING=1 的回归）直接走引导：建窗时就不要把球闪出来。
         let startWithOnboarding = needsOnboarding()
         buildStatusItem()
         buildWindow(showBall: !startWithOnboarding)
         announceBuild()
         guard startShell() else { return }
+        startReminderWatch()
         // 先让帧循环跑起来，再注册媒体键；MediaPlayer 初始化不应阻塞渲染。
         startTimers()
         setupRenderSuspendObservers()
@@ -649,6 +744,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ) { [weak self] _ in self?.applyPowerPolicy() }
         // 设备 id 由本机身份公钥派生，必须在互传服务启动之前交给 core。
         _ = DLCrypto.deviceIDHex().withCString { da_shell_set_device_id(newShell, $0) }
+        // 设备名同理：备忘里每一行都记着「谁改的」，而这个名字以前只有用户
+        // 手动去设置里改过才会进 core，没改过就落成「本机」——对端读到「本机」
+        // 会以为是它自己改的。开机就报一次真名。
+        _ = OnboardingWindowController.savedNickname().withCString { da_transfer_set_name(newShell, $0) }
         // 互传服务开机即启动并立即广播：即使没打开网上邻居，Mac 也要能在手机端显示在线。
         _ = da_transfer_start(newShell)
         _ = da_transfer_announce(newShell)
@@ -725,6 +824,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 只是为了翻 ignoresMouseEvents，白多一份唤醒。
 
         // 播放器状态与署名变化较慢，1s 刷新足够（原来 0.5s），少一半唤醒。
+        // 备忘：每 0.4 秒收一次件。独立于帧循环，后台也照收。
+        ledgerTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            self?.ledgerPump()
+        }
+        if let ledgerTimer {
+            ledgerTimer.tolerance = 0.1
+            RunLoop.main.add(ledgerTimer, forMode: .common)
+        }
+
         musicTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) {
             [weak self] _ in
             self?.refreshMusic()
@@ -733,6 +841,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             musicTimer.tolerance = 0.3
             RunLoop.main.add(musicTimer, forMode: .common)
         }
+    }
+
+    /// 收一次台账收件箱。变了就通知窗口重画（不用等窗口自己那只 8 秒的表）。
+    private func ledgerPump() {
+        guard let shell else { return }
+        guard let data = ledgerJSON({ da_shell_ledger_tick(UnsafeMutableRawPointer(shell), $0, $1) }),
+              let str = String(data: data, encoding: .utf8), str != "[]" else { return }
+        NotificationCenter.default.post(name: .daLedgerDidChange, object: nil)
     }
 
     private func frameTick() {
@@ -1003,7 +1119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 右键菜单只保留一个天气入口，点击直接打开「天气」弹窗。
         let weatherItem = NSMenuItem(
-            title: "查看天气…",
+            title: "查看天气",
             action: #selector(openWeatherMap),
             keyEquivalent: ""
         )
@@ -1011,12 +1127,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(weatherItem)
 
         let transferItem = NSMenuItem(
-            title: "网上邻居…",
+            title: "网上邻居",
             action: #selector(openTransfer),
             keyEquivalent: ""
         )
         transferItem.target = self
         menu.addItem(transferItem)
+
+        let ledgerItem = NSMenuItem(
+            title: "备忘",
+            action: #selector(openLedger),
+            keyEquivalent: ""
+        )
+        ledgerItem.target = self
+        menu.addItem(ledgerItem)
+        ledgerMenuItem = ledgerItem
         menu.addItem(.separator())
 
         // 截屏：矩形选取 / 滚动长截屏；快捷键 ⌃⌥4、⌃⌥5 由 Carbon 全局热键注册。
@@ -1179,7 +1304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 底部顺序：快捷键设置 → 设置 → 退出（⌘, 仍可直接打开设置）。
         let shortcutItem = NSMenuItem(
-            title: "快捷键设置…",
+            title: "快捷键设置",
             action: #selector(openShortcutSettings),
             keyEquivalent: ""
         )
@@ -1188,7 +1313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(shortcutItem)
 
         settingsMenuItem = NSMenuItem(
-            title: "设置…",
+            title: "设置",
             action: #selector(openSettings),
             keyEquivalent: ","
         )
@@ -1273,6 +1398,140 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openWeatherMap() {
         if weatherMapPanel == nil { weatherMapPanel = WeatherMapPanel() }
         weatherMapPanel?.show()
+    }
+
+    // MARK: - 提醒到点
+
+    /// 「提醒」列只在本机，到点了得自己喊一声。用系统通知（走通知中心），
+    /// 面板关着、球在后台也能看见；点通知回到这本备忘。
+    private func startReminderWatch() {
+        ReminderPresenter.shared.onOpen = { [weak self] _ in self?.openLedger() }
+        NotificationCenter.default.addObserver(
+            forName: .daOpenLedgerRequested, object: nil, queue: .main
+        ) { [weak self] note in
+            self?.openLedgerPanel(id: note.object as? String)
+        }
+        NotificationCenter.default.addObserver(
+            forName: .daOpenFilesRequested, object: nil, queue: .main
+        ) { [weak self] note in
+            self?.openFilesPanel(selecting: note.object as? String)
+        }
+        ReminderPresenter.shared.install()
+        NSLog("提醒监视已启动")
+        // 15 秒一次足够：提醒是分钟级的，用户也不会拿它当秒表。
+        reminderTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            self?.fireDueMemos()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.fireDueMemos()
+        }
+    }
+
+    private func fireDueMemos() {
+        guard let shell else { return }
+        let due = LedgerMemoStore.shared.dueMemos()
+        guard !due.isEmpty else { return }
+        var titles: [String: String] = [:]
+        for memo in due {
+            if titles[memo.ledger] == nil {
+                titles[memo.ledger] = ledgerTitle(memo.ledger, shell: shell) ?? "备忘"
+            }
+            let title = titles[memo.ledger] ?? "备忘"
+            let content = UNMutableNotificationContent()
+            content.title = "备忘提醒 · \(title)"
+            content.body = ledgerRowText(memo.ledger, row: memo.row, shell: shell) ?? "有一条提醒到点了"
+            content.sound = .default
+            content.userInfo = ["ledger": memo.ledger]
+            let request = UNNotificationRequest(
+                identifier: "ledger-memo-\(memo.ledger)-\(memo.row)",
+                content: content,
+                trigger: nil
+            )
+            UNUserNotificationCenter.current().add(request) { error in
+                if let error { NSLog("提醒通知投递失败：%@", error.localizedDescription) }
+            }
+            // 只响一次。改时间会把这条记录清掉，到点再响。
+            LedgerMemoStore.shared.markFired(ledger: memo.ledger, row: memo.row)
+        }
+    }
+
+    /// 读一坨台账 JSON。缓冲不够时 FFI 会回「需要多少字节」，这里扩了再要一次。
+    ///
+    /// 以前固定 256KB 且截断也算成功：大台账会拿到半截 JSON，
+    /// 表现是「列表空了」「提醒标题丢了」，一点线索都没有。
+    private func ledgerJSON(_ body: (UnsafeMutablePointer<CChar>, Int) -> Int32) -> Data? {
+        var cap = 64 * 1024
+        while cap <= 32 * 1024 * 1024 {
+            var buffer = [CChar](repeating: 0, count: cap)
+            let rc = buffer.withUnsafeMutableBufferPointer { body($0.baseAddress!, $0.count) }
+            if rc == 0 { return String(validatingUTF8: buffer)?.data(using: .utf8) }
+            if rc < 0 { return nil }
+            cap = max(Int(rc), cap * 2)
+        }
+        return nil
+    }
+
+    /// 从备忘列表里捞标题：通知抬头写「备忘提醒 · 天天」比只写「备忘」好认。
+    private func ledgerTitle(_ id: String, shell: OpaquePointer) -> String? {
+        guard let data = ledgerJSON({ da_shell_ledger_list(UnsafeMutableRawPointer(shell), $0, $1) }),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = obj["items"] as? [[String: Any]] else { return nil }
+        return items.first { ($0["id"] as? String) == id }?["title"] as? String
+    }
+
+    /// 通知正文用那一行的原文；行已经没了就只报一句。
+    private func ledgerRowText(_ ledger: String, row: String, shell: OpaquePointer) -> String? {
+        guard let data = ledgerJSON({ da_shell_ledger_detail(UnsafeMutableRawPointer(shell), ledger, $0, $1) }),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = obj["rows"] as? [[String: Any]] else { return nil }
+        let text = rows.first { ($0["id"] as? String) == row }?["text"] as? String
+        let trimmed = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// 有多少本备忘带着没看过的对端改动。
+    ///
+    /// 菜单是系统画的，塞不了自绘角标，所以把数字写进标题再整条标红——
+    /// 在 macOS 菜单上这就是最接近「红色数字角标」的表达了。
+    private func refreshLedgerBadge() {
+        guard let item = ledgerMenuItem, let shell else { return }
+        var unread = 0
+        if let json = ledgerJSON({ da_shell_ledger_list(UnsafeMutableRawPointer(shell), $0, $1) }),
+           let obj = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+           let items = obj["items"] as? [[String: Any]] {
+            unread = items.filter { (($0["unread"] as? Int) ?? 0) > 0 }.count
+        }
+        guard unread > 0 else {
+            item.attributedTitle = nil
+            item.title = "备忘"
+            return
+        }
+        let title = "备忘（\(unread)）"
+        item.title = title
+        let attr = NSMutableAttributedString(string: title)
+        attr.addAttribute(.foregroundColor, value: NSColor.systemRed,
+                          range: NSRange(location: 0, length: (title as NSString).length))
+        item.attributedTitle = attr
+    }
+
+    @objc private func openLedger() {
+        openLedgerPanel(id: nil)
+    }
+
+    /// 备忘里点了文件引用：翻到「文件」页并选中那一份。
+    private func openFilesPanel(selecting path: String?) {
+        if transferPanel == nil {
+            transferPanel = TransferPanel(shellProvider: { [weak self] in self?.shell })
+        }
+        transferPanel?.showFiles(selecting: path)
+    }
+
+    /// 打开备忘窗；带 id 时直接落到那一本（聊天里的邀请、提醒通知都走这儿）。
+    private func openLedgerPanel(id: String?) {
+        if ledgerPanel == nil {
+            ledgerPanel = LedgerWindowController(shellProvider: { [weak self] in self?.shell })
+        }
+        ledgerPanel?.show(ledger: id)
     }
 
     @objc private func openTransfer() {
@@ -1387,6 +1646,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         menuIsOpen = true
+        refreshLedgerBadge()
         ambienceRow?.slider.doubleValue = Double(ambienceVolume)
         customAmbienceRow?.toggle.state = customAmbienceEnabled ? .on : .off
         for item in weatherItems { item.isHidden = !customAmbienceEnabled }

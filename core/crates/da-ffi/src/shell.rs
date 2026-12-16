@@ -38,7 +38,7 @@ pub struct DaView {
 
 /// 壳持有的全部状态。Swift 侧只拿不透明指针。
 pub struct DaShell {
-    core: da_app::Core,
+    pub(crate) core: da_app::Core,
     /// 环境床。设备初始化失败时降级为静音，不影响窗口与渲染。
     #[cfg(feature = "audio")]
     audio: Option<da_audio::AmbientEngine>,
@@ -2289,5 +2289,326 @@ mod tests {
                 -1
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------- 共享台账
+//
+// macOS 壳走的是 `DaShell`，函数体与 iOS 的 `da_ledger_*` 一一对应：
+// 两边都只是把 `Core` 的台账方法包成「传字符串、回 JSON」。
+
+fn ledger_arg<'a>(p: *const c_char) -> &'a str {
+    if p.is_null() {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
+    }
+}
+
+fn ledger_out(text: &str, out: *mut c_char, cap: usize) -> i32 {
+    if out.is_null() || cap < 2 {
+        return -1;
+    }
+    let bytes = text.as_bytes();
+    let need = bytes.len() + 1;
+    if cap < need {
+        // 同 `ledger::write_out`：不够就说需要多少，不写半截 JSON。
+        return need.min(i32::MAX as usize) as i32;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, bytes.len());
+        *out.add(bytes.len()) = 0;
+    }
+    0
+}
+/// 台账列表 + 回收站。返回 JSON。
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_list(
+    session: *mut DaShell,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    ledger_out(&session.core.ledger_list_json(), out, cap)
+}
+
+/// 一本台账的完整视图。返回 JSON。
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_detail(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    ledger_out(
+        &session.core.ledger_detail_json(unsafe { ledger_arg(ledger_id) }),
+        out,
+        cap,
+    )
+}
+
+/// 分享弹层的设备列表（全部连接过的设备，带在线标记）。返回 JSON。
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_peers(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    ledger_out(
+        &session.core.ledger_peers_json(unsafe { ledger_arg(ledger_id) }),
+        out,
+        cap,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_create(
+    session: *mut DaShell,
+    title: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    ledger_out(&session.core.ledger_create(unsafe { ledger_arg(title) }), out, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_add_row(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    text: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let json = session
+        .core
+        .ledger_add_row(unsafe { ledger_arg(ledger_id) }, unsafe { ledger_arg(text) });
+    ledger_out(&json, out, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_set_row(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    row_id: *const c_char,
+    text: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let json = session.core.ledger_set_row(
+        unsafe { ledger_arg(ledger_id) },
+        unsafe { ledger_arg(row_id) },
+        unsafe { ledger_arg(text) },
+    );
+    ledger_out(&json, out, cap)
+}
+
+/// `color` 传空串取消高亮。
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_set_row_color(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    row_id: *const c_char,
+    color: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let json = session.core.ledger_set_row_color(
+        unsafe { ledger_arg(ledger_id) },
+        unsafe { ledger_arg(row_id) },
+        unsafe { ledger_arg(color) },
+    );
+    ledger_out(&json, out, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_remove_row(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    row_id: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let json = session
+        .core
+        .ledger_remove_row(unsafe { ledger_arg(ledger_id) }, unsafe { ledger_arg(row_id) });
+    ledger_out(&json, out, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_restore_row(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    row_id: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let json = session
+        .core
+        .ledger_restore_row(unsafe { ledger_arg(ledger_id) }, unsafe { ledger_arg(row_id) });
+    ledger_out(&json, out, cap)
+}
+
+/// 邀请共享。`peer_ids` 是逗号分隔的设备 id。
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_share(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    peer_ids: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let ledger_id = unsafe { ledger_arg(ledger_id) }.to_string();
+    let ids: Vec<String> = unsafe { ledger_arg(peer_ids) }
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    // 名字从当前网上邻居里取；取不到就用 id 顶上，不影响功能。
+    let names: std::collections::HashMap<String, String> = session
+        .core
+        .transfer_snapshot()
+        .peers
+        .iter()
+        .map(|p| (p.id.clone(), p.name.clone()))
+        .collect();
+    let name_of = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_string());
+    let json = session.core.ledger_share(&ledger_id, &ids, &name_of);
+    ledger_out(&json, out, cap)
+}
+
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_unshare(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    peer_id: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let json = session
+        .core
+        .ledger_unshare(unsafe { ledger_arg(ledger_id) }, unsafe { ledger_arg(peer_id) });
+    ledger_out(&json, out, cap)
+}
+
+/// 删除台账：本机进回收站 7 天，对端物理删除。
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_delete(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    ledger_out(
+        &session.core.ledger_delete(unsafe { ledger_arg(ledger_id) }),
+        out,
+        cap,
+    )
+}
+
+/// 从回收站捞回一本台账。
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_restore_ledger(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    ledger_out(
+        &session
+            .core
+            .ledger_restore_ledger(unsafe { ledger_arg(ledger_id) }),
+        out,
+        cap,
+    )
+}
+
+/// 手动同步这一本。返回 `{"ok":bool,"peers":n}`。
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_sync_now(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    ledger_out(&session.core.ledger_sync_now(unsafe { ledger_arg(ledger_id) }), out, cap)
+}
+
+/// 处置冲突。`choice` = `mine` / `theirs` / `both`。
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_resolve(
+    session: *mut DaShell,
+    ledger_id: *const c_char,
+    conflict_id: *const c_char,
+    choice: *const c_char,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let json = session.core.ledger_resolve(
+        unsafe { ledger_arg(ledger_id) },
+        unsafe { ledger_arg(conflict_id) },
+        unsafe { ledger_arg(choice) },
+    );
+    ledger_out(&json, out, cap)
+}
+
+/// 对一次表（台账页进前台时调）。返回有变化的台账 id 的 JSON 数组。
+#[no_mangle]
+pub extern "C" fn da_shell_ledger_tick(
+    session: *mut DaShell,
+    out: *mut c_char,
+    cap: usize,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let touched = session.core.ledger_tick();
+    match serde_json::to_string(&touched) {
+        Ok(json) => ledger_out(&json, out, cap),
+        Err(_) => -1,
     }
 }

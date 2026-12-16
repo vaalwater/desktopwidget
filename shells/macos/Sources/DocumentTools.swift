@@ -24,8 +24,24 @@ final class MessageBubbleView: NSView {
     }
 }
 
-enum DocumentTools {
-    /// 消息菜单分类用的扩展名（小写，不带点）。
+/// 行菜单按「右键位置」自己算行号的表格。
+/// 走 `NSMenu.delegate + clickedRow` 这条路时，右键经常拿不到 clickedRow（会停在 -1），
+/// 菜单就变成空的、什么都不弹；这里直接从事件坐标取行，保证弹出来一定带操作项。
+final class RowMenuTableView: NSTableView {
+    var rowMenuProvider: ((Int) -> NSMenu?)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: point)
+        guard row >= 0, row < numberOfRows else { return nil }
+        if selectedRow != row {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        return rowMenuProvider?(row)
+    }
+}
+
+enum DocumentTools {    /// 消息菜单分类用的扩展名（小写，不带点）。
     static func ext(_ name: String) -> String {
         (name as NSString).pathExtension.lowercased()
     }

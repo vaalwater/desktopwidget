@@ -3730,7 +3730,7 @@ struct GameRoomView: View {
                 }
             }
             if let o, o.won > 0 {
-                Text("底池 \(o.won)")
+                Text("赢得 \(o.won)")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(.white.opacity(0.6))
             }

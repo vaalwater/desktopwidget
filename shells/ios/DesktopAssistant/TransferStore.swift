@@ -104,6 +104,7 @@ final class TransferStore: ObservableObject {
 
     private var session: OpaquePointer?
     private var timer: Timer?
+    private var ledgerTimer: Timer?
     private var refreshQueued = false
     private static let coreEventCallback: @convention(c) (UnsafeMutableRawPointer?) -> Void = { ctx in
         guard let ctx else { return }
@@ -116,6 +117,11 @@ final class TransferStore: ObservableObject {
     private var peerCodes: [String: String] = [:]
 
     var isRunning: Bool { session != nil }
+
+    /// 给备忘桥用的裸句柄。备忘和传输共用同一个 Core。
+    var rawSession: UnsafeMutableRawPointer? {
+        session.map { UnsafeMutableRawPointer($0) }
+    }
 
     init() {
         let savedName = UserDefaults.standard.string(forKey: Self.deviceNameKey)?
@@ -162,6 +168,7 @@ final class TransferStore: ObservableObject {
             s, Unmanaged.passUnretained(self).toOpaque(), Self.coreEventCallback
         )
         refresh()
+        loadLocalPaths()
         // 主路径是 core 的事件回调；这个 10 秒心跳只是兜底（万一漏了事件，
         // 界面最多旧 10 秒），省电档下仍然停掉。
         timer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
@@ -170,6 +177,18 @@ final class TransferStore: ObservableObject {
                 self?.refresh()
             }
         }
+        // 备忘收件箱必须由「App 级」的定时器来吞：以前只有备忘页活着时才 drain，
+        // 用户停在聊天页时对端发来的行就一直躺在队列里，看起来像「半天才同步」。
+        // 0.4 秒一轮，比人的反应快，又不至于费电。
+        ledgerTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard !PowerMode.saverActive else { return }
+                self?.pumpLedgerInbox()
+            }
+        }
+        ledgerTimer?.tolerance = 0.1
+        if let ledgerTimer { RunLoop.main.add(ledgerTimer, forMode: .common) }
+
         powerObserver = NotificationCenter.default.addObserver(
             forName: PowerMode.didChange, object: nil, queue: .main
         ) { [weak self] _ in
@@ -365,7 +384,25 @@ final class TransferStore: ObservableObject {
     }
 
     /// core 说「有变化了」。网络线程上可能一秒叫很多次，合并成 80ms 一次快照。
+    /// core 有任何变化（包括「收到一帧备忘」）就叫一声，备忘那边据此立刻对表。
+    static let ledgerNudge = Notification.Name("da.transfer.ledgerNudge")
+
+    /// 吞掉备忘收件箱：不管用户现在停在哪一页，帧到了就落盘。
+    private func pumpLedgerInbox() {
+        guard let session = rawSession else { return }
+        // 注意：这里的 handle 是「传输会话」，跟备忘那套 `da_ledger_*` 同一把钥匙；
+        // `da_shell_ledger_tick` 要的是 macOS 壳的指针，拿这个会话指针去喂会直接崩。
+        guard let json = LedgerUnreadStore.readJSON(64 * 1024, { (buf, cap) in
+            da_ledger_tick(session, buf, cap)
+        }) else { return }
+        // `[]` 表示这一轮没有任何备忘真的变了，就不用惊动界面。
+        guard json != "[]", !json.isEmpty else { return }
+        NotificationCenter.default.post(name: Self.ledgerNudge, object: nil)
+    }
+
     private func coreStateChanged() {
+        // 先叫一声再节流：备忘帧到了就该马上处理，不能等 refresh 攒到 80ms 之后。
+        NotificationCenter.default.post(name: Self.ledgerNudge, object: nil)
         guard !refreshQueued else { return }
         refreshQueued = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
@@ -506,9 +543,11 @@ final class TransferStore: ObservableObject {
     @discardableResult
     func sendFile(at url: URL, note: String?, to peer: Peer, code: String) -> Bool {
         guard let session else { return false }
+        // 先在本机留一份长期副本，临时目录里的原件过几天就没了。
+        let stable = (try? stageOutgoingFile(url)) ?? url
         let before = Set(snapshot.jobs.map(\.id))
         let ok = peer.id.withCString { p in
-            url.path.withCString { path in
+            stable.path.withCString { path in
                 code.withCString { c in
                     if let note, !note.isEmpty {
                         return note.withCString { n in
@@ -524,10 +563,10 @@ final class TransferStore: ObservableObject {
             if let job = snapshot.jobs.first(where: {
                 !before.contains($0.id) &&
                 $0.peerID == peer.id &&
-                $0.fileName == url.lastPathComponent &&
+                $0.fileName == stable.lastPathComponent &&
                 $0.isOutgoing
             }) {
-                localPaths[job.id] = url
+                rememberLocalPath(stable, for: job.id)
             }
         } else {
             lastError = "文件发送失败，请确认口令正确"
@@ -544,7 +583,11 @@ final class TransferStore: ObservableObject {
         }
         let before = Set(snapshot.jobs.map(\.id))
         let peerID = peer.id
-        let path = url.path
+        // 大文件复制放到后台，别卡住聊天页。
+        let stable: URL = await Task.detached(priority: .userInitiated) { [url] in
+            (try? self.stageOutgoingFile(url)) ?? url
+        }.value
+        let path = stable.path
         let rc: Int32 = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let r = peerID.withCString { p in
@@ -562,16 +605,16 @@ final class TransferStore: ObservableObject {
                 continuation.resume(returning: r)
             }
         }
-        NSLog("DAIOS forward file rc=%d path=%@ peer=%@", rc, url.path, peer.id)
+        NSLog("DAIOS forward file rc=%d path=%@ peer=%@", rc, stable.path, peer.id)
         refresh()
         if rc == 0 {
             if let job = snapshot.jobs.first(where: {
                 !before.contains($0.id) &&
                 $0.peerID == peer.id &&
-                $0.fileName == url.lastPathComponent &&
+                $0.fileName == stable.lastPathComponent &&
                 $0.isOutgoing
             }) {
-                localPaths[job.id] = url
+                rememberLocalPath(stable, for: job.id)
             }
             return true
         }
@@ -646,6 +689,14 @@ final class TransferStore: ObservableObject {
         // 重装 / 迁移后旧的绝对路径会失效，按文件名回落到当前接收目录。
         let rebased = receiveDirectory.appendingPathComponent(job.fileName)
         if FileManager.default.fileExists(atPath: rebased.path) { return rebased }
+        // 自己发出去的文件：先看内存里的登记，再按文件名去 Sent 里找（重启后也找得回来）。
+        if let known = localPaths[job.id], FileManager.default.fileExists(atPath: known.path) {
+            return known
+        }
+        if job.isOutgoing && !job.isText {
+            let sent = sentDirectory.appendingPathComponent(job.fileName)
+            if FileManager.default.fileExists(atPath: sent.path) { return sent }
+        }
         return localPaths[job.id]
     }
 
@@ -677,6 +728,14 @@ final class TransferStore: ObservableObject {
     func delete(_ job: TransferJob) -> Bool {
         guard let session else { return false }
         let rc = job.id.withCString { da_transfer_session_delete_job(session, $0) }
+        // 自己发出去的那份本地副本也一起清掉，否则 Sent 里会攒一堆没人认领的文件。
+        if rc == 0, let local = localPaths[job.id] {
+            if local.path.hasPrefix(sentDirectory.path + "/") {
+                try? FileManager.default.removeItem(at: local)
+            }
+            localPaths.removeValue(forKey: job.id)
+            saveLocalPaths()
+        }
         refresh()
         return rc == 0
     }
@@ -719,5 +778,78 @@ final class TransferStore: ObservableObject {
 
     var receiveDirectory: URL {
         URL(fileURLWithPath: snapshot.receiveDir)
+    }
+
+    // MARK: - 发出的文件：本地留一份
+
+    /// 发出去的文件不能只留在系统临时目录里：iOS 会定期清空 tmp，
+    /// 照片这种大文件往往更快被清掉，于是过一阵点消息就提示「文件不在本机」。
+    /// 这里统一放进 Application Support/Sent，和「收件」一样长期保存。
+    nonisolated var sentDirectory: URL {
+        // 和「收件」放在同一个 Documents 下，文件 App 里也能看到，用户要另存也方便。
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Sent", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: base.path) {
+            try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        }
+        return base
+    }
+
+    /// 把要发的文件复制进 Sent（已在接收目录 / Sent 里的直接复用），返回可长期使用的地址。
+    nonisolated func stageOutgoingFile(_ url: URL) throws -> URL {
+        let path = url.standardizedFileURL.path
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
+        // 已经在 Documents（收件箱或 Sent）里的文件不用再复制一份。
+        if path.hasPrefix(documents + "/") {
+            return url
+        }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+        let dir = sentDirectory
+        var dest = dir.appendingPathComponent(url.lastPathComponent)
+        if FileManager.default.fileExists(atPath: dest.path) {
+            let base = url.deletingPathExtension().lastPathComponent
+            let ext = url.pathExtension
+            var i = 1
+            repeat {
+                let name = ext.isEmpty ? "\(base)-\(i)" : "\(base)-\(i).\(ext)"
+                dest = dir.appendingPathComponent(name)
+                i += 1
+            } while FileManager.default.fileExists(atPath: dest.path)
+        }
+        try FileManager.default.copyItem(at: url, to: dest)
+        return dest
+    }
+
+    /// 记住某条消息对应的本地文件，并落盘——否则重启后发出的文件就找不回来了。
+    func rememberLocalPath(_ url: URL, for jobID: String) {
+        localPaths[jobID] = url
+        saveLocalPaths()
+    }
+
+    private static var localPathsFile: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DesktopAssistant", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: base.path) {
+            try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        }
+        return base.appendingPathComponent("sent_paths.json")
+    }
+
+    private func saveLocalPaths() {
+        let map = localPaths.mapValues { $0.path }
+        guard let data = try? JSONEncoder().encode(map) else { return }
+        try? data.write(to: Self.localPathsFile, options: .atomic)
+    }
+
+    private func loadLocalPaths() {
+        guard let data = try? Data(contentsOf: Self.localPathsFile),
+              let raw = try? JSONDecoder().decode([String: String].self, from: data) else { return }
+        var live: [String: URL] = [:]
+        for (id, path) in raw where FileManager.default.fileExists(atPath: path) {
+            live[id] = URL(fileURLWithPath: path)
+        }
+        if live.count != raw.count { localPaths = live; saveLocalPaths() } else { localPaths = live }
     }
 }

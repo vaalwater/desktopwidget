@@ -123,6 +123,15 @@ struct PeerRec {
     game_port: u16,
 }
 
+/// 收到的一帧台账同步。只排队，不落盘、不显示。
+#[derive(Clone, Debug)]
+pub struct LedgerInbox {
+    pub peer_id: String,
+    pub peer_name: String,
+    /// 台账协议帧（`__DA_LEDGER__` 前缀的 JSON）。
+    pub frame: String,
+}
+
 struct Inner {
     id: [u8; 16],
     name: String,
@@ -149,6 +158,10 @@ struct Inner {
     discovery_socket: Option<UdpSocket>,
     /// 状态有任何变化时叫一声，壳子据此拉一次快照（替代 1 秒轮询）。
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 收到的台账同步帧。台账不进消息列表，改从这条队列交给门面层。
+    ledger_inbox: Vec<LedgerInbox>,
+    /// 收件箱溢出过（丢过帧）。门面层取走时据此退全量，别拿残缺的增量硬合。
+    ledger_overflow: bool,
     /// 本机聚会端口，随广播发出去，省得客人猜 47901。
     game_port: u16,
     /// 无路由器直连：壳子注入的「按 peer 开一条连接」的工厂；None 时只走 TCP。
@@ -353,6 +366,8 @@ impl Service {
             discovery_port: 0,
             discovery_socket: None,
             on_change: None,
+            ledger_inbox: Vec::new(),
+            ledger_overflow: false,
             game_port: 0,
             connector: None,
         }));
@@ -726,6 +741,18 @@ impl Service {
         g.changed();
     }
 
+    /// 取走所有待处理的台账同步帧（先进先出）。门面层每次 tick 调一次。
+    pub fn drain_ledger_inbox(&self) -> Vec<LedgerInbox> {
+        let mut g = self.inner.lock().unwrap();
+        std::mem::take(&mut g.ledger_inbox)
+    }
+
+    /// 上次 drain 之前有没有因为队列满丢过帧。取走即清零。
+    pub fn take_ledger_overflow(&self) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        std::mem::take(&mut g.ledger_overflow)
+    }
+
     /// 注册状态变化回调（壳子用来代替轮询）。传 None 取消。
     pub fn set_on_change(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.inner.lock().unwrap().on_change = cb;
@@ -815,7 +842,13 @@ impl Service {
             let bo = b.status == PeerStatus::Offline;
             ao.cmp(&bo).then_with(|| a.name.cmp(&b.name))
         });
-        let mut jobs = g.jobs.clone();
+        // 台账同步帧是内部载荷，壳子既不该显示也不该计数（未读角标靠它）。
+        let mut jobs: Vec<TransferJob> = g
+            .jobs
+            .iter()
+            .filter(|j| !j.kind.is_internal())
+            .cloned()
+            .collect();
         jobs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         TransferSnapshot {
             self_id: hex(&g.id),
@@ -1055,7 +1088,111 @@ impl Service {
         let worker_job = job_id.clone();
         thread::spawn(move || {
             let _serial = lock.lock().unwrap();
-            run_send_worker(&inner, &worker_job, &peer_id, SendPayload::Text { text, code }, None, false);
+            run_send_worker(
+                &inner,
+                &worker_job,
+                &peer_id,
+                SendPayload::Text {
+                    text,
+                    code,
+                    kind: PayloadKind::Text,
+                },
+                None,
+                false,
+            );
+        });
+        Ok(job_id)
+    }
+
+    /// 发一条台账同步帧。
+    ///
+    /// 与 `send_text` 共用离线队列与重试：对端不在线就排队，上线后自动补发。
+    /// 区别只有两点——信封类型是 `PayloadKind::Ledger`（壳子不显示），
+    /// 长度上限按 `MAX_LEDGER_BYTES` 而不是 `MAX_TEXT_CHARS`。
+    pub fn send_ledger(&self, peer_id: &str, frame: &str, code: &str) -> anyhow::Result<String> {
+        anyhow::ensure!(!code.trim().is_empty(), "缺少对方连接口令");
+        anyhow::ensure!(!frame.is_empty(), "台账帧不能为空");
+        anyhow::ensure!(
+            frame.len() <= da_types::MAX_LEDGER_BYTES,
+            "台账帧太大（上限 {} 字节），该拆成分片",
+            da_types::MAX_LEDGER_BYTES
+        );
+
+        let frame = frame.to_string();
+        let (job_id, lock, offline) = {
+            let mut g = self.inner.lock().unwrap();
+            let (peer_key, peer_name, last_seen) = {
+                let peer = g
+                    .peers
+                    .get(peer_id)
+                    .ok_or_else(|| anyhow::anyhow!("设备不在列表中"))?;
+                (peer.id.clone(), peer.name.clone(), peer.last_seen)
+            };
+            let offline = now_unix() - last_seen > OFFLINE_AFTER_SECS;
+            let job_id = hex(&random_id());
+            g.jobs.push(TransferJob {
+                id: job_id.clone(),
+                peer_id: peer_key.clone(),
+                peer_name,
+                direction: TransferDirection::Send,
+                state: if offline {
+                    TransferState::WaitingConnection
+                } else {
+                    TransferState::Queued
+                },
+                file_name: "台账同步".into(),
+                size: 0,
+                transferred: 0,
+                sha256_ok: None,
+                error: if offline {
+                    Some("等待对方上线".into())
+                } else {
+                    None
+                },
+                note: None,
+                save_path: None,
+                source_path: None,
+                queued_code: if offline { Some(code.trim().to_string()) } else { None },
+                kind: PayloadKind::Ledger,
+                text: Some(frame.clone()),
+                created_at: now_unix(),
+                updated_at: now_unix(),
+                envelope_id: None,
+                favorite: false,
+                auto_sent: false,
+            });
+            g.dirty = true;
+            g.changed();
+            let lock = g
+                .peer_locks
+                .entry(peer_key)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone();
+            (job_id, lock, offline)
+        };
+
+        if offline {
+            return Ok(job_id);
+        }
+
+        let inner = self.inner.clone();
+        let peer_id = peer_id.to_string();
+        let code = code.trim().to_string();
+        let worker_job = job_id.clone();
+        thread::spawn(move || {
+            let _serial = lock.lock().unwrap();
+            run_send_worker(
+                &inner,
+                &worker_job,
+                &peer_id,
+                SendPayload::Text {
+                    text: frame,
+                    code,
+                    kind: PayloadKind::Ledger,
+                },
+                None,
+                false,
+            );
         });
         Ok(job_id)
     }
@@ -1727,8 +1864,8 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
         return;
     }
 
-    // 纯文本消息：不走文件落盘与分块，握手后等 Bye 即可。
-    if env.kind == PayloadKind::Text {
+    // 纯文本 / 台账帧：不走文件落盘与分块，握手后等 Bye 即可。
+    if matches!(env.kind, PayloadKind::Text | PayloadKind::Ledger) {
         let job_id = hex(&env.id);
         let peer_id = hello.from_id.clone();
         let peer_name = hello.from_name.clone();
@@ -1743,7 +1880,25 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
                     && j.state == TransferState::Received
             })
         };
-        if !duplicate {
+        if env.kind == PayloadKind::Ledger {
+            // 台账帧：排队等门面层来取，绝不进消息列表。
+            let mut g = inner.lock().unwrap();
+            g.ledger_inbox.push(LedgerInbox {
+                peer_id: hello.from_id.clone(),
+                peer_name: hello.from_name.clone(),
+                frame: text.clone(),
+            });
+            // 一帧换一帧，不会无限涨。丢掉的帧意味着增量链断了：
+            // 留个记号，门面层下一次 tick 会把对应台账的基线作废、退全量。
+            if g.ledger_inbox.len() > 64 {
+                let drop = g.ledger_inbox.len() - 64;
+                g.ledger_inbox.drain(..drop);
+                g.ledger_overflow = true;
+            }
+            // 叫一声：台账帧的「收下」也要让门面层马上跑一次 tick，
+            // 否则对方删了一行，得等到下一次 8 秒轮询才看得见。
+            g.changed();
+        } else if !duplicate {
             let mut g = inner.lock().unwrap();
             g.jobs.retain(|j| j.id != job_id);
             g.jobs.push(TransferJob {
@@ -1752,7 +1907,11 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
                 peer_name: peer_name.clone(),
                 direction: TransferDirection::Receive,
                 state: TransferState::Receiving,
-                file_name: "文本消息".into(),
+                file_name: if env.kind == PayloadKind::Ledger {
+                    "台账同步".into()
+                } else {
+                    "文本消息".into()
+                },
                 size: 0,
                 transferred: 0,
                 sha256_ok: None,
@@ -1761,7 +1920,7 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
                 save_path: None,
                 source_path: None,
                 queued_code: None,
-                kind: PayloadKind::Text,
+                kind: env.kind,
                 text: Some(text.clone()),
                 created_at: now_unix(),
                 updated_at: now_unix(),
@@ -1804,13 +1963,15 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
                 j.error = None;
                 j.updated_at = now_unix();
             }
-            let preview: String = text.chars().take(40).collect();
-            // 状态已经是 Received，提醒就跟状态保持一致：没等到 Bye 也只是收尾丢了，别再报失败。
-            g.notify(
-                "received",
-                "收到消息",
-                &format!("{preview} · 来自 {peer_name}"),
-            );
+            if env.kind != PayloadKind::Ledger {
+                let preview: String = text.chars().take(40).collect();
+                // 状态已经是 Received，提醒就跟状态保持一致：没等到 Bye 也只是收尾丢了，别再报失败。
+                g.notify(
+                    "received",
+                    "收到消息",
+                    &format!("{preview} · 来自 {peer_name}"),
+                );
+            }
         }
         drop(g);
         let _ = write_frame(
@@ -2039,7 +2200,12 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
 /// 一次待发出的载荷：排队补发时靠它重建 worker 参数。
 enum SendPayload {
     File { path: PathBuf, code: String },
-    Text { text: String, code: String },
+    /// `kind` 决定信封类型：用户消息是 `Text`，台账同步帧是 `Ledger`（内部载荷，不进列表）。
+    Text {
+        text: String,
+        code: String,
+        kind: PayloadKind,
+    },
 }
 
 /// 跑一个发送 worker，并把失败统一收口：
@@ -2078,8 +2244,8 @@ fn run_send_worker(
         SendPayload::File { path, code } => {
             send_worker(inner, job_id, peer_id, path, code, note, queued)
         }
-        SendPayload::Text { text, code } => {
-            send_text_worker(inner, job_id, peer_id, text, code, queued)
+        SendPayload::Text { text, code, kind } => {
+            send_text_worker(inner, job_id, peer_id, text, code, *kind, queued)
         }
     };
     let Err(e) = result else { return };
@@ -2156,9 +2322,9 @@ fn flush_waiting(inner: &Arc<Mutex<Inner>>, peer_id: &str) {
                 // 没有口令就没法自动发，留在「等待」里等用户手动重发。
                 _ => continue,
             };
-            let payload = if j.kind == PayloadKind::Text {
+            let payload = if j.kind == PayloadKind::Text || j.kind == PayloadKind::Ledger {
                 match j.text.clone() {
-                    Some(t) => SendPayload::Text { text: t, code },
+                    Some(t) => SendPayload::Text { text: t, code, kind: j.kind },
                     None => continue,
                 }
             } else {
@@ -2204,6 +2370,7 @@ fn send_text_worker(
     peer_id: &str,
     text: &str,
     code: &str,
+    kind: PayloadKind,
     queued: bool,
 ) -> anyhow::Result<()> {
     let (addr, peer_name) = {
@@ -2222,7 +2389,7 @@ fn send_text_worker(
     let env = Envelope {
         v: da_types::PROTO_VERSION,
         id: stable_env_id(inner, job_id),
-        kind: PayloadKind::Text,
+        kind,
         note: None,
         name: None,
         size: 0,

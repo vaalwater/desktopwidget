@@ -77,12 +77,15 @@ private func palette(for job: TransferJob, scheme: ColorScheme) -> BubblePalette
 struct TextBubble: View {
     let job: TransferJob
     var onJoinInvite: ((PartyInvite.Payload) -> Void)?
+    var onOpenLedger: ((LedgerInvite.Payload) -> Void)?
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let p = palette(for: job, scheme: scheme)
         if let invite = PartyInvite.parse(job.text) {
             inviteBubble(invite, palette: p)
+        } else if let invite = LedgerInvite.parse(job.text) {
+            ledgerBubble(invite, palette: p)
         } else {
             Text(job.text ?? "")
                 .font(.system(size: 15))
@@ -127,6 +130,38 @@ struct TextBubble: View {
         }
         .buttonStyle(.plain)
     }
+
+    /// 备忘邀请：和聚会邀请同样的手感，点一下直接进那本备忘。
+    private func ledgerBubble(_ invite: LedgerInvite.Payload, palette p: BubblePalette) -> some View {
+        Button {
+            onOpenLedger?(invite)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "tablecells").font(.system(size: 13, weight: .semibold))
+                    Text("备忘邀请").font(.system(size: 14, weight: .semibold))
+                }
+                Text("\(invite.from ?? "对方") 把「\(invite.title ?? "一份备忘")」共享给你")
+                    .font(.system(size: 12))
+                    .opacity(0.8)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Spacer(minLength: 0)
+                    Text("打开")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.white.opacity(job.isOutgoing ? 0.22 : 0.18), in: Capsule())
+                }
+            }
+            .foregroundStyle(p.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(width: 220, alignment: .leading)
+            .background(p.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
 }
 
 struct ImageBubble: View {
@@ -156,15 +191,26 @@ struct ImageBubble: View {
 
                 VStack {
                     Spacer()
-                    HStack {
-                        Text(job.fileName)
-                            .font(.system(size: 11, weight: .medium))
-                            .lineLimit(1)
-                            .foregroundStyle(.white)
-                        Spacer()
-                        Text(job.sizeLabel)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.white.opacity(0.85))
+                    VStack(alignment: .leading, spacing: 2) {
+                        // 发图时一起写的留言要跟图片绑在一起显示，不然会被当成另一条消息。
+                        if let note = job.note, !note.isEmpty {
+                            Text(note)
+                                .font(.system(size: 11))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        HStack {
+                            Text(job.fileName)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .foregroundStyle(.white)
+                            Spacer()
+                            Text(job.sizeLabel)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
@@ -203,6 +249,15 @@ struct FileBubble: View {
                     Text(job.isOutgoing ? "\(job.sizeLabel) · \(job.statusLabel)" : job.sizeLabel)
                         .font(.caption2)
                         .foregroundStyle(p.secondary)
+                    // 随文件写的那句留言，发送方 / 接收方都要看得到。
+                    if let note = job.note, !note.isEmpty {
+                        Text(note)
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.primary.opacity(0.85))
+                            .lineLimit(4)
+                            .multilineTextAlignment(.leading)
+                            .padding(.top, 1)
+                    }
                 }
                 Spacer(minLength: 2)
             }
@@ -221,6 +276,7 @@ struct MessageRow: View {
     var onRetry: (() -> Void)?
     var onFavorite: (() -> Void)?
     var onJoinInvite: ((PartyInvite.Payload) -> Void)?
+    var onOpenLedger: ((LedgerInvite.Payload) -> Void)?
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 7) {
@@ -230,7 +286,7 @@ struct MessageRow: View {
                 HStack(alignment: .center, spacing: 7) {
                     // 状态已经写在气泡下面的「已送达 / 发送中」里，不再额外挂小方块。
                     if job.isText {
-                        TextBubble(job: job, onJoinInvite: onJoinInvite)
+                        TextBubble(job: job, onJoinInvite: onJoinInvite, onOpenLedger: onOpenLedger)
                     } else if job.isImage {
                         ImageBubble(job: job, thumbnail: thumbnail, onOpen: onOpen)
                     } else {

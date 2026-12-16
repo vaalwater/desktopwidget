@@ -87,13 +87,12 @@ pub extern "C" fn da_game_games(out: *mut c_char, cap: usize) -> i32 {
                 "subtitle": cfg.subtitle,
                 "min": cfg.players.min,
                 "max": cfg.players.max,
-                "playable": id == "undercover"
-                    || da_game::room::cards_playable(&cfg)
-                    || da_game::board::board_playable(&cfg),
+                "playable": da_game::room::config_playable(&cfg),
                 "intro": {
                     "one_line": cfg.intro.one_line,
                     "steps": cfg.intro.steps,
                     "tips": cfg.intro.tips,
+                    "ranks": cfg.intro.ranks,
                 },
             })
         })

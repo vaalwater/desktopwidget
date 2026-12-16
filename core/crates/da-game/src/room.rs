@@ -32,6 +32,20 @@ pub fn cards_playable(cfg: &V2Config) -> bool {
     !cfg.patterns.is_empty() && cfg.actions.iter().all(|a| cards_action_known(&a.id))
 }
 
+/// 一份配置到底能不能开：列表页和房间用同一个判定，别两处各说各话。
+pub fn config_playable(cfg: &V2Config) -> bool {
+    if cfg.extra.get("chain").is_some() || cfg.extra.get("holdem").is_some() {
+        return true;
+    }
+    if cfg.board.is_some() {
+        return crate::board::board_playable(cfg);
+    }
+    if !cfg.patterns.is_empty() {
+        return cards_playable(cfg);
+    }
+    true
+}
+
 /// 这一局由谁来跑。
 enum Kind {
     /// 卧底：v1 内核（词、描述、投票）。
@@ -1347,13 +1361,22 @@ impl Room {
             let deadline = self.deadline_ms;
             let seats = self.occupied();
             let credits = self.credits.clone();
+            let deltas: Vec<serde_json::Value> = self
+                .last_deltas
+                .iter()
+                .map(|(s, d)| json!({"seat": s, "delta": d}))
+                .collect();
             let mut frames = Vec::new();
             for seat in seats {
                 let mut view = g.view(seat);
                 self.inject_pause(&mut view);
-                if !credits.is_empty() {
-                    if let Some(obj) = view.as_object_mut() {
+                if let Some(obj) = view.as_object_mut() {
+                    if !credits.is_empty() {
                         obj.insert("credits".into(), json!(credits));
+                    }
+                    // 结算帧要把每家增减一起推给客人，不然客人端没法飞分。
+                    if !deltas.is_empty() {
+                        obj.insert("deltas".into(), json!(deltas));
                     }
                 }
                 frames.push((
@@ -1373,13 +1396,22 @@ impl Room {
             let deadline = self.deadline_ms;
             let seats = self.occupied();
             let credits = self.credits.clone();
+            let deltas: Vec<serde_json::Value> = self
+                .last_deltas
+                .iter()
+                .map(|(s, d)| json!({"seat": s, "delta": d}))
+                .collect();
             let mut frames = Vec::new();
             for seat in seats {
                 let mut view = h.view(seat);
                 self.inject_pause(&mut view);
-                if !credits.is_empty() {
-                    if let Some(obj) = view.as_object_mut() {
+                if let Some(obj) = view.as_object_mut() {
+                    if !credits.is_empty() {
                         obj.insert("credits".into(), json!(credits));
+                    }
+                    // 结算帧要把每家增减一起推给客人，不然客人端没法飞分。
+                    if !deltas.is_empty() {
+                        obj.insert("deltas".into(), json!(deltas));
                     }
                 }
                 frames.push((
@@ -1543,6 +1575,17 @@ impl Room {
         }
         // 憋七/德州：到点替当前这人动一手（能接就接、接不上就过；能过牌就过、不然跟注）。
         if self.chain.is_some() || self.holdem.is_some() {
+            // 已经打完的局不要再自动动作：auto_move 会返回 None，然后被当成"过牌"重试。
+            let over = if let Some(g) = &self.chain {
+                g.result().is_some()
+            } else if let Some(g) = &self.holdem {
+                g.stage() != crate::table::Stage::Playing
+            } else {
+                false
+            };
+            if over {
+                return;
+            }
             if self.deadline_ms == 0 || now < self.deadline_ms {
                 return;
             }
@@ -2076,6 +2119,8 @@ impl Room {
                         .collect::<Vec<_>>()),
                 );
             }
+            // 结算后的最终余额与增减要立刻推给客人：他们靠 State 帧画飞分和余额。
+            self.broadcast_state();
             return Some(v);
         }
         if self.chain.is_some() || self.holdem.is_some() {
@@ -2096,6 +2141,8 @@ impl Room {
                         .collect::<Vec<_>>()),
                 );
             }
+            // 客人靠 State 帧画结算：最终余额和增减要马上推过去。
+            self.broadcast_state();
             return Some(v);
         }
         if self.cards.is_some() {
@@ -2345,6 +2392,78 @@ mod tests {
         room.tick(now);
         let phase = room.state.as_ref().map(|s| s.phase.clone());
         assert_ne!(phase, Some(Phase::Speak), "掉线的说话人应该被跳过");
+    }
+
+    #[test]
+    fn holdem_settlement_reaches_guests() {
+        // 客人端全靠 State 帧画结算：结算后必须推一帧带最终 credits + deltas 的视图。
+        let mut room = Room::new(cfg(), "141414".into(), "房主", 0);
+        room.set_games(crate::fixtures::v2_games(&["holdem"]));
+        room.select_game("holdem").unwrap();
+        room.set_start_credits(100);
+        room.set_room_total(10);
+        room.join("客1", 10).unwrap();
+        let mut now = 1_000i64;
+        room.start(now).unwrap();
+        for _ in 0..400 {
+            let (seat, act) = {
+                let g = match room.holdem.as_ref() {
+                    Some(g) => g,
+                    None => break,
+                };
+                if g.stage() != TableStage::Playing {
+                    break;
+                }
+                let turn = g.turn();
+                match g.auto_move() {
+                    Some((id, _)) => (turn, json!({"act": id})),
+                    None => break,
+                }
+            };
+            now += 500;
+            let _ = room.action(seat, act, now);
+        }
+        assert!(
+            room.holdem.as_ref().map(|g| g.stage()) == Some(TableStage::Over),
+            "两家一直过牌也该走到摊牌"
+        );
+        room.out.clear();
+        assert!(room.settled_view().is_some(), "结算视图要有");
+        let mut seen = false;
+        for (_, msg) in room.out.drain(..) {
+            if let Msg::State { view, .. } = msg {
+                if view.get("deltas").is_some() && view.get("credits").is_some() {
+                    seen = true;
+                }
+            }
+        }
+        assert!(seen, "结算后得给客人推一帧带 deltas 的牌桌");
+    }
+
+    #[test]
+    fn bieqi_seven_swap_keeps_whole_deck() {
+        // 人多牌少时牌堆非空：开局换黑桃 7 不能把换下来的那张吞掉，整副还是 52 张。
+        let mut room = Room::new(cfg(), "131313".into(), "房主", 0);
+        room.set_games(crate::fixtures::v2_games(&["bieqi"]));
+        room.select_game("bieqi").unwrap();
+        for i in 1..=5u8 {
+            room.join(&format!("客{i}"), i as i64 * 10).unwrap();
+        }
+        room.start(1_000).unwrap();
+        let g = room.chain.as_ref().unwrap();
+        let hand: usize = (0..6u8)
+            .map(|s| g.view(s)["hand"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(hand + g.pile_len(), 52, "发牌 + 牌堆还是 52 张");
+        assert!(
+            (0..6u8).any(|s| g
+                .view(s)["hand"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["suit"] == "spade" && c["rank"] == 7)),
+            "头家手里得有一张黑桃 7 才能开链"
+        );
     }
 
     #[test]

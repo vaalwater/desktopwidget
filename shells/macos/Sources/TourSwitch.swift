@@ -15,6 +15,12 @@ final class TourSwitch: NSControl {
     private let trackLayer = CALayer()
     private let knobLayer = CALayer()
 
+    /// 尺寸系数：1 是标准的 44×26；菜单这类紧凑行用小一号的 0.8。
+    private let scale: CGFloat
+    private var trackHeight: CGFloat { 26 * scale }
+    private var knobSize: CGFloat { 22 * scale }
+    private var knobInset: CGFloat { 2 * scale }
+
     /// 与 NSSwitch 一致的读写方式，便于调用方沿用 .state == .on 的写法。
     var state: NSControl.StateValue {
         get { isOn ? .on : .off }
@@ -28,17 +34,18 @@ final class TourSwitch: NSControl {
         }
     }
 
-    init() {
+    init(scale: CGFloat = 1) {
+        self.scale = scale
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         layer?.masksToBounds = false
 
-        trackLayer.cornerRadius = 13
+        trackLayer.cornerRadius = 13 * scale
         trackLayer.cornerCurve = .continuous
         trackLayer.backgroundColor = Self.offColor.cgColor
 
-        knobLayer.cornerRadius = 11
+        knobLayer.cornerRadius = 11 * scale
         knobLayer.cornerCurve = .continuous
         knobLayer.backgroundColor = NSColor.white.cgColor
         knobLayer.shadowColor = NSColor.black.cgColor
@@ -53,7 +60,9 @@ final class TourSwitch: NSControl {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: 44, height: 26) }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: 44 * scale, height: 26 * scale)
+    }
 
     override var isEnabled: Bool {
         didSet { alphaValue = isEnabled ? 1 : 0.45 }
@@ -63,25 +72,32 @@ final class TourSwitch: NSControl {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        trackLayer.frame = CGRect(x: 0, y: (bounds.height - 26) / 2, width: bounds.width, height: 26)
+        trackLayer.frame = CGRect(
+            x: 0,
+            y: (bounds.height - trackHeight) / 2,
+            width: bounds.width,
+            height: trackHeight
+        )
         layoutKnob(progress: isOn ? 1 : 0)
         CATransaction.commit()
     }
 
     private func layoutKnob(progress: CGFloat) {
-        let knobSize: CGFloat = 22
-        let inset: CGFloat = 2
+        let knobSize = self.knobSize
+        let inset = self.knobInset
         let travel = max(0, trackLayer.frame.width - knobSize - inset * 2)
         knobLayer.frame = CGRect(
             x: trackLayer.frame.minX + inset + travel * progress,
-            y: trackLayer.frame.minY + (26 - knobSize) / 2,
+            y: trackLayer.frame.minY + (trackHeight - knobSize) / 2,
             width: knobSize,
             height: knobSize
         )
     }
 
     private func applyState(animated: Bool) {
-        if trackLayer.frame.width <= 0 { trackLayer.frame = CGRect(x: 0, y: 0, width: 44, height: 26) }
+        if trackLayer.frame.width <= 0 {
+            trackLayer.frame = CGRect(x: 0, y: 0, width: 44 * scale, height: trackHeight)
+        }
         CATransaction.begin()
         CATransaction.setAnimationDuration(animated ? 0.18 : 0)
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))

@@ -9,7 +9,7 @@ use da_app::Core;
 
 /// iOS 壳持有的传输会话。Swift 侧只拿不透明指针。
 pub struct DaTransferSession {
-    core: Core,
+    pub(crate) core: Core,
     event_cb: Option<DaEventCallback>,
     event_ctx: *mut c_void,
 }

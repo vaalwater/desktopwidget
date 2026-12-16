@@ -8,6 +8,8 @@ pub enum PayloadKind {
     Image,
     Voice,
     Text,
+    /// 台账同步帧：内部载荷，不进消息列表、不落盘。
+    Ledger,
 }
 
 impl PayloadKind {
@@ -17,6 +19,7 @@ impl PayloadKind {
             PayloadKind::Image => "image",
             PayloadKind::Voice => "voice",
             PayloadKind::Text => "text",
+            PayloadKind::Ledger => "ledger",
         }
     }
 
@@ -26,6 +29,7 @@ impl PayloadKind {
             "image" => PayloadKind::Image,
             "voice" => PayloadKind::Voice,
             "text" => PayloadKind::Text,
+            "ledger" => PayloadKind::Ledger,
             _ => PayloadKind::File,
         }
     }
@@ -34,6 +38,13 @@ impl PayloadKind {
 pub const MAX_NOTE_CHARS: usize = 200;
 pub const MAX_TEXT_CHARS: usize = 2_000;
 pub const MAX_THUMB_BYTES: usize = 32 * 1024;
+/// 台账单帧上限。
+///
+/// 台账 JSON 是作为 `Envelope.text` 再封一层 JSON 发出去的，二次转义会膨胀
+/// 8%–13%（短行越多、引号越密，膨胀越大）。`da-net` 的帧体上限是 1MB，
+/// 所以这里只放到 700KB —— 700K × 1.13 ≈ 790K，加上信封其余字段仍在 1MB 内；
+/// 900K 那档会直接撞线，接收端 `read_frame` 整帧拒收，表现为「莫名不同步」。
+pub const MAX_LEDGER_BYTES: usize = 700 * 1024;
 pub const PROTO_VERSION: u16 = 2;
 
 /// 传输元数据头。四类载荷共用同一条通道与同一套校验。
@@ -62,6 +73,13 @@ impl Default for PayloadKind {
     }
 }
 
+impl PayloadKind {
+    /// 内部载荷：只给核心自己消费，壳不该在消息列表里看到。
+    pub fn is_internal(self) -> bool {
+        matches!(self, PayloadKind::Ledger)
+    }
+}
+
 impl Envelope {
     /// 发送前自检。返回 `Err` 时直接拒发，不进入握手。
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -76,6 +94,15 @@ impl Envelope {
                 }
                 if len > MAX_TEXT_CHARS {
                     return Err("text too long");
+                }
+            }
+            PayloadKind::Ledger => {
+                let len = self.text.as_deref().map(|s| s.len()).unwrap_or(0);
+                if len == 0 {
+                    return Err("empty ledger frame");
+                }
+                if len > MAX_LEDGER_BYTES {
+                    return Err("ledger frame too large");
                 }
             }
             PayloadKind::File | PayloadKind::Image | PayloadKind::Voice => {

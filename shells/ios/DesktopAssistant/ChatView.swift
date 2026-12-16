@@ -295,6 +295,11 @@ struct ChatView: View {
                         onJoinInvite: { invite in
                             PartyRouter.shared.acceptInvite(code: invite.code, address: invite.address)
                             dismiss()
+                        },
+                        onOpenLedger: { invite in
+                            // 先收起聊天，再让「备忘」页把这一本顶出来。
+                            LedgerOpenBus.shared.request(invite.ledger)
+                            dismiss()
                         }
                     )
                     .listRowBackground(Color.clear)

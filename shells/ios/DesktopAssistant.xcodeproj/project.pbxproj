@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		1000000000000000000000A1 /* LedgerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000A1 /* LedgerView.swift */; };
 		100000000000000000000001 /* DesktopAssistantApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000001 /* DesktopAssistantApp.swift */; };
 		100000000000000000000002 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000002 /* Models.swift */; };
 		100000000000000000000003 /* TransferStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003 /* TransferStore.swift */; };
@@ -43,6 +44,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		2000000000000000000000A1 /* LedgerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LedgerView.swift; sourceTree = "<group>"; };
 		200000000000000000000001 /* DesktopAssistantApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopAssistantApp.swift; sourceTree = "<group>"; };
 		200000000000000000000002 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		200000000000000000000003 /* TransferStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferStore.swift; sourceTree = "<group>"; };
@@ -108,6 +110,7 @@
 				200000000000000000000001 /* DesktopAssistantApp.swift */,
 				200000000000000000000002 /* Models.swift */,
 				200000000000000000000003 /* TransferStore.swift */,
+				2000000000000000000000A1 /* LedgerView.swift */,
 				200000000000000000000004 /* RootView.swift */,
 				200000000000000000000005 /* ChatView.swift */,
 				200000000000000000000006 /* Components.swift */,
@@ -232,6 +235,7 @@
 				100000000000000000000001 /* DesktopAssistantApp.swift in Sources */,
 				100000000000000000000002 /* Models.swift in Sources */,
 				100000000000000000000003 /* TransferStore.swift in Sources */,
+				1000000000000000000000A1 /* LedgerView.swift in Sources */,
 				100000000000000000000004 /* RootView.swift in Sources */,
 				100000000000000000000005 /* ChatView.swift in Sources */,
 				100000000000000000000006 /* Components.swift in Sources */,

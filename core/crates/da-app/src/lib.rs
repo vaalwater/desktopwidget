@@ -9,6 +9,7 @@
 use da_types::{EnvironmentState, PrecipKind, WorldDescriptor};
 use std::time::Instant;
 
+pub mod ledger;
 pub mod pet;
 pub use pet::{PetSim, Rect};
 
@@ -91,6 +92,14 @@ pub struct Core {
     transfer_name: Option<String>,
     /// 壳传入的设备 id（由本机身份公钥派生，32 位十六进制）。须在启动传输前设置。
     transfer_device_id: Option<[u8; 16]>,
+    /// 共享台账。首次打开台账页才建，不打开就不碰磁盘。
+    ledger: Option<da_ledger::LedgerService>,
+    /// 待发送的台账帧：先攒齐「发给谁 + 发什么」，再统一交给传输层，
+    /// 避免发送时还借着一份 `&LedgerService`。
+    pending: Vec<(String, Vec<da_ledger::Msg>)>,
+    /// 上一轮 tick 时还活着的对端。用来抓「刚上线 / 刚掉线」这两次跳变——
+    /// 上线要重新打一次招呼，掉线要把打招呼的记录作废。
+    ledger_online: std::collections::HashSet<String>,
 }
 
 /// 景色数量（0 山地湖、1 沙漠、2 海洋、3 小岛、4 乡村、5 城市）。
@@ -229,6 +238,9 @@ impl Core {
             transfer_error: None,
             transfer_name: None,
             transfer_device_id: None,
+            ledger: None,
+            pending: Vec::new(),
+            ledger_online: std::collections::HashSet::new(),
         })
     }
 
@@ -306,6 +318,9 @@ impl Core {
             if let Some(service) = self.transfer.as_ref() {
                 service.set_name(name);
             }
+            // 台账服务建好时把设备名一起冻进去了，改名后得同步跟上，
+            // 否则新写的行还会挂着旧名字（甚至「本机」）。
+            self.refresh_ledger_device();
         }
     }
 

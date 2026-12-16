@@ -562,8 +562,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "da-env",
+ "da-ledger",
  "da-net",
  "da-types",
+ "log",
+ "serde_json",
 ]
 
 [[package]]
@@ -628,6 +631,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "da-ledger"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

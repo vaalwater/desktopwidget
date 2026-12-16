@@ -14,7 +14,8 @@ pub use music::{MusicError, MusicState, Track};
 pub use pet::{PetKind, PetPose, PetState};
 pub use transfer::{
     Caps, Envelope, NotifyItem, PayloadKind, PeerInfo, PeerStatus, PeerView, Platform,
-    TransferDirection, TransferJob, TransferSnapshot, TransferState, MAX_TEXT_CHARS,
+    TransferDirection, TransferJob, TransferSnapshot, TransferState, MAX_LEDGER_BYTES,
+    MAX_TEXT_CHARS,
     PROTO_VERSION,
 };
 pub use world::WorldDescriptor;

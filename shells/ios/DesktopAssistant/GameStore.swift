@@ -571,11 +571,13 @@ final class GameStore: ObservableObject {
         if isHost, let host { _ = da_game_host_load_games(host) }
         var cap = 64 * 1024
         var buf = [CChar](repeating: 0, count: cap)
-        let need = da_game_games(&buf, cap)
-        if need > 0 {
-            cap = Int(need)
+        // 缓冲区不够时内核返回 -(len+1)，不是正数。
+        var need = da_game_games(&buf, cap)
+        if need < 0 {
+            cap = Int(-need)
             buf = [CChar](repeating: 0, count: cap)
-            _ = da_game_games(&buf, cap)
+            need = da_game_games(&buf, cap)
+            if need < 0 { return }
         }
         guard let data = String(cString: buf).data(using: .utf8),
               let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
@@ -1339,6 +1341,14 @@ final class GameStore: ObservableObject {
             playing = false
             hint("这局的牌桌这台设备还不认识（\(k)），更新一下聚会玩法再进")
             return
+        }
+        // 结算帧带回来的最终余额与每家增减：客人端靠它画飞分和余额。
+        if let c = v["credits"] as? [Int], !c.isEmpty { credits = c }
+        if let raw = v["deltas"] as? [[String: Any]] {
+            lastDeltas = Dictionary(uniqueKeysWithValues: raw.compactMap { row in
+                guard let s = row["seat"] as? Int, let d = row["delta"] as? Int else { return nil }
+                return (s, d)
+            })
         }
         // 憋七：四门链 + 自己手里那几张。
         if v["kind"] as? String == "chain" {

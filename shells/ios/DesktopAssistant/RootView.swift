@@ -5,6 +5,7 @@ struct RootView: View {
     @EnvironmentObject private var store: TransferStore
     @ObservedObject private var env = EnvEngine.shared
     @State private var tab: MainTab = .environment
+    @ObservedObject private var ledgerUnread = LedgerUnreadStore.shared
     @State private var showNameSetup = false
     @State private var showAudioSettings = false
     @State private var showMusicSettings = false
@@ -64,6 +65,8 @@ struct RootView: View {
                     NearbyView()
                 case .files:
                     FilesView()
+                case .ledger:
+                    LedgerListView()
                 case .settings:
                     SettingsView(onDone: { tab = .environment })
                 }
@@ -72,8 +75,17 @@ struct RootView: View {
 
             VStack {
                 Spacer()
-                MainTabBar(selection: $tab, networkBadge: store.unreadFiles + store.totalUnreadChat, fileBadge: 0)
+                MainTabBar(
+                    selection: $tab,
+                    networkBadge: store.unreadFiles + store.totalUnreadChat,
+                    fileBadge: 0,
+                    ledgerBadge: ledgerUnread.count
+                )
             }
+        }
+        // 点提醒通知：先切到「备忘」标签，具体落到哪一本由列表页去取。
+        .onReceive(NotificationCenter.default.publisher(for: .ledgerOpenRequested)) { _ in
+            tab = .ledger
         }
         .onReceive(ExternalOpenBus.shared.$urls) { urls in
             guard !urls.isEmpty else { return }
@@ -115,6 +127,12 @@ struct RootView: View {
         .onReceive(chatRouter.$dismissToken) { _ in
             chatPeer = nil
         }
+        // 备忘里点了非图片引用：跳到「文件」页去找它。
+        .onReceive(LedgerFileOpenBus.shared.$path) { path in
+            guard path != nil else { return }
+            tab = .files
+            LedgerFileOpenBus.shared.path = nil
+        }
         .sheet(isPresented: $showAudioSettings) { AudioSettingsView().environmentObject(store) }
         .sheet(isPresented: $showMusicSettings) { MusicSettingsView() }
         .fullScreenCover(isPresented: $showNameSetup) {
@@ -127,6 +145,9 @@ struct RootView: View {
             // 早一步把玩法配置目录告诉内核：聚会页读列表时根目录必须已经设好。
             _ = ConfigUpdater.shared
             env.setTabActive(tab == .environment)
+            LedgerUnreadStore.shared.bind(store)
+            // 备忘「提醒」到点：授权 + 补发关着机错过的那些。
+            LedgerReminders.start()
             // 冷启动时 openURL 可能早于 .onReceive 订阅，补取一次。
             if let urls = ExternalOpenBus.shared.take() {
                 handleExternal(urls)
@@ -188,7 +209,7 @@ struct RootView: View {
 }
 
 enum MainTab: String, CaseIterable, Identifiable {
-    case environment, network, files, settings
+    case environment, network, files, ledger, settings
     var id: String { rawValue }
 
     var title: String {
@@ -196,6 +217,7 @@ enum MainTab: String, CaseIterable, Identifiable {
         case .environment: return "环境"
         case .network: return "网邻"
         case .files: return "文件"
+        case .ledger: return "备忘"
         case .settings: return "设置"
         }
     }
@@ -205,6 +227,7 @@ enum MainTab: String, CaseIterable, Identifiable {
         case .environment: return "leaf.fill"
         case .network: return "dot.radiowaves.left.and.right"
         case .files: return "folder.fill"
+        case .ledger: return "tablecells"
         case .settings: return "gearshape.fill"
         }
     }
@@ -214,6 +237,7 @@ struct MainTabBar: View {
     @Binding var selection: MainTab
     var networkBadge: Int = 0
     var fileBadge: Int = 0
+    var ledgerBadge: Int = 0
 
     var body: some View {
         HStack(spacing: 0) {
@@ -262,6 +286,7 @@ struct MainTabBar: View {
         switch tab {
         case .network: return networkBadge
         case .files: return fileBadge
+        case .ledger: return ledgerBadge
         default: return nil
         }
     }
@@ -1534,6 +1559,7 @@ struct InboxView: View {
     @State private var actionJob: TransferJob?
     @State private var showActions = false
     @State private var deleteJob: TransferJob?
+    @State private var filter = ""
 
     private var jobs: [TransferJob] {
         let list = store.snapshot.jobs
@@ -1556,6 +1582,48 @@ struct InboxView: View {
                 return $0.createdAt > $1.createdAt
             }
         }
+    }
+
+    /// 只按文件名过滤；多敲几个词用空格隔开就是「都要包含」。
+    private var filteredJobs: [TransferJob] {
+        let key = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return jobs }
+        let tokens = key.split(separator: " ").map(String.init).filter { !$0.isEmpty }
+        return jobs.filter { job in
+            tokens.allSatisfy { job.fileName.localizedCaseInsensitiveContains($0) }
+        }
+    }
+
+    private func fileNameField() -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.55))
+            TextField("按文件名筛选", text: $filter)
+                .font(.system(size: 14))
+                .foregroundStyle(.white)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+            if !filter.isEmpty {
+                Button {
+                    filter = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空筛选")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+        )
     }
 
     var body: some View {
@@ -1592,15 +1660,21 @@ struct InboxView: View {
             .padding(.top, 8)
             .padding(.bottom, 8)
 
-            if jobs.isEmpty {
+            fileNameField()
+                .padding(.horizontal, 20)
+                .padding(.bottom, 10)
+
+            if filteredJobs.isEmpty {
                 VStack(spacing: 14) {
-                    Image(systemName: "tray")
+                    Image(systemName: filter.isEmpty ? "tray" : "magnifyingglass")
                         .font(.system(size: 44, weight: .light))
                         .foregroundStyle(.white.opacity(0.7))
-                    Text("还没有文件")
+                    Text(filter.isEmpty ? "还没有文件" : "没有匹配的文件")
                         .font(.headline)
                         .foregroundStyle(.white)
-                    Text("别人通过局域网发来的文件会出现在这里，并保存到「文件 → 我的 iPhone → 仔坞」。")
+                    Text(filter.isEmpty
+                         ? "别人通过局域网发来的文件会出现在这里，并保存到「文件 → 我的 iPhone → 仔坞」。"
+                         : "换个关键词试试，或者点右边的叉清空。")
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.6))
                         .multilineTextAlignment(.center)
@@ -1609,7 +1683,7 @@ struct InboxView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
-                List(jobs) { job in
+                List(filteredJobs) { job in
                     // 交互统一走滑动：右滑出删除，左滑出收藏 / 操作。
                     // 行内只留内容区手势（点开预览），不再嵌按钮，避免点击被吞。
                     HStack(spacing: 10) {
@@ -1635,6 +1709,13 @@ struct InboxView: View {
                                 Text("\(job.peerName) · \(job.sizeLabel) · \(job.timeLabel)")
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.55))
+                                // 发送时随手写的那句留言，在文件列表里也要能看见。
+                                if let note = job.note, !note.isEmpty {
+                                    Text(note)
+                                        .font(.caption)
+                                        .foregroundStyle(.white.opacity(0.8))
+                                        .lineLimit(2)
+                                }
                             }
                             Spacer(minLength: 0)
                         }
@@ -1648,6 +1729,7 @@ struct InboxView: View {
                         }
                     }
                     .padding(.vertical, 2)
+                    .contentShape(Rectangle())
                     .swipeActions(edge: .leading, allowsFullSwipe: false) {
                         Button(role: .destructive) {
                             deleteJob = job

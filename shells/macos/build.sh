@@ -93,6 +93,7 @@ swiftc -O -swift-version 5 \
   "$HERE/Sources/main.swift" \
   "$HERE/Sources/Settings.swift" \
   "$HERE/Sources/TransferPanel.swift" \
+  "$HERE/Sources/LedgerWindow.swift" \
   "$HERE/Sources/NearbyDirect.swift" \
   "$HERE/Sources/DocumentTools.swift" \
   "$HERE/Sources/ResultFilesWindow.swift" \
