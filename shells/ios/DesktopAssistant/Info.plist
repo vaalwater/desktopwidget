@@ -46,9 +46,11 @@
 	<array>
 		<string>_ziwoo-da._tcp</string>
 		<string>_ziwoo-da._udp</string>
+		<string>_ipp._tcp</string>
+		<string>_ipps._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>仔坞会在同一 Wi-Fi 下发现附近的 Mac 或 iPhone，用于收发文件和文本；打开「无路由器直连」后，也会通过 Apple 的点对点通道在同一场所内直连。不会上传到服务器。</string>
+	<string>仔坞会在同一 Wi-Fi 下发现附近的 Mac 或 iPhone，用于收发文件和文本；也会查看上次用过的打印机是否在线；打开「无路由器直连」后，还会通过 Apple 的点对点通道在同一场所内直连。不会上传到服务器。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>用于在环境页显示你所在位置的实时天气与昼夜变化。</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>

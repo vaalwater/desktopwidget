@@ -62,6 +62,8 @@ private final class BatchCardView: NSView {
 }
 
 final class SimplePrintPanel: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
+    /// 记住上次成功打印用的打印机名，下次打开面板直接选它。
+    private static let lastPrinterKey = "da.lastPrinterName"
     private static let panelWidth: CGFloat = 520
     private static let cardHeight: CGFloat = 72
     private static let cardGap: CGFloat = 8
@@ -132,8 +134,12 @@ final class SimplePrintPanel: NSWindowController, NSWindowDelegate, NSTextFieldD
             printerPopup.isEnabled = false
         } else {
             printerPopup.addItems(withTitles: printers)
+            // 优先选上次真正用过的打印机，其次是系统默认，减少每次重选。
+            let last = UserDefaults.standard.string(forKey: Self.lastPrinterKey) ?? ""
             let def = NSPrintInfo.shared.printer.name
-            if !def.isEmpty, printers.contains(def) {
+            if !last.isEmpty, printers.contains(last) {
+                printerPopup.selectItem(withTitle: last)
+            } else if !def.isEmpty, printers.contains(def) {
                 printerPopup.selectItem(withTitle: def)
             }
         }
@@ -496,6 +502,9 @@ final class SimplePrintPanel: NSWindowController, NSWindowDelegate, NSTextFieldD
             if !op.run() {
                 alert("「\(label)」没有发送成功，请检查打印机后重试。")
                 return false
+            }
+            if let used = printerPopup.titleOfSelectedItem, !used.hasPrefix("未检测到打印机") {
+                UserDefaults.standard.set(used, forKey: Self.lastPrinterKey)
             }
             return true
         } catch {

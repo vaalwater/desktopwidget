@@ -275,7 +275,7 @@ fn decide_chain(seat: u8, view: &Value) -> Option<Value> {
     }
 }
 
-fn decide_holdem(seat: u8, view: &Value) -> Option<Value> {
+fn decide_poker(seat: u8, view: &Value) -> Option<Value> {
     let _ = seat;
     if view.get("over").map(|o| !o.is_null()).unwrap_or(false) {
         return None;
@@ -299,7 +299,7 @@ fn decide(seat: u8, view: &Value) -> Option<Value> {
         return decide_chain(seat, view);
     }
     if view.get("layout").and_then(Value::as_str) == Some("ring") {
-        return decide_holdem(seat, view);
+        return decide_poker(seat, view);
     }
     if view.get("kind").and_then(Value::as_str) == Some("trick") {
         return decide_trick(seat, view);

@@ -1105,11 +1105,11 @@ mod tests {
         da_game_host_free(host);
         let _ = std::fs::remove_dir_all(&dir);
     }
-    /// 房主开德州，客人拿到的每一帧都该是 holdem 的牌桌，不能被兜底成卧底。
+    /// 房主开扑克，客人拿到的每一帧都该是扑克的牌桌，不能被兜底成卧底。
     #[test]
-    fn holdem_guest_sees_holdem_table() {
+    fn poker_guest_sees_poker_table() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("da-ffi-holdem-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("da-ffi-poker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let root = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
@@ -1117,16 +1117,16 @@ mod tests {
 
         let raw = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../playcards/holdem.json"
+            "/../../../playcards/poker.json"
         ))
-        .expect("读 playcards/holdem.json");
+        .expect("读 playcards/poker.json");
         let cfg: Value = serde_json::from_slice(&raw).unwrap();
         let id = std::ffi::CString::new(cfg["id"].as_str().unwrap()).unwrap();
         // 清单里的哈希：用同一条命令生成，省得在这引一个新依赖。
         let out = std::process::Command::new("shasum")
             .arg("-a")
             .arg("256")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../playcards/holdem.json"))
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../playcards/poker.json"))
             .output()
             .expect("跑 shasum");
         let sha = String::from_utf8_lossy(&out.stdout)

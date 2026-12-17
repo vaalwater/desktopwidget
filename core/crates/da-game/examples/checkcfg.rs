@@ -10,7 +10,7 @@ fn main() {
             "undercover".into(),
             "doudizhu".into(),
             "uno".into(),
-            "holdem".into(),
+            "poker".into(),
             "battleship".into(),
             "airplane".to_string(), "gomoku".to_string(),
             "bieqi".to_string(),

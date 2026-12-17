@@ -39,7 +39,7 @@ mod smoke {
     /// 仓库里几份配置都要能解析并通过 v2 静态校验（文件不在二进制里，测试现读）。
     #[test]
     fn shipped_configs_parse_and_validate() {
-        for id in ["undercover", "doudizhu", "uno", "holdem", "battleship", "airplane"] {
+        for id in ["undercover", "doudizhu", "uno", "poker", "battleship", "airplane"] {
             let cfg = crate::fixtures::v2(id);
             let issues = cfg.validate();
             assert!(issues.is_empty(), "{id} 校验失败: {issues:?}");

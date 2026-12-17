@@ -102,7 +102,7 @@ pub struct Intro {
     /// 容易吵起来的点（判负条件、能不能弃权之类）。
     #[serde(default)]
     pub tips: Vec<String>,
-    /// 牌型大小之类需要单独列一段的说明（德扑用）。
+    /// 牌型大小之类需要单独列一段的说明（扑克用）。
     #[serde(default)]
     pub ranks: Vec<String>,
 }
@@ -394,7 +394,7 @@ pub const EFFECT_OPS: &[&str] = &[
     "reveal",
     "score",
     "end",
-    // 隐藏信息类：翻自己手里的牌（卧底看词、德扑看底牌）
+    // 隐藏信息类：翻自己手里的牌（卧底看词、扑克看底牌）
     "peek",
     // 筹码类：栈 → 底池
     "transfer",
@@ -498,7 +498,7 @@ impl V2Config {
                 );
             }
 
-            // 链接龙 / 德州这两类自己发牌自己算账，卡牌那几段（牌堆、手牌、阶段、牌型）
+            // 接龙 / 扑克这两类自己发牌自己算账，卡牌那几段（牌堆、手牌、阶段、牌型）
             // 都不适用，别再拿它们拦。
             if let Some(ladder) = self.extra.get("ladder") {
                 // 接龙类：结算公式要是内核认识的那几个，起始点数得在牌里。

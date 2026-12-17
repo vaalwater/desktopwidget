@@ -18,7 +18,7 @@ fn has(issues: &[Issue], needle: &str) -> bool {
 
 #[test]
 fn three_games_load_and_validate() {
-    for id in ["undercover", "doudizhu", "uno", "holdem"] {
+    for id in ["undercover", "doudizhu", "uno", "poker"] {
         let cfg = builtin(id);
         assert_eq!(cfg.id, id);
         assert!(cfg.validate().is_empty());
@@ -30,8 +30,8 @@ fn three_games_load_and_validate() {
     // 斗地主 54 张、UNO 108 张
     assert_eq!(builtin("doudizhu").cards.pool.len(), 54);
     assert_eq!(builtin("uno").cards.pool.len(), 108);
-    // 德扑走通用扑克引擎（poker.rs）：牌力算法通用，配置只管牌型强弱、盲注和筹码。
-    let h = builtin("holdem");
+    // 扑克走通用扑克引擎（poker.rs）：牌力算法通用，配置只管牌型强弱、盲注和筹码。
+    let h = builtin("poker");
     let mut g = da_game::poker::Poker::new(&h, 2, 7);
     g.start().unwrap();
     assert_eq!(g.view(0)["hand"].as_array().unwrap().len(), 2, "每人两张底牌");
@@ -72,8 +72,8 @@ fn uno_follows_color_or_value() {
 }
 
 #[test]
-fn holdem_engine_supports_the_four_bets() {
-    let h = builtin("holdem");
+fn poker_engine_supports_the_four_bets() {
+    let h = builtin("poker");
     // 弃牌 / 跟注 / 加注 / 过牌 都由引擎接住：配置里不列动作，配置只管盲注与筹码。
     let mut g = da_game::poker::Poker::new(&h, 2, 7);
     g.start().unwrap();

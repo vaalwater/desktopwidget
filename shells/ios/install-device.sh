@@ -11,7 +11,7 @@ DEVICE="${DEVICE:-00008110-00090CA83622801E}"
 BUNDLE_ID="com.rongweiwei.docklet"
 TEAM="K8A6K8QFXF"
 CERT="9845D746A6CA844DEDA6C7C3BDCF54733513440A"   # 必须用指纹，同名证书有两张（一张已吊销）
-PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/9f77d884-dd03-4fdc-b0e8-afd458ba4618.mobileprovision"
+PROFILE="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/3a4be0e1-bb47-43c6-b275-2e6899e0caa7.mobileprovision"   # Docklet Dev（显式 App ID，含 Access WiFi Information）
 OUT="build-signless/Build/Products/Debug-iphoneos/DesktopAssistant.app"
 
 echo "==> 编译（不签名）"
@@ -35,6 +35,8 @@ cat > /tmp/docklet-ent.plist <<EOF
 	<true/>
 	<key>keychain-access-groups</key>
 	<array><string>$TEAM.*</string></array>
+	<key>com.apple.developer.networking.wifi-info</key>
+	<true/>
 </dict>
 </plist>
 EOF

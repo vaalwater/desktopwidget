@@ -1,0 +1,954 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>仔坞 Docklet · 局域网传文件、共享备忘与桌面环境</title>
+<meta name="description" content="仔坞（Docklet）是一款点对点效率工具：同一 Wi-Fi 下给附近的 Mac 或 iPhone 直传文件，两台设备共用一份备忘表格，桌面和手机上还能看天气、听环境音。不注册，不经过服务器。">
+<link rel="icon" type="image/png" href="assets/icon.png">
+<link rel="apple-touch-icon" href="assets/icon.png">
+<link rel="preconnect" href="https://miaoda.feishu.cn">
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Sans+SC:wght@300;400;500;700;900&family=Noto+Serif+SC:wght@600;700;900&display=swap">
+<style>
+:root{
+  --mint:#eef7f1;
+  --mint-2:#d6ecdd;
+  --mint-3:#b8dcc4;
+  --ink:#122e25;
+  --ink-2:#48655a;
+  --ink-3:#7d968b;
+  --line:rgba(18,46,37,.10);
+  --card:#ffffff;
+  --accent:#f0a63c;
+  --accent-2:#e88a3c;
+  --blue:#5b9bd5;
+  --danger:#e0604f;
+  --r:22px;
+  --shadow:0 18px 50px -22px rgba(18,46,37,.35);
+  --shadow-sm:0 8px 24px -12px rgba(18,46,37,.28);
+  --sans:"Noto Sans SC",-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --serif:"Noto Serif SC","Songti SC",Georgia,serif;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0;
+  font-family:var(--sans);
+  color:var(--ink);
+  background:#f5faf6;
+  background-image:
+    radial-gradient(900px 520px at 82% -8%, rgba(184,220,196,.55), transparent 65%),
+    radial-gradient(700px 460px at -6% 22%, rgba(240,166,60,.10), transparent 60%),
+    radial-gradient(800px 600px at 100% 55%, rgba(184,220,196,.30), transparent 65%);
+  -webkit-font-smoothing:antialiased;
+  line-height:1.65;
+}
+img{max-width:100%;display:block}
+a{color:inherit;text-decoration:none}
+.wrap{width:min(1120px,calc(100% - 48px));margin:0 auto}
+.muted{color:var(--ink-2)}
+
+/* ============ 导航 ============ */
+.nav{
+  position:sticky;top:0;z-index:50;
+  background:rgba(245,250,246,.78);
+  backdrop-filter:blur(18px) saturate(1.4);
+  -webkit-backdrop-filter:blur(18px) saturate(1.4);
+  border-bottom:1px solid rgba(18,46,37,.06);
+}
+.nav-inner{display:flex;align-items:center;justify-content:space-between;height:64px;gap:24px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;letter-spacing:.02em}
+.brand img{width:32px;height:32px;border-radius:9px;box-shadow:0 4px 12px -4px rgba(18,46,37,.35)}
+.brand small{font-weight:500;color:var(--ink-3);font-size:11px;letter-spacing:.14em;margin-left:2px}
+.nav-links{display:flex;align-items:center;gap:6px}
+.nav-links a{padding:8px 14px;border-radius:999px;font-size:14px;color:var(--ink-2);transition:.2s}
+.nav-links a:hover{background:rgba(18,46,37,.06);color:var(--ink)}
+.nav-links a.nav-cta{color:#fff}
+.nav-links a.nav-cta:hover{background:#1b4638;color:#fff}
+.nav-cta{
+  padding:9px 18px;border-radius:999px;background:var(--ink);color:#fff;font-size:14px;font-weight:600;
+  box-shadow:0 8px 20px -10px rgba(18,46,37,.7);transition:.2s;white-space:nowrap;
+}
+.nav-cta:hover{transform:translateY(-1px);background:#1b4638}
+
+/* ============ 首屏 ============ */
+.hero{padding:64px 0 40px;overflow:hidden}
+.hero-grid{display:grid;grid-template-columns:1.02fr .98fr;gap:48px;align-items:center}
+.pill{
+  display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;
+  background:rgba(255,255,255,.8);border:1px solid var(--line);font-size:13px;color:var(--ink-2);
+  box-shadow:var(--shadow-sm);margin-bottom:22px;
+}
+.pill i{width:7px;height:7px;border-radius:50%;background:#3fbf7a;box-shadow:0 0 0 4px rgba(63,191,122,.18);display:inline-block}
+h1{
+  font-family:var(--serif);font-weight:900;font-size:clamp(40px,5.4vw,64px);
+  line-height:1.14;letter-spacing:.01em;margin:0 0 20px;
+}
+h1 em{font-style:normal;color:#2f8a63;position:relative;white-space:nowrap}
+h1 em::after{content:"";position:absolute;left:0;right:0;bottom:-6px;height:10px;border-radius:99px;background:linear-gradient(90deg,rgba(240,166,60,.45),rgba(240,166,60,.08));z-index:-1}
+.hero p.lead{font-size:17px;color:var(--ink-2);margin:0 0 30px;max-width:520px}
+.hero-actions{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:26px}
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:9px;padding:13px 22px;border-radius:999px;
+  font-size:15px;font-weight:600;border:1px solid transparent;transition:.22s;cursor:pointer;line-height:1;
+}
+.btn svg{width:18px;height:18px;flex:none}
+.btn-primary{background:var(--ink);color:#fff;box-shadow:0 14px 30px -14px rgba(18,46,37,.8)}
+.btn-primary:hover{transform:translateY(-2px);box-shadow:0 18px 34px -14px rgba(18,46,37,.85)}
+.btn-ghost{background:rgba(255,255,255,.82);color:var(--ink);border-color:var(--line);box-shadow:var(--shadow-sm)}
+.btn-ghost:hover{transform:translateY(-2px);background:#fff}
+.btn-soft{background:rgba(184,220,196,.5);color:#1c4a3a;border-color:rgba(47,138,99,.18)}
+.btn-soft:hover{background:rgba(184,220,196,.8)}
+.btn[disabled]{opacity:.62;cursor:default;transform:none!important}
+.hero-meta{display:flex;flex-wrap:wrap;gap:10px 22px;font-size:13px;color:var(--ink-3)}
+.hero-meta span{display:inline-flex;align-items:center;gap:6px}
+.hero-meta svg{width:15px;height:15px;stroke:#3f9d74;flex:none}
+
+/* 手机样机 */
+.stage{position:relative;height:600px;display:flex;align-items:center;justify-content:center}
+.glow{position:absolute;width:420px;height:420px;border-radius:50%;background:radial-gradient(circle,rgba(255,214,140,.55),rgba(184,220,196,.25) 45%,transparent 70%);filter:blur(8px)}
+.phone{
+  position:relative;width:270px;height:560px;border-radius:44px;padding:10px;
+  background:linear-gradient(160deg,#20342d,#0f1f1a);
+  box-shadow:0 40px 80px -30px rgba(10,30,22,.65),0 0 0 1px rgba(255,255,255,.08) inset,0 2px 0 rgba(255,255,255,.15) inset;
+  transform:rotate(-2.5deg);z-index:2;
+}
+.screen{position:relative;width:100%;height:100%;border-radius:35px;overflow:hidden;background:linear-gradient(180deg,#7fa8cf 0%,#a9c3d6 34%,#e9cfae 58%,#3f6b60 58.2%,#22433a 100%);display:flex;flex-direction:column}
+.screen::before{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background:
+    radial-gradient(60px 60px at 74% 16%, rgba(255,241,205,.95),rgba(255,241,205,0) 70%),
+    radial-gradient(280px 120px at 30% 30%, rgba(255,255,255,.28),transparent 70%),
+    linear-gradient(180deg,transparent 52%,rgba(18,54,44,.55) 58%,rgba(9,28,22,.92) 100%);
+}
+.island{position:absolute;top:10px;left:50%;transform:translateX(-50%);width:76px;height:22px;border-radius:99px;background:#0b1713;z-index:5}
+.sky-content{position:relative;z-index:3;padding:44px 14px 0;color:#fff}
+.weather-card{
+  width:142px;padding:11px 13px;border-radius:16px;background:rgba(30,52,46,.42);
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.18);
+  display:flex;gap:10px;align-items:center;
+}
+.weather-card .wc-icon{width:30px;height:30px;flex:none;color:#ffe6ad}
+.weather-card .wc-t{font-size:11px;color:rgba(255,255,255,.75);line-height:1.2}
+.weather-card .wc-v{font-size:24px;font-weight:700;line-height:1.15;letter-spacing:-.02em}
+.weather-card .wc-v small{font-size:11px;font-weight:400;opacity:.8}
+.clock-big{margin:34px 0 0;text-align:center;font-size:13px;letter-spacing:.28em;color:rgba(255,255,255,.78)}
+.hill{position:absolute;left:-10%;right:-10%;bottom:70px;height:170px;z-index:2}
+.hill svg{width:100%;height:100%}
+.deer{
+  position:absolute;left:34px;bottom:122px;width:46px;height:46px;z-index:3;
+  filter:drop-shadow(0 6px 6px rgba(0,0,0,.35));
+}
+.tabbar{
+  position:absolute;left:12px;right:12px;bottom:12px;height:58px;border-radius:24px;z-index:6;
+  background:rgba(16,34,29,.68);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+  border:1px solid rgba(255,255,255,.10);
+  display:flex;align-items:center;justify-content:space-around;padding:0 4px;
+}
+.tab-item{display:flex;flex-direction:column;align-items:center;gap:3px;font-size:9px;color:rgba(255,255,255,.55)}
+.tab-item svg{width:18px;height:18px}
+.tab-item.on{color:#fff}
+.tab-item.on svg{stroke:#f7c873}
+
+/* 浮动的两张小卡 */
+.float-card{
+  position:absolute;background:rgba(255,255,255,.94);border:1px solid rgba(18,46,37,.07);
+  border-radius:18px;box-shadow:0 24px 50px -20px rgba(18,46,37,.45);padding:14px 16px;z-index:4;
+  backdrop-filter:blur(10px);
+}
+.fc-memo{top:66px;left:-6px;width:186px;transform:rotate(-4deg);animation:floaty 6s ease-in-out infinite}
+.fc-file{bottom:64px;right:-18px;width:196px;transform:rotate(3deg);animation:floaty 7s ease-in-out infinite reverse}
+@keyframes floaty{0%,100%{translate:0 0}50%{translate:0 -9px}}
+.fc-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.fc-title{font-size:10px;letter-spacing:.14em;color:var(--ink-3);font-weight:700}
+.fc-tag{font-size:9px;padding:2px 7px;border-radius:99px;background:#e4f4ea;color:#2f8a63;font-weight:600}
+.fc-row{display:flex;align-items:center;gap:7px;padding:5px 0;border-top:1px solid rgba(18,46,37,.06);font-size:11px}
+.fc-row .dot{width:6px;height:6px;border-radius:50%;flex:none}
+.fc-row .grow{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
+.fc-row .who{font-size:9px;color:var(--ink-3);flex:none}
+.fc-row.conflict{background:#fff3f0;margin:0 -8px;padding:5px 8px;border-radius:8px;border-top-color:transparent}
+.fc-row.conflict .grow{color:#b6473a;font-weight:600}
+.fc-file .thumb{width:34px;height:34px;border-radius:9px;background:linear-gradient(140deg,#ffd27a,#f39a4d);display:flex;align-items:center;justify-content:center;color:#fff;font-size:10px;font-weight:700;flex:none}
+.fc-file .meta{flex:1;min-width:0}
+.fc-file .meta b{display:block;font-size:11px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fc-file .meta span{font-size:9px;color:var(--ink-3)}
+.fc-file .ok{width:20px;height:20px;border-radius:50%;background:#e4f4ea;color:#2f8a63;display:flex;align-items:center;justify-content:center;flex:none}
+.fc-file .ok svg{width:12px;height:12px}
+.fc-file .progress{height:4px;border-radius:99px;background:#e8f1eb;margin-top:9px;overflow:hidden}
+.fc-file .progress i{display:block;width:72%;height:100%;border-radius:99px;background:linear-gradient(90deg,#7fc79c,#2f8a63)}
+
+/* ============ 信任条 ============ */
+.trust{padding:26px 0 8px}
+.trust-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.trust-item{
+  display:flex;align-items:center;gap:12px;padding:16px 18px;border-radius:18px;background:rgba(255,255,255,.62);
+  border:1px solid var(--line);
+}
+.trust-item svg{width:22px;height:22px;stroke:#2f8a63;flex:none}
+.trust-item b{display:block;font-size:14px;font-weight:700}
+.trust-item span{font-size:12px;color:var(--ink-3)}
+
+/* ============ 区块通用 ============ */
+section{padding:76px 0 0}
+.sec-head{max-width:640px;margin-bottom:40px}
+.eyebrow{display:inline-block;font-size:12px;font-weight:700;letter-spacing:.2em;color:#2f8a63;margin-bottom:12px}
+h2{font-family:var(--serif);font-weight:900;font-size:clamp(28px,3.4vw,40px);line-height:1.25;margin:0 0 14px}
+.sec-head p{margin:0;color:var(--ink-2);font-size:16px}
+.feature{display:grid;grid-template-columns:1fr 1fr;gap:56px;align-items:center;margin-bottom:76px}
+.feature.rev .f-text{order:2}
+.feature.rev .f-visual{order:1}
+.f-text h3{font-family:var(--serif);font-size:clamp(24px,2.6vw,32px);margin:0 0 14px;font-weight:900;line-height:1.3}
+.f-text p{margin:0 0 18px;color:var(--ink-2);font-size:15.5px}
+.f-list{list-style:none;margin:0;padding:0;display:grid;gap:10px}
+.f-list li{display:flex;gap:10px;align-items:flex-start;font-size:14.5px;color:var(--ink)}
+.f-list li svg{width:18px;height:18px;stroke:#2f8a63;flex:none;margin-top:3px}
+.f-list li b{font-weight:700}
+.f-visual{position:relative}
+
+/* 功能可视化通用面板 */
+.panel{
+  background:rgba(255,255,255,.92);border:1px solid var(--line);border-radius:24px;
+  box-shadow:var(--shadow);padding:18px;backdrop-filter:blur(8px);
+}
+.panel-bar{display:flex;align-items:center;gap:8px;padding:2px 4px 14px}
+.panel-bar .dots{display:flex;gap:6px}
+.panel-bar .dots i{width:9px;height:9px;border-radius:50%;background:#dbe7df;display:block}
+.panel-bar .dots i:nth-child(1){background:#f3b58a}
+.panel-bar .dots i:nth-child(2){background:#f5d78e}
+.panel-bar .dots i:nth-child(3){background:#a9d8b6}
+.panel-bar .pb-title{font-size:12px;color:var(--ink-3);font-weight:600;letter-spacing:.04em}
+.panel-bar .pb-spacer{flex:1}
+.chip{
+  display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;font-size:11px;font-weight:600;
+  background:#eaf5ee;color:#22684c;
+}
+.chip.warn{background:#fff1ec;color:#b6473a}
+.chip.blue{background:#eaf2fb;color:#356ea8}
+
+/* 网邻会话可视化 */
+.chat{display:flex;flex-direction:column;gap:10px;padding:6px 4px 4px}
+.msg{max-width:80%;padding:10px 13px;border-radius:16px;font-size:13px;line-height:1.55}
+.msg.them{align-self:flex-start;background:#eef4f0;border-bottom-left-radius:5px}
+.msg.me{align-self:flex-end;background:#1d4437;color:#fff;border-bottom-right-radius:5px}
+.msg .stamp{display:block;font-size:10px;opacity:.55;margin-top:3px}
+.msg .file-card{display:flex;align-items:center;gap:10px;background:rgba(255,255,255,.14);border-radius:11px;padding:9px 11px;margin-top:6px}
+.msg .file-card .ico{width:30px;height:30px;border-radius:8px;background:#f0a63c;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:800;color:#fff;flex:none}
+.msg .file-card .fc-name{font-size:12px;font-weight:600;line-height:1.3}
+.msg .file-card .fc-size{font-size:10px;opacity:.7}
+.pair-strip{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;padding:11px 14px;
+  background:#f4f8f5;border-radius:14px;font-size:11px;color:var(--ink-2);
+}
+.pair-strip b{font-size:12px;color:var(--ink)}
+.code-pill{display:flex;gap:5px}
+.code-pill i{
+  width:24px;height:30px;border-radius:7px;background:#fff;border:1px solid var(--line);
+  display:flex;align-items:center;justify-content:center;font-style:normal;font-weight:700;font-size:13px;color:#1d4437;
+  box-shadow:0 2px 4px rgba(18,46,37,.05);
+}
+
+/* 备忘可视化 */
+.memo-wrap{padding:2px 2px 0}
+.memo-tabs{display:flex;gap:6px;margin-bottom:10px}
+.memo-tabs span{font-size:11px;padding:5px 11px;border-radius:99px;background:#f0f5f1;color:var(--ink-2);font-weight:600}
+.memo-tabs span.on{background:#1d4437;color:#fff}
+table.memo{width:100%;border-collapse:separate;border-spacing:0;font-size:12px}
+table.memo th{font-weight:600;color:var(--ink-3);text-align:left;padding:8px 9px;border-bottom:1px solid var(--line);font-size:11px;letter-spacing:.04em}
+table.memo td{padding:9px;border-bottom:1px solid rgba(18,46,37,.05);vertical-align:middle}
+table.memo tr:last-child td{border-bottom:none}
+table.memo td.name{font-weight:600;color:var(--ink)}
+table.memo td .who{color:var(--ink-3);font-size:11px}
+table.memo tr.conflict td{background:#fff4f1}
+table.memo tr.conflict td:first-child{border-radius:10px 0 0 10px}
+table.memo tr.conflict td:last-child{border-radius:0 10px 10px 0}
+.capsule{
+  display:inline-flex;align-items:center;gap:5px;padding:3px 9px 3px 7px;border-radius:99px;
+  background:#eaf2fb;color:#2f66a0;font-size:11px;font-weight:600;white-space:nowrap;
+}
+.capsule svg{width:11px;height:11px}
+.memo-foot{display:flex;align-items:center;justify-content:space-between;margin-top:12px;font-size:11px;color:var(--ink-3)}
+.memo-foot .conflict-actions{display:flex;gap:6px}
+.memo-foot .conflict-actions span{padding:4px 10px;border-radius:8px;font-size:11px;font-weight:600}
+.memo-foot .conflict-actions span.a{background:#1d4437;color:#fff}
+.memo-foot .conflict-actions span.b{background:#fff;border:1px solid var(--line);color:var(--ink)}
+
+/* 文件可视化 */
+.file-search{display:flex;align-items:center;gap:8px;padding:9px 13px;border-radius:12px;background:#f2f7f3;font-size:12px;color:var(--ink-3);margin-bottom:10px}
+.file-search svg{width:14px;height:14px}
+.file-row{display:flex;align-items:center;gap:11px;padding:10px 8px;border-radius:12px;transition:.2s}
+.file-row:hover{background:#f6faf7}
+.file-ico{width:36px;height:36px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:800;color:#fff;flex:none}
+.file-ico.img{background:linear-gradient(140deg,#ffd27a,#f39a4d)}
+.file-ico.pdf{background:linear-gradient(140deg,#ff9a8b,#e0604f)}
+.file-ico.zip{background:linear-gradient(140deg,#a8c7ef,#5b8fd0)}
+.file-ico.doc{background:linear-gradient(140deg,#9ddcb2,#3f9d74)}
+.file-meta{flex:1;min-width:0}
+.file-meta b{display:block;font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.file-meta span{font-size:11px;color:var(--ink-3)}
+.file-acts{display:flex;gap:6px}
+.file-acts i{font-style:normal;font-size:10px;font-weight:600;padding:4px 8px;border-radius:7px;background:#f0f5f1;color:var(--ink-2)}
+
+/* 环境可视化 */
+.env-strip{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
+.env-tile{
+  border-radius:16px;padding:14px 12px;color:#fff;min-height:118px;display:flex;flex-direction:column;justify-content:space-between;
+  box-shadow:0 10px 22px -14px rgba(10,30,22,.5);position:relative;overflow:hidden;
+}
+.env-tile::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,transparent 35%,rgba(0,0,0,.28))}
+.env-tile b,.env-tile span{position:relative;z-index:2}
+.env-tile b{font-size:13px;font-weight:700}
+.env-tile span{font-size:10.5px;opacity:.85}
+.env-tile.t1{background:linear-gradient(165deg,#8ec5e8,#3e7ea8 55%,#1e3c52)}
+.env-tile.t2{background:linear-gradient(165deg,#f5c27a,#d9753e 55%,#6e2f1e)}
+.env-tile.t3{background:linear-gradient(165deg,#9fd7b8,#2f8a63 55%,#12352b)}
+.env-big{
+  border-radius:18px;padding:18px 20px;color:#fff;margin-bottom:12px;
+  background:linear-gradient(150deg,#84b4d8 0%,#c3d3d8 48%,#f0c98f 68%,#2f5a4c 100%);
+  display:flex;align-items:flex-end;justify-content:space-between;min-height:140px;
+  box-shadow:0 14px 28px -18px rgba(10,30,22,.55);
+}
+.env-big .weather-inline{font-size:12px;background:rgba(20,40,34,.32);padding:8px 12px;border-radius:12px;backdrop-filter:blur(10px)}
+.env-big .weather-inline b{display:block;font-size:22px;line-height:1.1}
+.env-big .temp-big{font-size:44px;font-weight:300;line-height:1;letter-spacing:-.03em;text-shadow:0 4px 18px rgba(0,0,0,.25)}
+
+/* 游戏可视化 */
+.games-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.game-tile{
+  border-radius:18px;padding:18px 16px;background:#fff;border:1px solid var(--line);box-shadow:var(--shadow-sm);
+  display:flex;flex-direction:column;gap:8px;transition:.2s;
+}
+.game-tile:hover{transform:translateY(-3px);box-shadow:var(--shadow)}
+.game-tile .g-emoji{font-size:22px;line-height:1}
+.game-tile b{font-size:14.5px}
+.game-tile span{font-size:12px;color:var(--ink-3);line-height:1.5}
+.game-tile.soon{background:rgba(255,255,255,.55);border-style:dashed;box-shadow:none}
+.game-tile .g-badge{align-self:flex-start;font-size:10px;font-weight:700;padding:2px 8px;border-radius:99px;background:#eaf5ee;color:#22684c}
+
+/* 多端 / 路线图 */
+.roadmap{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+.road-card{background:#fff;border:1px solid var(--line);border-radius:20px;padding:20px;box-shadow:var(--shadow-sm);display:flex;flex-direction:column;gap:10px}
+.road-card .r-top{display:flex;align-items:center;justify-content:space-between}
+.road-card svg{width:26px;height:26px;stroke:var(--ink)}
+.road-card .state{font-size:11px;font-weight:700;padding:3px 10px;border-radius:99px}
+.road-card .state.on{background:#e6f6ec;color:#237a52}
+.road-card .state.beta{background:#eef2fb;color:#3b6aab}
+.road-card .state.soon{background:#f4f2ec;color:#8a7a55}
+.road-card b{font-size:15px}
+.road-card p{margin:0;font-size:12.5px;color:var(--ink-2)}
+
+/* ============ 下载 ============ */
+.download{margin-top:76px}
+.dl-panel{
+  border-radius:30px;padding:44px 40px;background:linear-gradient(150deg,#16382d 0%,#1e4638 55%,#2c6049 100%);
+  color:#fff;position:relative;overflow:hidden;box-shadow:0 30px 60px -30px rgba(10,35,25,.7);
+}
+.dl-panel::before{content:"";position:absolute;width:460px;height:460px;border-radius:50%;right:-140px;top:-180px;background:radial-gradient(circle,rgba(240,166,60,.35),transparent 65%)}
+.dl-panel::after{content:"";position:absolute;width:380px;height:380px;border-radius:50%;left:-120px;bottom:-200px;background:radial-gradient(circle,rgba(120,200,155,.28),transparent 65%)}
+.dl-head{position:relative;z-index:2;display:flex;align-items:flex-end;justify-content:space-between;gap:24px;margin-bottom:28px;flex-wrap:wrap}
+.dl-head h2{margin:0 0 8px;color:#fff}
+.dl-head p{margin:0;color:rgba(255,255,255,.7);font-size:14px;max-width:460px}
+.dl-grid{position:relative;z-index:2;display:grid;grid-template-columns:repeat(2,1fr);gap:14px}
+.dl-card{
+  display:flex;align-items:center;gap:16px;padding:20px 20px;border-radius:20px;
+  background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);
+  backdrop-filter:blur(10px);transition:.2s;
+}
+.dl-card:hover{background:rgba(255,255,255,.12);transform:translateY(-2px)}
+.dl-card.primary{background:rgba(255,255,255,.96);color:var(--ink);border-color:transparent;box-shadow:0 18px 36px -18px rgba(0,0,0,.45)}
+.dl-icon{width:48px;height:48px;border-radius:14px;background:rgba(255,255,255,.14);display:flex;align-items:center;justify-content:center;flex:none}
+.dl-card.primary .dl-icon{background:#eaf5ee}
+.dl-icon svg{width:26px;height:26px}
+.dl-txt{flex:1;min-width:0}
+.dl-txt b{display:block;font-size:15.5px;font-weight:700}
+.dl-txt span{font-size:12px;opacity:.72;display:block;margin-top:2px}
+.dl-card.primary .dl-txt span{opacity:.62}
+.dl-btn{
+  flex:none;padding:9px 16px;border-radius:99px;font-size:13px;font-weight:700;background:rgba(255,255,255,.16);color:#fff;
+  transition:.2s;white-space:nowrap;border:1px solid rgba(255,255,255,.18);
+}
+.dl-card.primary .dl-btn{background:var(--ink);color:#fff;border-color:transparent}
+.dl-btn:hover{filter:brightness(1.1)}
+.dl-btn.off{opacity:.55;pointer-events:none;cursor:default}
+.dl-note{position:relative;z-index:2;margin:18px 0 0;font-size:12px;color:rgba(255,255,255,.55)}
+
+/* ============ 隐私 ============ */
+.privacy-grid{display:grid;grid-template-columns:1.1fr .9fr;gap:44px;align-items:center}
+.privacy-card{background:#fff;border:1px solid var(--line);border-radius:24px;padding:26px;box-shadow:var(--shadow)}
+.privacy-card .p-row{display:flex;gap:12px;padding:13px 0;border-bottom:1px dashed var(--line)}
+.privacy-card .p-row:last-child{border-bottom:none}
+.privacy-card .p-row svg{width:20px;height:20px;stroke:#2f8a63;flex:none;margin-top:2px}
+.privacy-card .p-row b{display:block;font-size:14px}
+.privacy-card .p-row span{font-size:12.5px;color:var(--ink-2)}
+
+/* ============ FAQ ============ */
+.faq{max-width:780px}
+.faq details{background:rgba(255,255,255,.75);border:1px solid var(--line);border-radius:16px;padding:0 20px;margin-bottom:10px}
+.faq summary{list-style:none;cursor:pointer;padding:17px 0;font-size:15px;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.faq summary::-webkit-details-marker{display:none}
+.faq summary::after{content:"+";font-size:20px;font-weight:300;color:var(--ink-3);line-height:1}
+.faq details[open] summary::after{content:"–"}
+.faq details p{margin:0 0 17px;font-size:14px;color:var(--ink-2)}
+
+/* ============ 页脚 ============ */
+footer{margin-top:84px;border-top:1px solid var(--line);padding:34px 0 40px;background:rgba(255,255,255,.4)}
+.foot-inner{display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap}
+.foot-brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:14px}
+.foot-brand img{width:26px;height:26px;border-radius:8px}
+.foot-links{display:flex;gap:20px;font-size:13px;color:var(--ink-3);flex-wrap:wrap}
+.foot-links a:hover{color:var(--ink)}
+.foot-copy{font-size:12px;color:var(--ink-3);width:100%;margin-top:6px}
+
+/* ============ 响应式 ============ */
+@media (max-width:960px){
+  .hero-grid{grid-template-columns:1fr;gap:36px}
+  .stage{height:540px}
+  .hero p.lead{max-width:none}
+  .trust-grid{grid-template-columns:repeat(2,1fr)}
+  .feature{grid-template-columns:1fr;gap:32px;margin-bottom:60px}
+  .feature.rev .f-text{order:1}
+  .feature.rev .f-visual{order:2}
+  .roadmap{grid-template-columns:repeat(2,1fr)}
+  .privacy-grid{grid-template-columns:1fr;gap:28px}
+  .dl-grid{grid-template-columns:1fr}
+  .nav-links a:not(.nav-cta){display:none}
+}
+@media (max-width:560px){
+  .wrap{width:calc(100% - 32px)}
+  .hero{padding:40px 0 30px}
+  .trust-grid{grid-template-columns:1fr}
+  .stage{height:500px}
+  .phone{width:238px;height:496px}
+  .fc-memo{left:-2px;top:40px;width:164px}
+  .fc-file{right:-6px;bottom:50px;width:174px}
+  .games-grid{grid-template-columns:1fr 1fr}
+  .roadmap{grid-template-columns:1fr 1fr}
+  .dl-panel{padding:30px 22px}
+  .dl-card{flex-wrap:wrap}
+  .env-strip{grid-template-columns:1fr 1fr}
+  .env-tile.t3{grid-column:span 2}
+  .panel{padding:13px}
+}
+@media (prefers-reduced-motion:reduce){
+  *{animation:none!important;scroll-behavior:auto!important}
+}
+</style>
+</head>
+<body>
+
+<!-- ===== 导航 ===== -->
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="#top">
+      <img src="assets/icon.png" alt="仔坞图标">
+      <span>仔坞</span><small>DOCKLET</small>
+    </a>
+    <nav class="nav-links">
+      <a href="#features">功能</a>
+      <a href="#games">聚会</a>
+      <a href="#roadmap">多端</a>
+      <a href="#faq">问答</a>
+      <a class="nav-cta" href="#download">下载</a>
+    </nav>
+  </div>
+</header>
+
+<!-- ===== 首屏 ===== -->
+<main id="top">
+<section class="hero">
+  <div class="wrap hero-grid">
+    <div>
+      <div class="pill"><i></i>macOS · iOS 已推出　｜　Windows · Android 开发中</div>
+      <h1>把附近的设备，<br>连成<em>一台</em>。</h1>
+      <p class="lead">仔坞是一款不注册、不经过服务器的本地点对点工具：同一个 Wi-Fi 下，把文件直接丢给附近的 Mac 或 iPhone；两台设备共用一张备忘表；桌面上还住着一只陪你看天气的小家伙。</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" id="hero-mac" href="#download">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+          下载 macOS 版
+        </a>
+        <a class="btn btn-ghost" id="hero-ios" href="#download">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>
+          iOS 版
+        </a>
+      </div>
+      <div class="hero-meta">
+        <span><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>无需账号</span>
+        <span><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>点对点直连</span>
+        <span><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>无广告 · 无统计 SDK</span>
+      </div>
+    </div>
+
+    <!-- 手机样机 + 浮动卡片 -->
+    <div class="stage" aria-hidden="true">
+      <div class="glow"></div>
+
+      <div class="float-card fc-memo">
+        <div class="fc-head"><span class="fc-title">共享备忘</span><span class="fc-tag">已同步</span></div>
+        <div class="fc-row"><i class="dot" style="background:#3f9d74"></i><span class="grow">周末采购清单</span><span class="who">我</span></div>
+        <div class="fc-row conflict"><i class="dot" style="background:#e0604f"></i><span class="grow">给猫换粮 · 冲突</span><span class="who">二选一</span></div>
+        <div class="fc-row"><i class="dot" style="background:#3f9d74"></i><span class="grow">周五 19:00 提醒</span><span class="who">iPhone</span></div>
+      </div>
+
+      <div class="phone">
+        <div class="screen">
+          <div class="island"></div>
+          <div class="sky-content">
+            <div class="weather-card">
+              <svg class="wc-icon" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="5"/><g stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M19.1 4.9l-1.8 1.8M6.7 17.3l-1.8 1.8"/></g></svg>
+              <div><div class="wc-t">北京 · 晴</div><div class="wc-v">1° <small>最高 6°</small></div></div>
+            </div>
+            <div class="clock-big">1 4 : 4 7</div>
+          </div>
+          <svg class="hill" viewBox="0 0 300 170" preserveAspectRatio="none">
+            <path d="M0 120 C60 70 110 60 160 95 C210 130 250 90 300 100 L300 170 L0 170 Z" fill="#2a5245"/>
+            <path d="M0 145 C70 115 140 125 200 140 C240 150 270 145 300 138 L300 170 L0 170 Z" fill="#1a3a30"/>
+          </svg>
+          <svg class="deer" viewBox="0 0 64 64" fill="#8a5a3a">
+            <path d="M20 26l-4-8 2-1 4 6 1-9 2 9 4-6 2 2-5 7z"/><ellipse cx="28" cy="30" rx="9" ry="7"/><path d="M22 34l-2 14h3l3-10 3 10h3l-2-14z"/><circle cx="31" cy="28" r="1.2" fill="#1a1a1a"/>
+          </svg>
+          <div class="tabbar">
+            <div class="tab-item on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 19c0-8 6-14 14-14 0 8-6 14-14 14z"/><path d="M5 19c3-5 7-8 10-9"/></svg><span>环境</span></div>
+            <div class="tab-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="1.6"/><path d="M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.5 18.5a9 9 0 0 1 0-13M18.5 5.5a9 9 0 0 1 0 13"/></svg><span>网邻</span></div>
+            <div class="tab-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>文件</span></div>
+            <div class="tab-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M9 9.5v10M15 9.5v10"/></svg><span>备忘</span></div>
+            <div class="tab-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.3.9a7 7 0 0 0-2-1.2L14.2 3h-4l-.4 2.6a7 7 0 0 0-2 1.2l-2.3-.9-2 3.4 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.4 2.3-.9a7 7 0 0 0 2 1.2l.4 2.6h4l.4-2.6a7 7 0 0 0 2-1.2l2.3.9 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/></svg><span>设置</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="float-card fc-file">
+        <div style="display:flex;align-items:center;gap:10px">
+          <div class="thumb">PDF</div>
+          <div class="meta"><b>合同终稿.pdf</b><span>2.4 MB · 来自 Mac Mini</span></div>
+          <div class="ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></div>
+        </div>
+        <div class="progress"><i></i></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== 信任条 ===== -->
+<section class="trust" style="padding-top:8px">
+  <div class="wrap trust-grid">
+    <div class="trust-item">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/></svg>
+      <div><b>点对点直传</b><span>文件不过服务器</span></div>
+    </div>
+    <div class="trust-item">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>
+      <div><b>免注册</b><span>打开就能用</span></div>
+    </div>
+    <div class="trust-item">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5a10 10 0 0 1 14 0"/><path d="M8.5 16a5.5 5.5 0 0 1 7 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/></svg>
+      <div><b>4 位口令配对</b><span>只认你验证过的设备</span></div>
+    </div>
+    <div class="trust-item">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16v12H4z"/><path d="M4 10h16"/><path d="M8 14h4"/></svg>
+      <div><b>无广告 · 无内购</b><span>没有统计 SDK</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== 功能区 ===== -->
+<section id="features">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="eyebrow">FEATURES</span>
+      <h2>不多不少，都是每天用得上的</h2>
+      <p>四个栏目，一台设备到另一台设备之间最短的路。</p>
+    </div>
+
+    <!-- 网邻 -->
+    <div class="feature">
+      <div class="f-text">
+        <span class="eyebrow">网邻 · NEARBY</span>
+        <h3>同一个 Wi-Fi，<br>直接传给附近的设备</h3>
+        <p>不用再靠文件助手来回倒腾。同一个网络下，照片和文件在设备之间快速、原画无损地互传。</p>
+        <ul class="f-list">
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>点对点传输</b>：走局域网直连，不经过开发者服务器，大文件也不绕远路。</span></li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>没有路由器也能连</b>：开启后通过 Apple 的点对点通道在同一场所直连。</span></li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>设备多了也不乱</b>：备注名、分组、收藏、筛选一应俱全。</span></li>
+        </ul>
+      </div>
+      <div class="f-visual">
+        <div class="panel">
+          <div class="panel-bar"><span class="dots"><i></i><i></i><i></i></span><span class="pb-title">网邻 · 与 Mac Mini 的会话</span><span class="pb-spacer"></span><span class="chip">已连接</span></div>
+          <div class="chat">
+            <div class="msg me">下午的会议纪要发你了，记得看第三页。<span class="stamp">14:32</span></div>
+            <div class="msg them">收到，我这边也把原型图传过去。
+              <div class="file-card">
+                <span class="ico">FIG</span>
+                <div><div class="fc-name">首页原型 v3.fig</div><div class="fc-size">18.6 MB · 局域网直传</div></div>
+              </div>
+              <span class="stamp">14:33</span>
+            </div>
+          </div>
+          <div class="pair-strip">
+            <span><b>连接口令</b><br>在新设备上输入即可配对</span>
+            <span class="code-pill"><i>4</i><i>7</i><i>1</i><i>9</i></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 备忘 -->
+    <div class="feature rev">
+      <div class="f-text">
+        <span class="eyebrow">备忘 · MEMO</span>
+        <h3>两台设备，<br>共用一张表</h3>
+        <p>不是聊天记录，也不是便签，而是一张真正的表格备忘：每一行都是最小单元，谁改哪行互不打架；真撞上了，仔坞会把两边的写法都摆出来让你点一下选。</p>
+        <ul class="f-list">
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>行级增量同步</b>：只传改过的行，网络差也能很快对齐。</span></li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>冲突标红，二选一</b>：两边的版本并排看，不用猜谁覆盖了谁。</span></li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>回收站 7 天</b>：删掉的行在本机留着，后悔了随时捞回来。</span></li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>按行提醒</b>：给某一行定个时间，到点本机弹通知。</span></li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>引用文件与图片</b>：在内容里粘一个链接，显示成胶囊按钮，点一下直接打开预览或跳回文件列表。</span></li>
+        </ul>
+      </div>
+      <div class="f-visual">
+        <div class="panel memo-wrap">
+          <div class="panel-bar"><span class="dots"><i></i><i></i><i></i></span><span class="pb-title">备忘 · 周末出行</span><span class="pb-spacer"></span><span class="chip warn">1 处冲突</span></div>
+          <div class="memo-tabs"><span class="on">本机</span><span>全部</span><span>已删除</span></div>
+          <table class="memo">
+            <thead><tr><th>事项</th><th>内容</th><th>最近修改</th></tr></thead>
+            <tbody>
+              <tr>
+                <td class="name">订民宿</td>
+                <td><span class="capsule"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M14 3v5h5"/><path d="M19 21H5V3h9l5 5z"/></svg>民宿确认单.pdf</span></td>
+                <td><span class="who">Mac · 11:20</span></td>
+              </tr>
+              <tr class="conflict">
+                <td class="name">出发时间</td>
+                <td>08:30（本机）／ 09:00（Mac）</td>
+                <td><span class="who">需要处理</span></td>
+              </tr>
+              <tr>
+                <td class="name">带相机</td>
+                <td><span class="capsule"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 15-4-4-5 5"/></svg>相机收纳图.jpg</span></td>
+                <td><span class="who">iPhone · 昨天</span></td>
+              </tr>
+              <tr>
+                <td class="name">提醒</td>
+                <td>周五 19:00</td>
+                <td><span class="who">我 · 昨天</span></td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="memo-foot">
+            <span>冲突行点一下就能处理</span>
+            <span class="conflict-actions"><span class="a">用本机</span><span class="b">用 Mac</span></span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 文件 -->
+    <div class="feature">
+      <div class="f-text">
+        <span class="eyebrow">文件 · FILES</span>
+        <h3>收到的文件，<br>一眼找到，直接处理</h3>
+        <p>收件箱按文件名就能筛，图片、PDF、压缩包点开即看。处理文档也不用再装一堆转换工具：拆分、转 PDF、解压都在这里顺手做完。</p>
+        <ul class="f-list">
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>按文件名筛选</b>，按时间、类型、接收人排序，常传的还能收藏。</span></li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>PDF 拆分、文档转 A4 PDF、ZIP 解压</b>，按页数或分段规则批量出。</span></li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>长按就能处理</b>：删除、备注、转发到另一台在线设备、系统分享、打印（含手动双面）。</span></li>
+          <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span><b>接收目录自己定</b>：手机和 Mac 都能改存放位置，文件不会凭空消失。</span></li>
+        </ul>
+      </div>
+      <div class="f-visual">
+        <div class="panel">
+          <div class="panel-bar"><span class="dots"><i></i><i></i><i></i></span><span class="pb-title">文件 · 收件箱</span><span class="pb-spacer"></span><span class="chip">23 项</span></div>
+          <div class="file-search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>筛选文件名…</div>
+          <div class="file-row">
+            <span class="file-ico img">JPG</span>
+            <div class="file-meta"><b>周末海边.jpg</b><span>5.6 MB · 来自 iPhone 13</span></div>
+            <div class="file-acts"><i>预览</i><i>转发</i></div>
+          </div>
+          <div class="file-row">
+            <span class="file-ico pdf">PDF</span>
+            <div class="file-meta"><b>合同终稿.pdf</b><span>2.4 MB · 来自 Mac Mini</span></div>
+            <div class="file-acts"><i>拆分</i><i>打印</i></div>
+          </div>
+          <div class="file-row">
+            <span class="file-ico zip">ZIP</span>
+            <div class="file-meta"><b>素材包.zip</b><span>48.1 MB · 来自 Mac Mini</span></div>
+            <div class="file-acts"><i>解压</i></div>
+          </div>
+          <div class="file-row">
+            <span class="file-ico doc">DOC</span>
+            <div class="file-meta"><b>会议纪要.docx</b><span>312 KB · 来自 iPhone 13</span></div>
+            <div class="file-acts"><i>转 PDF</i></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 环境 -->
+    <div class="feature rev">
+      <div class="f-text">
+        <span class="eyebrow">环境 · AMBIENCE</span>
+        <h3>桌面上，<br>住着今天的天色</h3>
+        <p>更像是陪在你身边的一个小家伙：天气要变时提醒你添衣带伞；休息时来点环境音，专注工作时放段音乐。不管是歇着还是忙着，它都在旁边陪着你。</p>
+        
+      </div>
+      <div class="f-visual">
+        <div class="panel">
+          <div class="env-big">
+            <div class="weather-inline"><span>北京 · 晴</span><b>1°</b><span>最高 6° · 最低 -4°</span></div>
+            <div class="temp-big">14:47</div>
+          </div>
+          <div class="env-strip">
+            <div class="env-tile t1"><b>山地湖</b><span>湖水 · 微风</span></div>
+            <div class="env-tile t2"><b>沙漠</b><span>热风 · 沙砾</span></div>
+            <div class="env-tile t3"><b>乡村</b><span>虫鸣 · 风铃</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== 聚会游戏 ===== -->
+<section id="games">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="eyebrow">PARTY · 局域网聚会</span>
+      <h2>面对面，开一局</h2>
+      <p>好友见面，好好玩一局。不用注册，没有广告，也不用提前准备棋牌。网邻里开个房，同一 Wi-Fi 下扫码或输房号就能加入；没网的时候，还能走点对点直连。</p>
+    </div>
+    <div class="games-grid">
+      <div class="game-tile"><span class="g-emoji">🕵️</span><b>谁是卧底</b><span>看词、描述、投票，一台手机传着看词也一样能玩。</span><span class="g-badge">已开放</span></div>
+      <div class="game-tile"><span class="g-emoji">🃏</span><b>斗地主</b><span>三人叫分抢地主，完整牌型与出牌提示。</span><span class="g-badge">已开放</span></div>
+      <div class="game-tile"><span class="g-emoji">🎨</span><b>UNO</b><span>跟色跟数，最后一张记得喊 UNO。</span><span class="g-badge">已开放</span></div>
+      <div class="game-tile"><span class="g-emoji">♠️</span><b>德州扑克</b><span>本地筹码记分，好友围坐一桌。</span><span class="g-badge">已开放</span></div>
+      <div class="game-tile"><span class="g-emoji">⚓</span><b>海战棋</b><span>双人对战，猜坐标、沉舰队。</span><span class="g-badge">已开放</span></div>
+      <div class="game-tile"><span class="g-emoji">✈️</span><b>飞机棋</b><span>四色起飞，撞回停机坪。</span><span class="g-badge">已开放</span></div>
+      <div class="game-tile"><span class="g-emoji">⚫</span><b>五子棋</b><span>五子连珠，落子无悔。</span><span class="g-badge">已开放</span></div>
+      <div class="game-tile"><span class="g-emoji">🀄</span><b>憋七</b><span>接龙出牌，最后手里没牌的人赢。</span><span class="g-badge">已开放</span></div>
+      <div class="game-tile soon"><span class="g-emoji">🎲</span><b>更多玩法</b><span>通过玩法配置按需下发，不用更新 App 就能上新。</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== 多端 ===== -->
+<section id="roadmap">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="eyebrow">PLATFORMS</span>
+      <h2>一台设备是工具，<br>两台才是一套</h2>
+      <p>Mac 和 iPhone 已经可以互相发现、传文件、同步备忘。Windows 与 Android 正在路上。</p>
+    </div>
+    <div class="roadmap">
+      <div class="road-card">
+        <div class="r-top">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 16.5v4"/></svg>
+          <span class="state on">已推出</span>
+        </div>
+        <b>macOS 版</b>
+        <p>菜单栏悬浮球 + 桌面宠物，配套设置面板、备忘表格窗口、截屏录屏与存储路径管理。支持 macOS 13 及以上。</p>
+      </div>
+      <div class="road-card">
+        <div class="r-top">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>
+          <span class="state on">已推出</span>
+        </div>
+        <b>iPhone 版</b>
+        <p>五个栏目随手切换：环境、网邻、文件、备忘、设置。支持 iOS 17 及以上，手机与 Mac 功能对齐。</p>
+      </div>
+      <div class="road-card">
+        <div class="r-top">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="8.5" height="7" rx="1"/><rect x="12.5" y="4" width="8.5" height="7" rx="1"/><rect x="3" y="13" width="8.5" height="7" rx="1"/><rect x="12.5" y="13" width="8.5" height="7" rx="1"/></svg>
+          <span class="state soon">开发中</span>
+        </div>
+        <b>Windows 版</b>
+        <p>局域网发现与文件互传、共享备忘将率先移植，界面按 Windows 习惯重做。</p>
+      </div>
+      <div class="road-card">
+        <div class="r-top">
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2.5" width="12" height="19" rx="3"/><circle cx="12" cy="11" r="2.2"/><path d="M10.5 18.5h3"/></svg>
+          <span class="state soon">开发中</span>
+        </div>
+        <b>Android 版</b>
+        <p>与 iPhone 版保持同一套功能口径，同样免注册、点对点，可与 Mac、iPhone 互通。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== 隐私 ===== -->
+<section id="privacy">
+  <div class="wrap privacy-grid">
+    <div>
+      <span class="eyebrow">PRIVACY</span>
+      <h2>你的文件，<br>只经过你自己的设备</h2>
+      <p class="muted" style="margin:0 0 22px;font-size:15.5px">仔坞没有账号服务器，也没有云端中转。文本、照片、文件只在设备之间点对点传输；备忘只在你自己的设备之间同步。天气需要定位，仅用于取所在城市的数据；拒绝授权也可以在页面里手动选城市。</p>
+      <ul class="f-list">
+        <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span>没有账号、没有广告、没有统计分析 SDK。</span></li>
+        <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span>不读取通讯录，不上传文件和消息内容。</span></li>
+        <li><svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span>跨 App 追踪：从不。没有ATT弹窗，因为根本没有追踪。</span></li>
+      </ul>
+    </div>
+    <div class="privacy-card">
+      <div class="p-row">
+        <svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"><path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg>
+        <div><b>定位</b><span>仅用于获取所在城市的实时天气，传给 Open-Meteo 后就地计算，不保存。</span></div>
+      </div>
+      <div class="p-row">
+        <svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"><path d="M5 12.5a10 10 0 0 1 14 0"/><path d="M8.5 16a5.5 5.5 0 0 1 7 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/></svg>
+        <div><b>本地网络</b><span>只用来发现同一 Wi-Fi 下的设备并建立点对点连接。</span></div>
+      </div>
+      <div class="p-row">
+        <svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
+        <div><b>通知</b><span>只用于你给备忘行设置的到点提醒，可在系统里随时关闭。</span></div>
+      </div>
+      <div class="p-row">
+        <svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+        <div><b>本机数据</b><span>消息、备忘、回收站、配对记录都保存在本机，卸载即删除。</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===== 下载 ===== -->
+<section class="download" id="download">
+  <div class="wrap">
+    <div class="dl-panel">
+      <div class="dl-head">
+        <div>
+          <span class="eyebrow" style="color:#f7c873">DOWNLOAD</span>
+          <h2>现在就把仔坞带回去</h2>
+          <p>macOS 与 iPhone 现已可用；Windows 和 Android 版开发中，进度会在本页更新。</p>
+        </div>
+      </div>
+
+      <div class="dl-grid">
+        <div class="dl-card primary">
+          <div class="dl-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="#122e25" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 16.5v4"/></svg>
+          </div>
+          <div class="dl-txt"><b>仔坞 · macOS</b><span>macOS 13 及以上 · 菜单栏 App</span></div>
+          <a class="dl-btn" id="dl-mac" href="#" title="下载 macOS 版">下载</a>
+        </div>
+
+        <div class="dl-card primary">
+          <div class="dl-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="#122e25" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>
+          </div>
+          <div class="dl-txt"><b>仔坞 · iPhone</b><span>iOS 17 及以上 · App Store</span></div>
+          <a class="dl-btn" id="dl-ios" href="#" title="App Store 页面">App Store</a>
+        </div>
+
+        <div class="dl-card">
+          <div class="dl-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="8.5" height="7" rx="1"/><rect x="12.5" y="4" width="8.5" height="7" rx="1"/><rect x="3" y="13" width="8.5" height="7" rx="1"/><rect x="12.5" y="13" width="8.5" height="7" rx="1"/></svg>
+          </div>
+          <div class="dl-txt"><b>仔坞 · Windows</b><span>开发中 · 将支持局域网友好互传</span></div>
+          <span class="dl-btn off">敬请期待</span>
+        </div>
+
+        <div class="dl-card">
+          <div class="dl-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2.5" width="12" height="19" rx="3"/><circle cx="12" cy="11" r="2.2"/><path d="M10.5 18.5h3"/></svg>
+          </div>
+          <div class="dl-txt"><b>仔坞 · Android</b><span>开发中 · 与 Mac、iPhone 互通</span></div>
+          <span class="dl-btn off">敬请期待</span>
+        </div>
+      </div>
+
+      <p class="dl-note">下载按钮的跳转地址在页面脚本的 <code>LINKS</code> 里配置；未配置时显示「即将开放」。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ===== FAQ ===== -->
+<section id="faq">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="eyebrow">FAQ</span>
+      <h2>常见问题</h2>
+    </div>
+    <div class="faq">
+      <details open>
+        <summary>仔坞需要注册账号吗？数据存在哪里？</summary>
+        <p>不需要。仔坞没有账号体系，也没有云端服务器：配对记录、消息、备忘、回收站都保存在你自己的设备上。设备之间的传输走局域网点对点，不经过开发者。</p>
+      </details>
+      <details>
+        <summary>两台设备连不上怎么办？</summary>
+        <p>先确认两台设备连的是同一个 Wi-Fi，并且都打开了本地网络权限。连接时需要在新设备上输入旧设备显示的 4 位口令；口令可在设置页刷新，旧口令会立刻失效。如果网络里开了 AP 隔离，可以在一方打开「无路由器直连」再试。</p>
+      </details>
+      <details>
+        <summary>删掉的备忘还能找回来吗？</summary>
+        <p>能。删除的行会进入本机回收站，保留 7 天，期间可以随时恢复；超过时间才会被清理。注意回收站是本机的，另一端删除后不会在另一台设备上留档。</p>
+      </details>
+      <details>
+        <summary>Mac 和 iPhone 的备忘怎么同步？</summary>
+        <p>两台设备保持在线时会自动交换行级增量；如果两边同时改了同一行，会标成冲突，由你选择保留哪一边。没有网络时也能离线编辑，等重新连上再对齐。</p>
+      </details>
+      <details>
+        <summary>Windows 和 Android 什么时候出？</summary>
+        <p>正在开发中，会先保证和 Mac、iPhone 之间的局域网发现、互传和备忘同步能互通。可以关注本页，或通过下方联系方式获取内测通知。</p>
+      </details>
+    </div>
+  </div>
+</section>
+</main>
+
+<!-- ===== 页脚 ===== -->
+<footer>
+  <div class="wrap foot-inner">
+    <div class="foot-brand"><img src="assets/icon.png" alt="仔坞图标"><span>仔坞 Docklet</span></div>
+    <div class="foot-links">
+      <a href="#features">功能</a>
+      <a href="#download">下载</a>
+      <a href="#faq">问答</a>
+      <a href="mailto:hello@drizzlee.cn">联系</a>
+    </div>
+    <div class="foot-copy">© <span id="year">2026</span> 仔坞 Docklet · 本项目仍在持续打磨中，页面所载功能以实际版本为准。</div>
+  </div>
+</footer>
+
+<script>
+// ===== 下载链接配置：填上地址即自动启用，留空则显示「即将开放」 =====
+const LINKS = {
+  mac: "",     // 例如 "https://drizzlee.cn/docklet/Docklet-macOS.dmg"
+  ios: "",     // 例如 "https://apps.apple.com/app/idXXXXXXXX"
+  win: "",
+  android: ""
+};
+
+const dlMap = [
+  ["dl-mac", "mac", "下载", "即将开放"],
+  ["dl-ios", "ios", "App Store", "即将上架"]
+];
+
+for (const [id, key, label, offLabel] of dlMap) {
+  const el = document.getElementById(id);
+  if (!el) continue;
+  if (LINKS[key]) {
+    el.href = LINKS[key];
+    el.textContent = label;
+    el.target = "_blank";
+    el.rel = "noopener";
+  } else {
+    el.textContent = offLabel;
+    el.classList.add("off");
+    el.removeAttribute("href");
+    el.style.opacity = ".55";
+    el.style.pointerEvents = "none";
+  }
+}
+
+// 首屏两个按钮跟随下载配置
+if (LINKS.mac) {
+  const hm = document.getElementById("hero-mac");
+  hm.href = LINKS.mac; hm.target = "_blank"; hm.rel = "noopener";
+}
+if (LINKS.ios) {
+  const hi = document.getElementById("hero-ios");
+  hi.href = LINKS.ios; hi.target = "_blank"; hi.rel = "noopener";
+}
+
+document.getElementById("year").textContent = new Date().getFullYear();
+</script>
+</body>
+</html>

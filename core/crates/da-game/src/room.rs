@@ -1584,7 +1584,7 @@ impl Room {
         if self.board.is_some() {
             return;
         }
-        // 憋七/德州：到点替当前这人动一手（能接就接、接不上就过；能过牌就过、不然跟注）。
+        // 接龙/扑克：到点替当前这人动一手（能接就接、接不上就过；能过牌就过、不然跟注）。
         if self.ladder.is_some() || self.poker.is_some() {
             // 已经打完的局不要再自动动作：auto_move 会返回 None，然后被当成"过牌"重试。
             let over = if let Some(g) = &self.ladder {
@@ -1959,7 +1959,7 @@ impl Room {
     }
 
     /// 接龙 / 扑克的结算：按各自引擎算出来的账走，都是零和。
-    /// 憋七=每张剩牌 1 分，赢家（剩得最少的）收池；德州=赢家收底池，其他人付自己投进去的。
+    /// 接龙=每张剩牌 1 分，赢家（剩得最少的）收池；扑克=赢家收底池，其他人付自己投进去的。
     fn apply_round_settlement(&mut self) {
         self.last_deltas.clear();
         if self.credits.len() != self.members.len() {
@@ -2411,11 +2411,11 @@ mod tests {
     }
 
     #[test]
-    fn holdem_settlement_reaches_guests() {
+    fn poker_settlement_reaches_guests() {
         // 客人端全靠 State 帧画结算：结算后必须推一帧带最终 credits + deltas 的视图。
         let mut room = Room::new(cfg(), "141414".into(), "房主", 0);
-        room.set_games(crate::fixtures::v2_games(&["holdem"]));
-        room.select_game("holdem").unwrap();
+        room.set_games(crate::fixtures::v2_games(&["poker"]));
+        room.select_game("poker").unwrap();
         room.set_start_credits(100);
         room.set_room_total(10);
         room.join("客1", 10).unwrap();
@@ -2549,10 +2549,10 @@ mod tests {
     }
 
     #[test]
-    fn holdem_runs_to_showdown_without_losing_credits() {
+    fn poker_runs_to_showdown_without_losing_credits() {
         let mut room = Room::new(cfg(), "343434".into(), "房主", 0);
-        room.set_games(crate::fixtures::v2_games(&["holdem"]));
-        room.select_game("holdem").unwrap();
+        room.set_games(crate::fixtures::v2_games(&["poker"]));
+        room.select_game("poker").unwrap();
         room.set_start_credits(100);
         room.set_room_total(10);
         for i in 1..=2u8 {

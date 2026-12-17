@@ -19,6 +19,13 @@ struct SimplePrintSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var printer: UIPrinter?
+    /// 当前 Wi-Fi 名称，作为打印机记忆的地点标识；拿不到时为 nil。
+    @State private var placeName: String?
+    @State private var printerHint = ""
+    /// 记住的打印机显示名：重建的 UIPrinter 自带 displayName 可能为空。
+    @State private var savedPrinterName = ""
+    /// 记住的打印机现在还能不能连上：nil = 还在探测。
+    @State private var printerReachable: Bool?
     @State private var colorPrint = false
     @State private var rangeText = ""
     @State private var duplex = false
@@ -42,15 +49,31 @@ struct SimplePrintSheet: View {
                 Section {
                     Button {
                         PrintService.pickPrinter(current: printer) { picked in
-                            if let picked { printer = picked }
+                            if let picked {
+                                printer = picked
+                                savedPrinterName = picked.displayName
+                                PrintService.remember(picked, place: placeName)
+                                printerHint = placeName.map { "已记住：Wi-Fi「\($0)」用这台" }
+                                    ?? "已记住这台打印机，下次自动选它"
+                                probe(picked)
+                            }
                         }
                     } label: {
                         HStack {
-                            Text("打印机")
-                                .foregroundStyle(.primary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("打印机")
+                                    .foregroundStyle(.primary)
+                                if !printerHintText.isEmpty {
+                                    Text(printerHintText)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                }
+                            }
                             Spacer()
-                            Text(printer?.displayName ?? "系统默认")
-                                .foregroundStyle(.secondary)
+                            Text(printerTitle)
+                                .foregroundStyle(printerReachable == false ? Color(.tertiaryLabel) : .secondary)
                         }
                     }
                     .disabled(busy)
@@ -134,6 +157,7 @@ struct SimplePrintSheet: View {
                     status = "这个 PDF 没有可打印的页面。"
                 }
                 refreshBatches()
+                Task { await restorePrinter() }
             }
             .onChange(of: rangeText) { _, _ in refreshBatches() }
             .onChange(of: duplex) { _, _ in refreshBatches() }
@@ -144,6 +168,44 @@ struct SimplePrintSheet: View {
             }
         }
         .interactiveDismissDisabled(busy)
+    }
+
+    /// 离线提示优先于普通说明，不依赖回调改字的先后顺序。
+    private var printerHintText: String {
+        if printerReachable == false { return "打印机当前离线，点这里换一台" }
+        return printerHint
+    }
+
+    private var printerTitle: String {
+        if let live = printer?.displayName, !live.isEmpty { return live }
+        if !savedPrinterName.isEmpty { return savedPrinterName }
+        return "系统默认"
+    }
+
+    /// 探测记住的打印机是否在线；离线时把名字灰掉并提示换一台。
+    private func probe(_ target: UIPrinter) {
+        printerReachable = nil
+        PrintService.checkReachable(target, displayName: printerTitle) { ok in
+            printerReachable = ok
+        }
+    }
+
+    /// 进面板时先拿当前 Wi-Fi 名当地点，再按地点恢复上次用的打印机。
+    @MainActor
+    private func restorePrinter() async {
+        let wifi = await PrintService.currentWiFiName()
+        placeName = wifi
+        guard printer == nil else { return }
+        if let restored = PrintService.recalledPrinter(forPlace: wifi) {
+            printer = restored.printer
+            savedPrinterName = restored.name
+            printerHint = wifi.map { "已按 Wi-Fi「\($0)」自动选好" } ?? "已自动选好上次用的打印机"
+            probe(restored.printer)
+        } else if let wifi {
+            printerHint = "Wi-Fi「\(wifi)」还没有用过的打印机"
+        } else {
+            printerHint = "会记住上次用的打印机"
+        }
     }
 
     // MARK: - 批次卡片
@@ -337,6 +399,9 @@ struct SimplePrintSheet: View {
                 guard completed else {
                     errorMessage = "这一批没有发送成功，请检查打印机后重试。"
                     return
+                }
+                if let printer {
+                    PrintService.remember(printer, place: placeName)
                 }
                 completion()
             }

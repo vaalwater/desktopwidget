@@ -168,8 +168,8 @@ struct ChainView: Equatable {
 }
 
 
-/// 德州的一个座位。
-struct HoldemSeat: Identifiable, Equatable {
+/// 环桌玩法（扑克）的一个座位。
+struct PokerSeat: Identifiable, Equatable {
     var seat: Int
     var stack: Int
     var bet: Int
@@ -178,14 +178,14 @@ struct HoldemSeat: Identifiable, Equatable {
     var id: Int { seat }
 }
 
-struct HoldemOver: Equatable {
+struct PokerOver: Equatable {
     var winners: [Int]
     var hand: String
     var pot: Int
     var won: Int
 }
 
-struct HoldemView: Equatable {
+struct PokerView: Equatable {
     var seat: Int
     var turn: Int
     var myTurn: Bool
@@ -195,8 +195,8 @@ struct HoldemView: Equatable {
     var minRaise: Int
     var hand: [ChainCard]
     var community: [ChainCard]
-    var seats: [HoldemSeat]
-    var over: HoldemOver?
+    var seats: [PokerSeat]
+    var over: PokerOver?
     var credits: [Int]
 }
 
@@ -458,7 +458,7 @@ struct GameInfo: Equatable, Identifiable {
     var oneLine: String = ""
     var steps: [String] = []
     var tips: [String] = []
-    /// 牌型大小说明（德扑这类需要单独讲牌型的玩法）。
+    /// 牌型大小说明（扑克这类需要单独讲牌型的玩法）。
     var ranks: [String] = []
 
     init?(json: [String: Any]) {
@@ -532,7 +532,7 @@ final class GameStore: ObservableObject {
     /// 棋盘类玩法的桌面（海战棋等）。
     @Published private(set) var board: BoardView?
     @Published private(set) var chain: ChainView?
-    @Published private(set) var holdem: HoldemView?
+    @Published private(set) var poker: PokerView?
     @Published private(set) var view: GameView?
     @Published private(set) var outcome: GameOutcome?
     /// 现在挂着的人（座位号）：空 = 没有暂停。
@@ -984,7 +984,7 @@ final class GameStore: ObservableObject {
         ddz = nil
         board = nil
         chain = nil
-        holdem = nil
+        poker = nil
         outcome = nil
         playing = false
         connected = false
@@ -1169,7 +1169,7 @@ final class GameStore: ObservableObject {
         // 客人这边内核直接把「视图」当一帧发回来，外面没有 view 字段；房主那边是
         // 整份房间快照、视图在 snapshot["view"] 里。先分流，别拿房主的形状去套客人。
         if !isHost, snapshot["view"] == nil, snapshot["role"] as? String == "player" {
-            // 牌桌帧和"带座位表的大厅帧"都可能有 seats：德州的视图里本来就有一排座位筹码。
+            // 牌桌帧和"带座位表的大厅帧"都可能有 seats：扑克环桌视图里本来就有一排座位筹码。
             // 所以先看它有没有视图特征（kind / self / others / chains），有的一律按牌桌处理。
             let looksLikeTable = snapshot["kind"] != nil
                 || snapshot["self"] != nil
@@ -1188,7 +1188,7 @@ final class GameStore: ObservableObject {
                     shed = nil
                     ddz = nil
                     chain = nil
-                    holdem = nil
+                    poker = nil
                     view = nil
                 }
                 if phase == "lobby" {
@@ -1198,7 +1198,7 @@ final class GameStore: ObservableObject {
                     shed = nil
                     ddz = nil
                     chain = nil
-                    holdem = nil
+                    poker = nil
                     view = nil
                 }
             } else if looksLikeTable {
@@ -1339,7 +1339,7 @@ final class GameStore: ObservableObject {
         // 新房主换了玩法、这台还没更新时，套错解析器看起来就像"在玩我是卧底"。
         if let k = v["kind"] as? String, !Self.tableKinds.contains(k) {
             chain = nil
-            holdem = nil
+            poker = nil
             board = nil
             ddz = nil
             shed = nil
@@ -1359,13 +1359,13 @@ final class GameStore: ObservableObject {
         // 牌桌按视图里的 layout 选渲染器：runs=四门链，ring=环形座位。
         // 老版本配置没有 layout 字段时，退回按 kind 认。
         let layout = (v["layout"] as? String) ?? ((v["kind"] as? String) == "chain" ? "runs"
-            : ((v["kind"] as? String) == "holdem" ? "ring" : ""))
+            : ((v["kind"] as? String) == "poker" ? "ring" : ""))
         if layout == "runs" {
             applyChain(v, seat: seat)
             return
         }
         if layout == "ring" {
-            applyHoldem(v, seat: seat)
+            applyPoker(v, seat: seat)
             return
         }
         // 棋盘引擎的视图自带 grids/layers，形状和牌桌都不是一回事，先按 kind 摘出去。
@@ -1596,7 +1596,7 @@ final class GameStore: ObservableObject {
     }
 
 
-    private func applyHoldem(_ v: [String: Any], seat: Int) {
+    private func applyPoker(_ v: [String: Any], seat: Int) {
         func card(_ d: [String: Any]) -> ChainCard? {
             guard let id = d["id"] as? String else { return nil }
             return ChainCard(
@@ -1609,8 +1609,8 @@ final class GameStore: ObservableObject {
         }
         let hand = (v["hand"] as? [[String: Any]] ?? []).compactMap(card)
         let community = (v["community"] as? [[String: Any]] ?? []).compactMap(card)
-        let seats: [HoldemSeat] = (v["seats"] as? [[String: Any]] ?? []).map { row in
-            HoldemSeat(
+        let seats: [PokerSeat] = (v["seats"] as? [[String: Any]] ?? []).map { row in
+            PokerSeat(
                 seat: row["seat"] as? Int ?? 0,
                 stack: row["stack"] as? Int ?? 0,
                 bet: row["bet"] as? Int ?? 0,
@@ -1618,16 +1618,16 @@ final class GameStore: ObservableObject {
                 count: row["count"] as? Int ?? 0
             )
         }
-        var over: HoldemOver?
+        var over: PokerOver?
         if let o = v["over"] as? [String: Any] {
-            over = HoldemOver(
+            over = PokerOver(
                 winners: o["winners"] as? [Int] ?? [],
                 hand: o["hand"] as? String ?? "",
                 pot: o["pot"] as? Int ?? 0,
                 won: o["won"] as? Int ?? 0
             )
         }
-        holdem = HoldemView(
+        poker = PokerView(
             seat: seat,
             turn: v["turn"] as? Int ?? 0,
             myTurn: v["my_turn"] as? Bool ?? false,
@@ -1681,8 +1681,8 @@ final class GameStore: ObservableObject {
     func chainDraw() { send(["act": "draw"]) }
     func chainPass() { send(["act": "pass"]) }
 
-    /// 德州：弃牌、过牌、跟注、加注（加注传"加到多少"）。
-    func holdem(_ act: String, amount: Int = 0) {
+    /// 扑克：弃牌、过牌、跟注、加注（加注传"加到多少"）。
+    func pokerAct(_ act: String, amount: Int = 0) {
         var d: [String: Any] = ["act": act]
         if act == "raise" { d["amount"] = amount }
         send(d)

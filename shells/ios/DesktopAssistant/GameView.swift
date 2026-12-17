@@ -688,8 +688,8 @@ struct GameRoomView: View {
             entry
         } else if let c = game.chain {
             chainTable(c)
-        } else if let h = game.holdem {
-            holdemTable(h)
+        } else if let h = game.poker {
+            pokerTable(h)
         } else if let b = game.board {
             boardTable(b)
         } else if let d = game.ddz {
@@ -1711,9 +1711,9 @@ struct GameRoomView: View {
     @State private var ddzFlash: Set<Int> = []
     @State private var ddzBalanceNew = false
     @State private var ddzHintMiss = false
-    @State private var holdemFlying = false
-    @State private var holdemFlash: Set<Int> = []
-    @State private var holdemBalanceNew = false
+    @State private var pokerFlying = false
+    @State private var pokerFlash: Set<Int> = []
+    @State private var pokerBalanceNew = false
     @State private var wildPick: ShedCard?
 
     private func unoColor(_ name: String) -> Color {
@@ -3625,10 +3625,10 @@ struct GameRoomView: View {
         .transition(.opacity)
     }
 
-    // MARK: 德州
+    // MARK: 扑克（环桌）
 
 
-    private func holdemTable(_ h: HoldemView) -> some View {
+    private func pokerTable(_ h: PokerView) -> some View {
         let names = Dictionary(uniqueKeysWithValues: game.seats.map { ($0.seat, $0) })
         let deltas = game.lastDeltas
         let moves = creditTransfers(deltas)
@@ -3637,7 +3637,7 @@ struct GameRoomView: View {
             let mine = row.seat == h.seat
             // 结算时先按老余额显示，飞完再跳到新值。
             let fresh = h.credits.indices.contains(row.seat) ? h.credits[row.seat] : nil
-            let shown = holdemBalanceNew ? fresh : fresh.map { $0 - (deltas[row.seat] ?? 0) }
+            let shown = pokerBalanceNew ? fresh : fresh.map { $0 - (deltas[row.seat] ?? 0) }
             return SeatDot(
                 seat: row.seat,
                 name: info?.name ?? (mine ? "我" : "座位\(row.seat)"),
@@ -3654,65 +3654,65 @@ struct GameRoomView: View {
             // 横屏：牌桌铺开、手牌大一档，操作按钮竖在右侧。
             let wide = geo.size.width > geo.size.height
             VStack(spacing: wide ? 4 : 8) {
-                holdemTopBar(h, wide: wide, names: names) { toggleLandscape(!wide) }
-                if h.over != nil { holdemBanner(h, names: names) }
+                pokerTopBar(h, wide: wide, names: names) { toggleLandscape(!wide) }
+                if h.over != nil { pokerBanner(h, names: names) }
                 SeatRing(
                     seats: dots,
                     mySeat: h.seat,
                     speaking: h.over == nil ? h.turn : nil,
-                    transfers: holdemFlying ? moves : [],
-                    flashSeats: holdemFlash
+                    transfers: pokerFlying ? moves : [],
+                    flashSeats: pokerFlash
                 ) {
-                    holdemCenter(h, wide: wide)
+                    pokerCenter(h, wide: wide)
                 }
                 .frame(maxHeight: .infinity)
                 if h.over != nil {
-                    holdemResult(names: names)
+                    pokerResult(names: names)
                 } else {
-                    holdemHand(h, wide: wide)
+                    pokerHand(h, wide: wide)
                 }
             }
             .padding(.top, 4)
             .padding(.bottom, 6)
         }
-        .task(id: "holdem-\(h.over?.pot ?? -1)-\(h.credits)") {
+        .task(id: "poker-\(h.over?.pot ?? -1)-\(h.credits)") {
             guard h.over != nil else {
-                holdemFlying = false
-                holdemFlash = []
-                holdemBalanceNew = false
+                pokerFlying = false
+                pokerFlash = []
+                pokerBalanceNew = false
                 return
             }
-            holdemBalanceNew = false
-            holdemFlash = []
-            holdemFlying = !moves.isEmpty
-            guard holdemFlying else {
-                holdemBalanceNew = true
+            pokerBalanceNew = false
+            pokerFlash = []
+            pokerFlying = !moves.isEmpty
+            guard pokerFlying else {
+                pokerBalanceNew = true
                 return
             }
             // 输家的分先飞到赢家，落袋后余额跳到新值，最后闪一下。
             try? await Task.sleep(nanoseconds: 820_000_000)
             withAnimation(.easeOut(duration: 0.26)) {
-                holdemBalanceNew = true
-                holdemFlying = false
+                pokerBalanceNew = true
+                pokerFlying = false
             }
             try? await Task.sleep(nanoseconds: 170_000_000)
-            holdemFlash = Set(deltas.filter { $0.value != 0 }.keys)
+            pokerFlash = Set(deltas.filter { $0.value != 0 }.keys)
             try? await Task.sleep(nanoseconds: 620_000_000)
-            withAnimation(.easeOut(duration: 0.3)) { holdemFlash = [] }
+            withAnimation(.easeOut(duration: 0.3)) { pokerFlash = [] }
         }
         .sheet(isPresented: $showRules) { rulesSheet }
         .onDisappear { restorePortrait() }
     }
 
     /// 顶栏：玩法说明、第几条街、底池，右边一个横竖屏切换。
-    private func holdemTopBar(_ h: HoldemView, wide: Bool, names: [Int: GameSeat], rotate: @escaping () -> Void) -> some View {
+    private func pokerTopBar(_ h: PokerView, wide: Bool, names: [Int: GameSeat], rotate: @escaping () -> Void) -> some View {
         let rounds = ["翻牌前", "翻牌", "转牌", "河牌"]
         return HStack(spacing: 8) {
             Button { showRules = true } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "questionmark.circle")
                         .font(.system(size: 14, weight: .semibold))
-                    Text(h.over == nil ? "德州" : "本局结束")
+                    Text(h.over == nil ? (game.game?.name ?? "牌桌") : "本局结束")
                         .font(.system(size: 13, weight: .semibold))
                 }
                 .foregroundStyle(.white.opacity(0.8))
@@ -3751,7 +3751,7 @@ struct GameRoomView: View {
     }
 
     /// 桌面中央：公共牌 + 底池 + 等谁行动。
-    private func holdemCenter(_ h: HoldemView, wide: Bool) -> some View {
+    private func pokerCenter(_ h: PokerView, wide: Bool) -> some View {
         VStack(spacing: wide ? 5 : 7) {
             HStack(spacing: 4) {
                 ForEach(0..<5, id: \.self) { i in
@@ -3765,7 +3765,7 @@ struct GameRoomView: View {
                 }
             }
             if h.over == nil {
-                Text(h.myTurn ? "轮到你" : "等 \(holdemName(h.turn))")
+                Text(h.myTurn ? "轮到你" : "等 \(pokerName(h.turn))")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(h.myTurn ? Color(hex: 0x3DDC97) : .white.opacity(0.45))
                 if h.toCall > 0 {
@@ -3777,15 +3777,15 @@ struct GameRoomView: View {
         }
     }
 
-    private func holdemName(_ seat: Int) -> String {
+    private func pokerName(_ seat: Int) -> String {
         if seat == game.mySeat { return "我" }
         return game.seats.first(where: { $0.seat == seat })?.name ?? "座位\(seat)"
     }
 
     /// 结算横幅：谁赢、什么牌、赢多少，外加每家这一局的增减。
-    private func holdemBanner(_ h: HoldemView, names: [Int: GameSeat]) -> some View {
+    private func pokerBanner(_ h: PokerView, names: [Int: GameSeat]) -> some View {
         let o = h.over
-        let winNames = (o?.winners ?? []).map { names[$0]?.name ?? holdemName($0) }.joined(separator: "、")
+        let winNames = (o?.winners ?? []).map { names[$0]?.name ?? pokerName($0) }.joined(separator: "、")
         return VStack(spacing: 3) {
             HStack(spacing: 8) {
                 Text(winNames.isEmpty ? "本局结束" : "\(winNames) 赢")
@@ -3804,7 +3804,7 @@ struct GameRoomView: View {
             }
             if !game.lastDeltas.isEmpty {
                 Text(game.lastDeltas.filter { $0.value != 0 }.sorted { $0.key < $1.key }
-                    .map { "\(holdemName($0.key)) \($0.value > 0 ? "+" : "") \($0.value)" }
+                    .map { "\(pokerName($0.key)) \($0.value > 0 ? "+" : "") \($0.value)" }
                     .joined(separator: " · "))
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .monospacedDigit()
@@ -3825,7 +3825,7 @@ struct GameRoomView: View {
         .padding(.horizontal, 6)
     }
 
-    private func holdemResult(names: [Int: GameSeat]) -> some View {
+    private func pokerResult(names: [Int: GameSeat]) -> some View {
         VStack(spacing: 6) {
             if game.roomTotal > 0 {
                 Text(seatBalances)
@@ -3846,7 +3846,7 @@ struct GameRoomView: View {
     }
 
     /// 自己的底牌 + 操作按钮（跟注/过牌/加注/弃牌）。
-    private func holdemHand(_ h: HoldemView, wide: Bool) -> some View {
+    private func pokerHand(_ h: PokerView, wide: Bool) -> some View {
         let cards = HStack(spacing: 8) {
             ForEach(h.hand) { card in chainCardFace(card, big: wide) }
             if h.hand.isEmpty {
@@ -3859,28 +3859,28 @@ struct GameRoomView: View {
             if h.myTurn {
                 if wide {
                     VStack(spacing: 4) {
-                        holdemButton("弃牌", tint: 0x8C3A3A) { game.holdem("fold") }
+                        pokerButton("弃牌", tint: 0x8C3A3A) { game.pokerAct("fold") }
                         if h.toCall > 0 {
-                            holdemButton("跟注 \(h.toCall)", tint: 0x2F6F4F) { game.holdem("call") }
+                            pokerButton("跟注 \(h.toCall)", tint: 0x2F6F4F) { game.pokerAct("call") }
                         } else {
-                            holdemButton("过牌", tint: 0x2F4F6F) { game.holdem("check") }
+                            pokerButton("过牌", tint: 0x2F4F6F) { game.pokerAct("check") }
                         }
-                        holdemButton("加注 \(h.minRaise)", tint: 0x6F5A2F) { game.holdem("raise", amount: h.minRaise) }
+                        pokerButton("加注 \(h.minRaise)", tint: 0x6F5A2F) { game.pokerAct("raise", amount: h.minRaise) }
                     }
                     .frame(width: 104)
                 } else {
                     HStack(spacing: 8) {
-                        holdemButton("弃牌", tint: 0x8C3A3A) { game.holdem("fold") }
+                        pokerButton("弃牌", tint: 0x8C3A3A) { game.pokerAct("fold") }
                         if h.toCall > 0 {
-                            holdemButton("跟注 \(h.toCall)", tint: 0x2F6F4F) { game.holdem("call") }
+                            pokerButton("跟注 \(h.toCall)", tint: 0x2F6F4F) { game.pokerAct("call") }
                         } else {
-                            holdemButton("过牌", tint: 0x2F4F6F) { game.holdem("check") }
+                            pokerButton("过牌", tint: 0x2F4F6F) { game.pokerAct("check") }
                         }
-                        holdemButton("加注 \(h.minRaise)", tint: 0x6F5A2F) { game.holdem("raise", amount: h.minRaise) }
+                        pokerButton("加注 \(h.minRaise)", tint: 0x6F5A2F) { game.pokerAct("raise", amount: h.minRaise) }
                     }
                 }
             } else {
-                Text("等 \(holdemName(h.turn)) 行动…")
+                Text("等 \(pokerName(h.turn)) 行动…")
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.5))
                     .frame(maxWidth: .infinity)
@@ -3897,7 +3897,7 @@ struct GameRoomView: View {
         .padding(.horizontal, 6)
     }
 
-    private func holdemButton(_ title: String, tint: UInt32, action: @escaping () -> Void) -> some View {
+    private func pokerButton(_ title: String, tint: UInt32, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))

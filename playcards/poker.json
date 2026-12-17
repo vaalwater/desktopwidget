@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "id": "holdem",
+  "id": "poker",
   "name": "德州扑克",
   "show": true,
   "subtitle": "2–6 人 · 底牌 · 公共牌",
@@ -30,7 +30,7 @@
       "比大小规则：先比牌型等级，同级再逐张比点数；点数 2 最小、A 最大。完全一样就是平摊底池。"
     ]
   },
-  "version": "3.0.0",
+  "version": "3.0.1",
   "engine": {
     "min": "2.0.0"
   },
@@ -39,7 +39,7 @@
     "max": 6,
     "default": 4
   },
-  "holdem": {
+  "poker": {
     "small_blind": 5,
     "big_blind": 10,
     "stack": 200
@@ -49,7 +49,7 @@
     "layout": "ring"
   },
   "meta": {
-    "family": "holdem"
+    "family": "poker"
   },
   "cards": {
     "shape": "single",

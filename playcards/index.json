@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "rev": 21,
+  "rev": 23,
   "items": [
     {
       "id": "undercover",
@@ -18,7 +18,7 @@
       "url": "doudizhu.json",
       "min_abi": 20,
       "revoked": false,
-      "show": true
+      "show": false
     },
     {
       "id": "uno",
@@ -27,16 +27,16 @@
       "url": "uno.json",
       "min_abi": 20,
       "revoked": false,
-      "show": true
+      "show": false
     },
     {
-      "id": "holdem",
+      "id": "poker",
       "name": "德州扑克",
-      "sha256": "ddcdefd775d3d0a71054e0553eaf08abad344e3dae10ff894100749fd87ac0f6",
-      "url": "holdem.json",
+      "sha256": "88fccda901ec4d48ec0739388e07e3637e328d4a830aad7c5fcd61fb2d598340",
+      "url": "poker.json",
       "min_abi": 22,
       "revoked": false,
-      "show": true
+      "show": false
     },
     {
       "id": "battleship",
@@ -45,7 +45,7 @@
       "url": "battleship.json",
       "min_abi": 21,
       "revoked": false,
-      "show": true
+      "show": false
     },
     {
       "id": "airplane",
@@ -54,7 +54,7 @@
       "url": "airplane.json",
       "min_abi": 21,
       "revoked": false,
-      "show": true
+      "show": false
     },
     {
       "id": "gomoku",
@@ -63,7 +63,7 @@
       "url": "gomoku.json",
       "min_abi": 21,
       "revoked": false,
-      "show": true
+      "show": false
     },
     {
       "id": "bieqi",
@@ -72,7 +72,7 @@
       "url": "bieqi.json",
       "min_abi": 22,
       "revoked": false,
-      "show": true
+      "show": false
     }
   ]
 }
