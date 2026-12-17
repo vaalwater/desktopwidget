@@ -1094,11 +1094,11 @@ mod tests {
                     kinds.push(k.to_string());
                 }
             }
-            if kinds.contains(&"chain".to_string()) {
+            if kinds.contains(&"ladder".to_string()) {
                 break;
             }
         }
-        assert!(kinds.iter().any(|k| k == "chain"), "客人收到的 kind：{kinds:?}");
+        assert!(kinds.iter().any(|k| k == "ladder"), "客人收到的 kind：{kinds:?}");
         assert!(!kinds.iter().any(|k| k == "deduction"), "不该退回卧底：{kinds:?}");
 
         da_game_client_free(client);
@@ -1176,11 +1176,11 @@ mod tests {
                     kinds.push(k.to_string());
                 }
             }
-            if kinds.contains(&"holdem".to_string()) {
+            if kinds.contains(&"poker".to_string()) {
                 break;
             }
         }
-        assert!(kinds.iter().any(|k| k == "holdem"), "客人收到的 kind：{kinds:?}");
+        assert!(kinds.iter().any(|k| k == "poker"), "客人收到的 kind：{kinds:?}");
         assert!(!kinds.iter().any(|k| k == "deduction"), "不该退回卧底：{kinds:?}");
 
         da_game_client_free(client);

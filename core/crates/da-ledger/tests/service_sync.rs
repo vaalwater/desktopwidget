@@ -605,6 +605,52 @@ fn revoked_share_stays_revoked() {
     rig.drop_dirs();
 }
 
+/// 重放 / 重发 Invite 也不能解开已撤销的共享：重新授权只能由本机用户点出来。
+#[test]
+fn replayed_invite_does_not_revive_revoked_share() {
+    let rig = Rig::new();
+    let now = 1_796_500_000;
+    let ledger = rig.a.create("私账", now).unwrap();
+    let invite = rig.a.share(&ledger.id, rig.b.device(), now).unwrap();
+    rig.pump(invite, now);
+    assert!(rig.b.load(&ledger.id).unwrap().is_shared_with("dev-a"));
+
+    // A 解绑，B 收到并留墓碑。
+    let msgs = rig.a.unshare(&ledger.id, "dev-b", now + 10).unwrap();
+    rig.pump(msgs, now + 10);
+    assert!(!rig.b.load(&ledger.id).unwrap().is_shared_with("dev-a"));
+
+    // 把当初那条邀请原样重放一遍：B 必须丢掉，不能把关系接回来。
+    let replay = vec![Msg::Invite {
+        v: proto::PROTO_VERSION,
+        ledger_id: ledger.id.clone(),
+        title: ledger.title.clone(),
+        device: rig.a.device().clone(),
+        at: now + 20,
+    }];
+    let replies = rig
+        .b
+        .on_payload(rig.a.device(), &encode(&replay[0]), now + 20)
+        .unwrap();
+    assert!(replies.is_empty(), "撤销后收到邀请不该回任何帧");
+    assert!(!rig.b.load(&ledger.id).unwrap().is_shared_with("dev-a"));
+
+    // 同理，重放 Accept 也不行。
+    let accept = Msg::Accept {
+        v: proto::PROTO_VERSION,
+        ledger_id: ledger.id.clone(),
+        device: rig.a.device().clone(),
+        at: now + 30,
+    };
+    let replies = rig
+        .b
+        .on_payload(rig.a.device(), &encode(&accept), now + 30)
+        .unwrap();
+    assert!(replies.is_empty(), "撤销后收到确认不该回快照");
+    assert!(!rig.b.load(&ledger.id).unwrap().is_shared_with("dev-a"));
+    rig.drop_dirs();
+}
+
 /// 两边都能打招呼之后，必须仍然「对齐了就闭嘴」：不能回到每 8 秒刷三条的老毛病。
 #[test]
 fn both_sides_may_greet_but_stay_quiet_after_sync() {

@@ -2023,6 +2023,10 @@ struct GameRoomView: View {
         case "straight": return "顺子"
         case "pairs_run": return "连对"
         case "plane": return "飞机"
+        case "plane_single": return "飞机带单"
+        case "plane_pair": return "飞机带对"
+        case "four_two": return "四带二"
+        case "four_two_pairs": return "四带两对"
         case "bomb": return "炸弹"
         case "rocket": return "王炸"
         default: return key
@@ -3192,6 +3196,11 @@ struct GameRoomView: View {
             .padding(.top, 6)
             .padding(.bottom, 8)
         }
+        .overlay {
+            if let o = c.over {
+                chainSettlement(o, c, names: names)
+            }
+        }
         .sheet(isPresented: $showRules) { rulesSheet }
         .onChange(of: c.chains.map { "\($0.suit)-\($0.done)" }) { _, _ in
             for slot in c.chains where slot.done {
@@ -3291,8 +3300,8 @@ struct GameRoomView: View {
 
     @ViewBuilder
     private func chainBottom(_ c: ChainView, names: [Int: GameSeat], wide: Bool) -> some View {
-        if let o = c.over {
-            chainResult(o, c, names: names)
+        if c.over != nil {
+            Color.clear.frame(height: wide ? 8 : 40)
         } else {
             VStack(spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -3338,7 +3347,7 @@ struct GameRoomView: View {
             title = "摸一张（牌堆还剩 \(c.pile)）"
             enabled = true
         } else {
-            title = "憋一手（过牌）"
+            title = c.blockedCost > 0 ? "憋一手（-\(c.blockedCost) 分）" : "憋一手（过牌）"
             enabled = true
         }
         return Button {
@@ -3365,7 +3374,7 @@ struct GameRoomView: View {
         return VStack(spacing: 3) {
             Image(systemName: draw ? "square.and.arrow.down" : "hand.raised")
                 .font(.system(size: big ? 20 : 15, weight: .semibold))
-            Text(draw ? "摸一张" : "憋一手")
+            Text(draw ? "摸一张" : (c.blockedCost > 0 ? "憋一手 \(c.blockedCost)分" : "憋一手"))
                 .font(.system(size: big ? 11 : 9, weight: .semibold))
             if draw {
                 Text("剩 \(c.pile)")
@@ -3528,37 +3537,96 @@ struct GameRoomView: View {
         .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func chainResult(_ o: ChainOver, _ c: ChainView, names: [Int: GameSeat]) -> some View {
+    /// 收局后的结算卡：谁剩几张、憋了几手、这局进出多少、最后还剩多少，房主能直接再开一局。
+    private func chainSettlement(_ o: ChainOver, _ c: ChainView, names: [Int: GameSeat]) -> some View {
         let deltas = game.lastDeltas
-        return VStack(spacing: 8) {
-            Text(o.winners.map { names[$0]?.name ?? "座位\($0)" }.joined(separator: "、") + " 剩得最少，收走这一池")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white)
-            ForEach(Array(o.remaining.enumerated()), id: \.offset) { seat, left in
-                HStack {
-                    Text(names[seat]?.name ?? "座位\(seat)")
+        let seatCount = o.remaining.count
+        let rows = (0..<seatCount).map { seat -> (Int, Int, Int, Int?, Int?) in
+            let stuck = c.blockedAll.indices.contains(seat) ? c.blockedAll[seat] : 0
+            let delta = deltas[seat]
+            let credit = c.credits.indices.contains(seat) ? c.credits[seat] : nil
+            return (seat, o.remaining[seat], stuck, delta, credit)
+        }.sorted { ($0.3 ?? 0) > ($1.3 ?? 0) }
+        let winNames = o.winners.map { names[$0]?.name ?? "座位\($0)" }.joined(separator: "、")
+        return ZStack {
+            Color.black.opacity(0.55).ignoresSafeArea()
+            VStack(spacing: 10) {
+                VStack(spacing: 3) {
+                    Text("本局结束")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(Color(hex: 0xE8B34B))
+                    Text(winNames.isEmpty ? "这局没人走通" : "\(winNames) 剩得最少，收走这一池")
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.75))
-                    Spacer()
-                    Text("剩 \(left) 张")
-                        .font(.system(size: 12, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.6))
-                    if let d = deltas[seat], d != 0 {
-                        Text(d > 0 ? "+\(d)" : "\(d)")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .foregroundStyle(d > 0 ? Color(hex: 0x58D68D) : Color(hex: 0xFF6B6B))
-                            .frame(width: 44, alignment: .trailing)
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+                VStack(spacing: 5) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        let (seat, left, stuck, delta, credit) = row
+                        HStack(spacing: 8) {
+                            Text(names[seat]?.name ?? "座位\(seat)")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 76, alignment: .leading)
+                            Text("剩 \(left) 张")
+                                .font(.system(size: 12, design: .rounded))
+                                .foregroundStyle(.white.opacity(0.65))
+                            if stuck > 0 {
+                                Text("憋 \(stuck) 手")
+                                    .font(.system(size: 11, design: .rounded))
+                                    .foregroundStyle(Color(hex: 0xFFB86B))
+                            }
+                            Spacer()
+                            if let d = delta, d != 0 {
+                                Text(d > 0 ? "+\(d)" : "\(d)")
+                                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(d > 0 ? Color(hex: 0x58D68D) : Color(hex: 0xFF6B6B))
+                            } else if game.roomTotal > 0 {
+                                Text("±0")
+                                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white.opacity(0.45))
+                            }
+                            if let credit, game.roomTotal > 0 {
+                                Text("余 \(credit)")
+                                    .font(.system(size: 11, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.white.opacity(0.5))
+                                    .frame(width: 58, alignment: .trailing)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
-                .padding(.horizontal, 6)
+                if game.roomTotal > 0 && deltas.isEmpty {
+                    Text("这局没有产生分数变化")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.45))
+                }
+                if game.isHost {
+                    primaryButton(title: "再来一局", enabled: true) { game.restart() }
+                        .padding(.top, 2)
+                } else {
+                    Text("等房主再开一局")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.5))
+                }
             }
+            .padding(16)
+            .frame(maxWidth: 360)
+            .background(Color(hex: 0x1B2430), in: RoundedRectangle(cornerRadius: 18))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+            )
+            .padding(.horizontal, 18)
         }
+        .transition(.opacity)
     }
 
     // MARK: 德州
+
 
     private func holdemTable(_ h: HoldemView) -> some View {
         let names = Dictionary(uniqueKeysWithValues: game.seats.map { ($0.seat, $0) })
@@ -4102,6 +4170,10 @@ enum DdzRules {
         case "straight": return "顺子"
         case "pairs_run": return "连对"
         case "plane": return "飞机"
+        case "plane_single": return "飞机带单"
+        case "plane_pair": return "飞机带对"
+        case "four_two": return "四带二"
+        case "four_two_pairs": return "四带两对"
         case "bomb": return "炸弹"
         case "rocket": return "王炸"
         default: return key

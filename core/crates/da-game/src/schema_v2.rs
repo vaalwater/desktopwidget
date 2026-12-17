@@ -90,92 +90,6 @@ pub struct V2Config {
     pub extra: BTreeMap<String, Value>,
 }
 
-/// 憋七这类"链接龙"的参数，配置里写成 `"chain": {...}`。
-#[derive(Debug, Clone)]
-pub struct ChainSpec {
-    pub suits: Vec<String>,
-    pub start: i64,
-    pub points: i64,
-    /// 每人发几张。整副发完的话每张牌最后都能出去，憋七就没得算了。
-    pub hand: i64,
-    /// 结算公式，写在配置的 `chain.settle` 里，见 `CHAIN_SETTLES`。
-    pub settle: String,
-}
-
-/// 憋七支持的结算公式：都是"输家按手里剩牌付，赢家收池"。
-pub const CHAIN_SETTLES: [&str; 4] = [
-    "per_card",               // 剩牌数 × 每张分
-    "per_card_plus_stake",    // 剩牌数 × 每张分 + 每局底分
-    "per_card_times_stake",   // 剩牌数 × 每张分 × 每局底分
-    "stake",                  // 每个输家只付一份每局底分
-];
-
-/// 德州这类"底牌 + 公共牌比大小"的参数，配置里写成 `"holdem": {...}`。
-#[derive(Debug, Clone, Copy)]
-pub struct HoldemSpec {
-    pub small_blind: i64,
-    pub big_blind: i64,
-    pub stack: i64,
-}
-
-impl V2Config {
-    pub fn chain_spec(&self) -> ChainSpec {
-        let v = self.extra.get("chain");
-        let suits = v
-            .and_then(|c| c.get("suits"))
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|a| !a.is_empty())
-            .unwrap_or_else(|| {
-                vec![
-                    "spade".into(),
-                    "heart".into(),
-                    "club".into(),
-                    "diamond".into(),
-                ]
-            });
-        ChainSpec {
-            suits,
-            start: v
-                .and_then(|c| c.get("start"))
-                .and_then(Value::as_i64)
-                .unwrap_or(7),
-            points: v
-                .and_then(|c| c.get("points"))
-                .and_then(Value::as_i64)
-                .unwrap_or(1),
-            hand: v
-                .and_then(|c| c.get("hand"))
-                .and_then(Value::as_i64)
-                .unwrap_or(5)
-                .max(1),
-            settle: v
-                .and_then(|c| c.get("settle"))
-                .and_then(Value::as_str)
-                .unwrap_or("per_card_plus_stake")
-                .to_string(),
-        }
-    }
-
-    pub fn holdem_spec(&self) -> HoldemSpec {
-        let v = self.extra.get("holdem");
-        let num = |k: &str, d: i64| {
-            v.and_then(|c| c.get(k))
-                .and_then(Value::as_i64)
-                .unwrap_or(d)
-        };
-        HoldemSpec {
-            small_blind: num("small_blind", 5),
-            big_blind: num("big_blind", 10),
-            stack: num("stack", 200),
-        }
-    }
-}
-
 /// 玩法说明。配置下发的玩法必须自带这一块，否则界面上只有个名字，没人知道怎么玩。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Intro {
@@ -503,7 +417,14 @@ pub const PRED_OPS: &[&str] = &[
     "first_of_trick",
     "zone_empty",
 ];
-pub const MATCH_OPS: &[&str] = &["same", "run", "exact", "with_kicker", "hand_class"];
+pub const MATCH_OPS: &[&str] = &[
+    "same",
+    "run",
+    "run_wings",
+    "exact",
+    "with_kicker",
+    "hand_class",
+];
 pub const FOLLOW: &[&str] = &[
     "same_pattern_key_higher",
     "match_color_or_value",
@@ -579,20 +500,145 @@ impl V2Config {
 
             // 链接龙 / 德州这两类自己发牌自己算账，卡牌那几段（牌堆、手牌、阶段、牌型）
             // 都不适用，别再拿它们拦。
-            if let Some(chain) = self.extra.get("chain") {
-                // 结算公式必须是内核认识的那几种，写错别等开局才发现。
-                let settle = chain
+            if let Some(ladder) = self.extra.get("ladder") {
+                // 接龙类：结算公式要是内核认识的那几个，起始点数得在牌里。
+                let settle = ladder
                     .get("settle")
                     .and_then(Value::as_str)
                     .unwrap_or("per_card_plus_stake");
-                if !CHAIN_SETTLES.contains(&settle) {
+                if !crate::ladder::LADDER_SETTLES.contains(&settle) {
                     push(
-                        "$.chain.settle",
-                        format!("未知结算公式 `{settle}`，可用：{}", CHAIN_SETTLES.join(" / ")),
+                        "$.ladder.settle",
+                        format!(
+                            "未知结算公式 `{settle}`，可用：{}",
+                            crate::ladder::LADDER_SETTLES.join(" / ")
+                        ),
                     );
                 }
+                let ranks = ladder.get("ranks").and_then(Value::as_i64).unwrap_or(13);
+                let start = ladder.get("start").and_then(Value::as_i64).unwrap_or(7);
+                if start < 1 || start > ranks {
+                    push(
+                        "$.ladder.start",
+                        format!("起始点数要在 1..={ranks} 之间，收到 {start}"),
+                    );
+                }
+                if let Some(seed) = ladder.get("seed") {
+                    let srank = seed.get("rank").and_then(Value::as_i64).unwrap_or(0);
+                    if srank < 1 || srank > ranks {
+                        push(
+                            "$.ladder.seed.rank",
+                            format!("要保证发给先手的那张牌不在牌里：点数 {srank}"),
+                        );
+                    }
+                }
+                let suits = ladder
+                    .get("suits")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                if suits == 0 {
+                    push("$.ladder.suits", "至少要有一门花色".to_string());
+                }
+                // points 可写成数字（每张剩牌几分）或对象（per_card + 憋牌罚款 blocked）。
+                if let Some(p) = ladder.get("points") {
+                    if let Some(o) = p.as_object() {
+                        for k in ["per_card", "blocked"] {
+                            if let Some(v) = o.get(k) {
+                                if !v.is_i64() {
+                                    push("$.ladder.points", format!("{k} 要写整数"));
+                                }
+                            }
+                        }
+                    } else if !p.is_i64() {
+                        push("$.ladder.points", "要写整数或 {per_card, blocked}".to_string());
+                    }
+                }
             }
-            if self.extra.get("chain").is_some() || self.extra.get("holdem").is_some() {
+            if let Some(poker) = self.extra.get("poker") {
+                // 扑克类：引擎只认九种牌力原语，盲注、牌数、牌型表写错要在这里就报出来，
+                // 不然运行时会被 clamp/默认值悄悄改掉，等于换了套规则还看不出来。
+                let num = |k: &str| poker.get(k).and_then(Value::as_i64);
+                let hole = num("hole").unwrap_or(2);
+                if !(1..=5).contains(&hole) {
+                    push("$.poker.hole", format!("每人底牌要在 1..=5 之间，收到 {hole}"));
+                }
+                let sb = num("small_blind").unwrap_or(5);
+                let bb = num("big_blind").unwrap_or(10);
+                if sb < 1 {
+                    push("$.poker.small_blind", "小盲注至少 1".to_string());
+                }
+                if bb < sb {
+                    push(
+                        "$.poker.big_blind",
+                        format!("大盲注 {bb} 不能小于小盲注 {sb}"),
+                    );
+                }
+                if num("stack").unwrap_or(200) < bb * 2 {
+                    push("$.poker.stack", "起始筹码至少要是大盲的两倍".to_string());
+                }
+                let streets = poker.get("streets").and_then(Value::as_array);
+                match streets {
+                    None => push("$.poker.streets", "缺少 streets（翻牌前/翻牌/转牌/河牌）".to_string()),
+                    Some(list) => {
+                        if list.is_empty() {
+                            push("$.poker.streets", "streets 不能为空".to_string());
+                        }
+                        let mut community = 0i64;
+                        for (i, st) in list.iter().enumerate() {
+                            if st.get("id").and_then(Value::as_str).unwrap_or("").is_empty() {
+                                push(&format!("$.poker.streets[{i}]"), "缺少 id".to_string());
+                            }
+                            match st.get("community").and_then(Value::as_i64) {
+                                Some(c) if (0..=5).contains(&c) => community += c,
+                                Some(c) => push(
+                                    &format!("$.poker.streets[{i}].community"),
+                                    format!("这一街发几张要是 0..=5，收到 {c}"),
+                                ),
+                                None => push(
+                                    &format!("$.poker.streets[{i}].community"),
+                                    "缺少 community（这一街发几张公共牌）".to_string(),
+                                ),
+                            }
+                        }
+                        if community > 5 {
+                            push(
+                                "$.poker.streets",
+                                format!("公共牌合计 {community} 张，超了 5 张的上限"),
+                            );
+                        }
+                    }
+                }
+                match poker.get("ranks").and_then(Value::as_array) {
+                    None => push("$.poker.ranks", "缺少 ranks 牌型强弱表".to_string()),
+                    Some(list) => {
+                        if list.is_empty() {
+                            push("$.poker.ranks", "ranks 不能为空".to_string());
+                        }
+                        for (i, r) in list.iter().enumerate() {
+                            let path = format!("$.poker.ranks[{i}]");
+                            if r.get("name").and_then(Value::as_str).unwrap_or("").is_empty() {
+                                push(&path, "缺少 name（界面显示用的牌型名）".to_string());
+                            }
+                            match r.get("eval").and_then(Value::as_str) {
+                                Some(e) if crate::poker::EVALS.contains(&e) => {}
+                                Some(e) => push(
+                                    &path,
+                                    format!("未知牌力原语 `{e}`，可用：{}", crate::poker::EVALS.join(" / ")),
+                                ),
+                                None => push(&path, "缺少 eval（牌力原语）".to_string()),
+                            }
+                            if let Some(h) = r.get("high") {
+                                match h.as_i64() {
+                                    Some(v) if (1..=14).contains(&v) => {}
+                                    _ => push(&path, "high 要写 1..=14 的点数".to_string()),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if self.extra.get("ladder").is_some() || self.extra.get("poker").is_some() {
                 self.check_scoring(&mut push);
                 self.check_presets(&mut push);
                 return out;

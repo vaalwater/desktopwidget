@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "rev": 15,
+  "rev": 21,
   "items": [
     {
       "id": "undercover",
       "name": "谁是卧底",
-      "sha256": "fdc693f72b5f8e8c94cbe090e405724ac61915717fd85e52a75676eaa1a3f3aa",
+      "sha256": "0af6d955a11e7ef9dcfdc2912afd458fe1058109a73c7da107342a0f0a149cd2",
       "url": "undercover.json",
       "min_abi": 20,
       "revoked": false,
@@ -14,7 +14,7 @@
     {
       "id": "doudizhu",
       "name": "斗地主",
-      "sha256": "0e855f60ae41a90cb807502930e2a4444e1c64f52f1e6ffda8b480fd29bcd5fc",
+      "sha256": "f878bd7d600c4d8e5e06a77faf645f6943540798a7470b0054022b51ea96c8f8",
       "url": "doudizhu.json",
       "min_abi": 20,
       "revoked": false,
@@ -23,7 +23,7 @@
     {
       "id": "uno",
       "name": "UNO",
-      "sha256": "50ab54d112356332b642e76be05aa4ae9b4769550552a8cd2bffacdb046cbf46",
+      "sha256": "d97fb4407960eed30f9d8091e3953ac9af68f54aca99fa8208e6e90953e1432d",
       "url": "uno.json",
       "min_abi": 20,
       "revoked": false,
@@ -32,7 +32,7 @@
     {
       "id": "holdem",
       "name": "德州扑克",
-      "sha256": "cc9465052dbd8bd27e7f6556e77f6de3004c97fac804385cbf57afaa1eec1c70",
+      "sha256": "ddcdefd775d3d0a71054e0553eaf08abad344e3dae10ff894100749fd87ac0f6",
       "url": "holdem.json",
       "min_abi": 22,
       "revoked": false,
@@ -59,7 +59,7 @@
     {
       "id": "gomoku",
       "name": "五子棋",
-      "sha256": "d92b18517bd85c52f5bee2c203f3f01fb5d8e5649abf941ef2ece87583c7b1dc",
+      "sha256": "8ba5e377c8ba36755af3fe36ef14a1609d00c598feeb857fb1372df1ff28ff9c",
       "url": "gomoku.json",
       "min_abi": 21,
       "revoked": false,
@@ -68,7 +68,7 @@
     {
       "id": "bieqi",
       "name": "憋七",
-      "sha256": "85d3be1d8e27ccf4112b2f33c2d2a64a30d32bb857b700ffbb7f06f135db0884",
+      "sha256": "6ce66a0810848e136386b2d04e5c749bc6b73d48b70d8e134df284e6d424ff2a",
       "url": "bieqi.json",
       "min_abi": 22,
       "revoked": false,

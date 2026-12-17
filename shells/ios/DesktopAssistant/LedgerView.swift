@@ -265,6 +265,10 @@ final class LedgerUnreadStore: ObservableObject {
     func bind(_ transfer: TransferStore) {
         guard self.transfer !== transfer else { return }
         self.transfer = transfer
+        // 换绑时先把旧观察者摘掉：否则每绑一次就多一个，之后同一条通知会跑几次 refresh。
+        if let nudge {
+            NotificationCenter.default.removeObserver(nudge)
+        }
         nudge = NotificationCenter.default.addObserver(
             forName: TransferStore.ledgerNudge, object: nil, queue: .main
         ) { [weak self] _ in self?.refresh() }
@@ -915,6 +919,8 @@ enum LedgerFileRef {
         /// 内容 SHA-256（小写十六进制）。这是主键：同一份文件在哪台设备上都是这个 key。
         let key: String
         let name: String
+        /// 内容字节数。只用来少算几次哈希：大小不同内容必然不同，老链接没有这个参数照常能用。
+        let size: Int?
 
         var id: String { key }
         var isImage: Bool {
@@ -945,7 +951,7 @@ enum LedgerFileRef {
             items.first(where: { $0.name == name })?.value.flatMap { $0.isEmpty ? nil : $0 }
         }
         guard let key = value("key"), let name = value("name") else { return nil }
-        return Ref(key: key, name: name)
+        return Ref(key: key, name: name, size: value("size").flatMap { Int($0) })
     }
 
     /// 链接是单个百分号编码过的 token，不含空白，按空白断开就行。
@@ -988,10 +994,17 @@ enum LedgerFileRef {
         let n = name.addingPercentEncoding(withAllowedCharacters: allowed) ?? name
         guard let key = digest(path) else { return "" }
         LedgerRefIndex.remember(key: key, path: path)
-        return "\(prefix)?name=\(n)&key=\(key)"
+        let size = fileSize(path).map { "&size=\($0)" } ?? ""
+        return "\(prefix)?name=\(n)&key=\(key)\(size)"
     }
 
-    /// 这个引用在本机能不能打开：原路径 → 内容 hash → 收件目录里同名的（核 hash 或大小）。
+    static func fileSize(_ path: String) -> Int? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        return (attrs[.size] as? NSNumber)?.intValue
+    }
+
+    /// 这个引用在本机能不能打开：索引里记着路径且文件还在 → 同名候选 → 整目录。
+    /// 比内容之前先比大小，大小不同就没必要读盘算哈希。
     static func resolve(_ ref: Ref) -> URL? {
         if let path = LedgerRefIndex.path(for: ref.key), FileManager.default.fileExists(atPath: path) {
             return URL(fileURLWithPath: path)
@@ -1002,17 +1015,22 @@ enum LedgerFileRef {
                 at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
             ) else { continue }
             let named = items.filter { baseName($0.lastPathComponent) == target }
-            for item in named where digest(item.path) == ref.key {
+            for item in named where matches(item, ref) {
                 LedgerRefIndex.remember(key: ref.key, path: item.path)
                 return item
             }
             for item in items where !named.contains(item) {
-                guard digest(item.path) == ref.key else { continue }
+                guard matches(item, ref) else { continue }
                 LedgerRefIndex.remember(key: ref.key, path: item.path)
                 return item
             }
         }
         return nil
+    }
+
+    private static func matches(_ url: URL, _ ref: Ref) -> Bool {
+        if let want = ref.size, fileSize(url.path) != want { return false }
+        return digest(url.path) == ref.key
     }
 
     static func digest(_ path: String) -> String? {

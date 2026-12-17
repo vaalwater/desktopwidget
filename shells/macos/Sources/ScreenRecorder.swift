@@ -1357,6 +1357,8 @@ final class RecordingPreviewController: NSObject, NSWindowDelegate {
         panel.allowedContentTypes = [UTType.mpeg4Movie]
         panel.nameFieldStringValue = url.lastPathComponent
         panel.canCreateDirectories = true
+        // 默认落到「截屏 / 录屏存储目录」，在设置里改过就跟着走。
+        panel.directoryURL = CaptureOutput.directory
         panel.beginSheetModal(for: window) { response in
             guard response == .OK, let target = panel.url else { return }
             do {
@@ -1364,6 +1366,7 @@ final class RecordingPreviewController: NSObject, NSWindowDelegate {
                     try FileManager.default.removeItem(at: target)
                 }
                 try FileManager.default.copyItem(at: self.url, to: target)
+                CaptureOutput.setDirectory(target.deletingLastPathComponent())
                 NSWorkspace.shared.activateFileViewerSelecting([target])
             } catch {
                 let alert = NSAlert()

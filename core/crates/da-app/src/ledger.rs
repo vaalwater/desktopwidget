@@ -620,7 +620,14 @@ impl Core {
 
         let queued = std::mem::take(&mut self.pending);
         for (pid, msgs) in queued {
-            self.dispatch_to(&pid, &msgs);
+            if self.dispatch_to(&pid, &msgs) {
+                continue;
+            }
+            // 发送失败：这一轮生成的 Hello 其实没出去，但 hello_book 已经记上了。
+            // 不把记录往后挪，对端在线却拿不到版本公告，会静默卡到下一个 5 分钟窗口。
+            if let Some(svc) = self.ledger.as_ref() {
+                svc.defer_hellos(&pid, 5, now_unix());
+            }
         }
         touched.sort();
         touched.dedup();

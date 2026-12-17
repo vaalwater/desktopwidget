@@ -9,11 +9,11 @@
 pub mod config;
 pub mod config_store;
 pub mod board;
-pub mod chain;
+pub mod ladder;
 pub mod deduction;
 pub mod engine;
 pub mod fixtures;
-pub mod holdem;
+pub mod poker;
 pub mod model;
 pub mod net;
 pub mod rng;

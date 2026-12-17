@@ -3102,14 +3102,69 @@ extension NSImage {
     }
 }
 
-enum ScreenshotStorage {
-    static var directory: URL {
+/// 截屏 / 录屏落盘目录。设置 → 通用 里能改，改过就记住，截图窗口「存储」时也用这里。
+enum CaptureOutput {
+    static let key = "da.captureOutputDir"
+
+    static var defaultDirectory: URL {
         let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory())
-        let dir = pictures.appendingPathComponent("Screenshots", isDirectory: true)
+        return pictures.appendingPathComponent("Screenshots", isDirectory: true)
+    }
+
+    /// 用户手动指定过目录没有。
+    static var isCustom: Bool {
+        let path = UserDefaults.standard.string(forKey: key) ?? ""
+        // 选回默认目录等于没改，别在界面上标成「自定义」。
+        return !path.isEmpty && path != defaultDirectory.path
+    }
+
+    static var directory: URL {
+        let custom = UserDefaults.standard.string(forKey: key) ?? ""
+        let dir = custom.isEmpty ? defaultDirectory : URL(fileURLWithPath: custom, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
+
+    static func setDirectory(_ url: URL?) {
+        if let url {
+            UserDefaults.standard.set(url.path, forKey: key)
+        } else {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+
+    /// 目录选择框：默认停在当前目录，选定就记住。
+    @discardableResult
+    static func chooseDirectory(sheetFor window: NSWindow?, completion: @escaping (URL?) -> Void) -> NSOpenPanel {
+        let panel = NSOpenPanel()
+        panel.title = "选择存储目录"
+        panel.prompt = "存到这里"
+        panel.message = "截屏和录屏都存进这个目录，以后不用再选。"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = directory
+        let handle: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else {
+                completion(nil)
+                return
+            }
+            setDirectory(url)
+            completion(url)
+        }
+        if let window, window.isVisible {
+            panel.beginSheetModal(for: window, completionHandler: handle)
+        } else {
+            handle(panel.runModal())
+        }
+        return panel
+    }
+}
+
+enum ScreenshotStorage {
+    static var directory: URL { CaptureOutput.directory }
 
     static func filename() -> String {
         let formatter = DateFormatter()
@@ -3768,16 +3823,45 @@ final class ScreenshotEditorController: NSObject, NSWindowDelegate {
         }
         ScreenshotStorage.copyToPasteboard(rendered)
         statusLabel.stringValue = "已复制到剪贴板"
+        // 复制完这一步就结束了，窗口留着只会碍事。
+        window.close()
     }
 
     @objc private func saveImage() {
-        guard let rendered = canvas.renderedImage(),
-              let url = ScreenshotStorage.write(rendered) else {
-            statusLabel.stringValue = "保存失败"
+        guard let rendered = canvas.renderedImage() else {
+            statusLabel.stringValue = "渲染失败"
             return
         }
-        ScreenshotStorage.copyToPasteboard(rendered)
-        statusLabel.stringValue = "已保存：\(url.path)（同时复制到剪贴板）"
+        // 第一次存储先问放哪儿，选过就记住，之后直接写进那个目录。
+        guard CaptureOutput.isCustom else {
+            CaptureOutput.chooseDirectory(sheetFor: window) { [weak self] dir in
+                guard let self, let dir else { return }
+                self.writeAndClose(rendered, into: dir)
+            }
+            return
+        }
+        writeAndClose(rendered, into: CaptureOutput.directory)
+    }
+
+    private func writeAndClose(_ image: NSImage, into dir: URL) {
+        guard let data = image.screenshotPNGData else {
+            statusLabel.stringValue = "渲染失败"
+            return
+        }
+        let url = dir.appendingPathComponent(ScreenshotStorage.filename())
+        do {
+            try data.write(to: url)
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "存储失败"
+            alert.informativeText = "\(dir.path)\n\(error.localizedDescription)"
+            alert.runModal()
+            statusLabel.stringValue = "存储失败：\(error.localizedDescription)"
+            return
+        }
+        ScreenshotStorage.copyToPasteboard(image)
+        NSLog("screenshot: 已保存 %@", url.path)
+        window.close()
     }
 
     @objc private func done() {

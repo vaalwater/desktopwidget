@@ -295,10 +295,10 @@ fn decide(seat: u8, view: &Value) -> Option<Value> {
     if view.get("kind").and_then(Value::as_str) == Some("board") {
         return decide_board(view);
     }
-    if view.get("kind").and_then(Value::as_str) == Some("chain") {
+    if view.get("layout").and_then(Value::as_str) == Some("runs") {
         return decide_chain(seat, view);
     }
-    if view.get("kind").and_then(Value::as_str) == Some("holdem") {
+    if view.get("layout").and_then(Value::as_str) == Some("ring") {
         return decide_holdem(seat, view);
     }
     if view.get("kind").and_then(Value::as_str) == Some("trick") {

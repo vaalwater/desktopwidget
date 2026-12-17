@@ -461,7 +461,9 @@ impl Ledger {
             row.updated_by_name = name;
             row.last_edit = Some(rec);
         }
-        self.clear_conflicts(row_id, ConflictField::Deleted);
+        // 行都没了，这条行上任何冲突卡（删除 / 文本 / 颜色）都失去意义；
+        // 留着的话用户去处置一张旧文本冲突，会把刚删掉的行又「解」回来。
+        self.conflicts.retain(|c| c.row_id != row_id);
         true
     }
 
@@ -845,7 +847,8 @@ impl Ledger {
                 } else {
                     row.content.color = val.filter(|v| !v.is_empty());
                 }
-                row.deleted = false;
+                // 不碰 `row.deleted`：这条行可能已经被删了（删除和改文本是两件事），
+                // 处置旧的文本/颜色冲突不该把它复活。要恢复行请走 restore_row。
                 row.rev += 1;
                 row.changed_clock = handled_clock;
                 row.updated_at = at;
@@ -883,6 +886,22 @@ impl Ledger {
             .any(|s| s.device_id == device_id && !s.revoked)
     }
 
+    /// 收到对端的 Invite / Accept 时用这个：**已撤销的关系不会被复活**。
+    ///
+    /// 解绑是用户的决定，墓碑就是拿来挡住「旧帧重放 / 对端重发邀请」的；
+    /// 想重新共享，只能由本机用户自己再点一次共享（走 `add_share`）。
+    /// 返回 false 表示这条邀请/确认被丢弃。
+    pub fn add_share_incoming(&mut self, device_id: &str, device_name: &str, now: i64) -> bool {
+        if let Some(s) = self.shares.iter().find(|s| s.device_id == device_id) {
+            if s.revoked {
+                return false;
+            }
+        }
+        self.add_share(device_id, device_name, now);
+        true
+    }
+
+    /// 本机用户显式共享：记关系（已撤销的会被重新授权）。
     pub fn add_share(&mut self, device_id: &str, device_name: &str, now: i64) {
         if let Some(s) = self.shares.iter_mut().find(|s| s.device_id == device_id) {
             s.revoked = false;

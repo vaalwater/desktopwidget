@@ -241,6 +241,19 @@ impl LedgerService {
             .retain(|(_, p), _| p != peer_id);
     }
 
+    /// 台账帧没发出去时，把招呼记录往后挪一点：`hello_book` 本来会压住 300 秒，
+    /// 这一压就把「对端在线但连接还没好」的那次版本公告整段吞掉了。
+    /// 这里改成 `retry_in` 秒后重新到期，下一轮 tick 会再报一次。
+    pub fn defer_hellos(&self, peer_id: &str, retry_in: i64, now: i64) {
+        let due_at = now - HELLO_REFRESH_SECS + retry_in.max(1);
+        let mut book = self.hello_book.borrow_mut();
+        for ((_, p), (_, at)) in book.iter_mut() {
+            if p == peer_id {
+                *at = due_at;
+            }
+        }
+    }
+
     /// 记下「这本台账此刻已经和对端对齐」，避免刚同步完又因为内容变化再喊一次。
     fn note_synced(&self, ledger: &Ledger, peer_id: &str, now: i64) {
         self.hello_book.borrow_mut().insert(
@@ -368,7 +381,15 @@ impl LedgerService {
                     Ok(l) => l,
                     Err(_) => Ledger::new(ledger_id.clone(), title, now),
                 };
-                ledger.add_share(&from.id, &from.name, now);
+                // 解绑过的关系不因为收到邀请就复活：想重新共享得由本机用户自己点。
+                if !ledger.add_share_incoming(&from.id, &from.name, now) {
+                    log::warn!(
+                        "忽略一条邀请：ledger={} from={}（本机已解除共享）",
+                        ledger.id,
+                        from.id
+                    );
+                    return Ok(Vec::new());
+                }
                 self.store.save(&ledger)?;
                 Ok(vec![
                     Msg::Accept {
@@ -386,7 +407,14 @@ impl LedgerService {
                     Ok(l) => l,
                     Err(_) => return Ok(Vec::new()),
                 };
-                ledger.add_share(&from.id, &from.name, now);
+                if !ledger.add_share_incoming(&from.id, &from.name, now) {
+                    log::warn!(
+                        "忽略一条确认：ledger={} from={}（本机已解除共享）",
+                        ledger.id,
+                        from.id
+                    );
+                    return Ok(Vec::new());
+                }
                 self.store.save(&ledger)?;
                 Ok(vec![Msg::snapshot(&ledger, now)])
             }

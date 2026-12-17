@@ -30,7 +30,7 @@
       "比大小规则：先比牌型等级，同级再逐张比点数；点数 2 最小、A 最大。完全一样就是平摊底池。"
     ]
   },
-  "version": "2.1.0",
+  "version": "3.0.0",
   "engine": {
     "min": "2.0.0"
   },
@@ -45,9 +45,358 @@
     "stack": 200
   },
   "ui": {
-    "kind": "holdem"
+    "kind": "poker",
+    "layout": "ring"
   },
   "meta": {
     "family": "holdem"
+  },
+  "cards": {
+    "shape": "single",
+    "attributes": [
+      "suit",
+      "rank"
+    ],
+    "pool": [
+      {
+        "id": "sA",
+        "suit": "spade",
+        "rank": 1
+      },
+      {
+        "id": "s2",
+        "suit": "spade",
+        "rank": 2
+      },
+      {
+        "id": "s3",
+        "suit": "spade",
+        "rank": 3
+      },
+      {
+        "id": "s4",
+        "suit": "spade",
+        "rank": 4
+      },
+      {
+        "id": "s5",
+        "suit": "spade",
+        "rank": 5
+      },
+      {
+        "id": "s6",
+        "suit": "spade",
+        "rank": 6
+      },
+      {
+        "id": "s7",
+        "suit": "spade",
+        "rank": 7
+      },
+      {
+        "id": "s8",
+        "suit": "spade",
+        "rank": 8
+      },
+      {
+        "id": "s9",
+        "suit": "spade",
+        "rank": 9
+      },
+      {
+        "id": "s10",
+        "suit": "spade",
+        "rank": 10
+      },
+      {
+        "id": "sJ",
+        "suit": "spade",
+        "rank": 11
+      },
+      {
+        "id": "sQ",
+        "suit": "spade",
+        "rank": 12
+      },
+      {
+        "id": "sK",
+        "suit": "spade",
+        "rank": 13
+      },
+      {
+        "id": "hA",
+        "suit": "heart",
+        "rank": 1
+      },
+      {
+        "id": "h2",
+        "suit": "heart",
+        "rank": 2
+      },
+      {
+        "id": "h3",
+        "suit": "heart",
+        "rank": 3
+      },
+      {
+        "id": "h4",
+        "suit": "heart",
+        "rank": 4
+      },
+      {
+        "id": "h5",
+        "suit": "heart",
+        "rank": 5
+      },
+      {
+        "id": "h6",
+        "suit": "heart",
+        "rank": 6
+      },
+      {
+        "id": "h7",
+        "suit": "heart",
+        "rank": 7
+      },
+      {
+        "id": "h8",
+        "suit": "heart",
+        "rank": 8
+      },
+      {
+        "id": "h9",
+        "suit": "heart",
+        "rank": 9
+      },
+      {
+        "id": "h10",
+        "suit": "heart",
+        "rank": 10
+      },
+      {
+        "id": "hJ",
+        "suit": "heart",
+        "rank": 11
+      },
+      {
+        "id": "hQ",
+        "suit": "heart",
+        "rank": 12
+      },
+      {
+        "id": "hK",
+        "suit": "heart",
+        "rank": 13
+      },
+      {
+        "id": "cA",
+        "suit": "club",
+        "rank": 1
+      },
+      {
+        "id": "c2",
+        "suit": "club",
+        "rank": 2
+      },
+      {
+        "id": "c3",
+        "suit": "club",
+        "rank": 3
+      },
+      {
+        "id": "c4",
+        "suit": "club",
+        "rank": 4
+      },
+      {
+        "id": "c5",
+        "suit": "club",
+        "rank": 5
+      },
+      {
+        "id": "c6",
+        "suit": "club",
+        "rank": 6
+      },
+      {
+        "id": "c7",
+        "suit": "club",
+        "rank": 7
+      },
+      {
+        "id": "c8",
+        "suit": "club",
+        "rank": 8
+      },
+      {
+        "id": "c9",
+        "suit": "club",
+        "rank": 9
+      },
+      {
+        "id": "c10",
+        "suit": "club",
+        "rank": 10
+      },
+      {
+        "id": "cJ",
+        "suit": "club",
+        "rank": 11
+      },
+      {
+        "id": "cQ",
+        "suit": "club",
+        "rank": 12
+      },
+      {
+        "id": "cK",
+        "suit": "club",
+        "rank": 13
+      },
+      {
+        "id": "dA",
+        "suit": "diamond",
+        "rank": 1
+      },
+      {
+        "id": "d2",
+        "suit": "diamond",
+        "rank": 2
+      },
+      {
+        "id": "d3",
+        "suit": "diamond",
+        "rank": 3
+      },
+      {
+        "id": "d4",
+        "suit": "diamond",
+        "rank": 4
+      },
+      {
+        "id": "d5",
+        "suit": "diamond",
+        "rank": 5
+      },
+      {
+        "id": "d6",
+        "suit": "diamond",
+        "rank": 6
+      },
+      {
+        "id": "d7",
+        "suit": "diamond",
+        "rank": 7
+      },
+      {
+        "id": "d8",
+        "suit": "diamond",
+        "rank": 8
+      },
+      {
+        "id": "d9",
+        "suit": "diamond",
+        "rank": 9
+      },
+      {
+        "id": "d10",
+        "suit": "diamond",
+        "rank": 10
+      },
+      {
+        "id": "dJ",
+        "suit": "diamond",
+        "rank": 11
+      },
+      {
+        "id": "dQ",
+        "suit": "diamond",
+        "rank": 12
+      },
+      {
+        "id": "dK",
+        "suit": "diamond",
+        "rank": 13
+      }
+    ],
+    "replicate": 1
+  },
+  "poker": {
+    "hole": 2,
+    "small_blind": 5,
+    "big_blind": 10,
+    "stack": 200,
+    "settle": "paid",
+    "streets": [
+      {
+        "id": "preflop",
+        "community": 0
+      },
+      {
+        "id": "flop",
+        "community": 3
+      },
+      {
+        "id": "turn",
+        "community": 1
+      },
+      {
+        "id": "river",
+        "community": 1
+      }
+    ],
+    "ranks": [
+      {
+        "id": "royal_flush",
+        "name": "皇家同花顺",
+        "eval": "straight_flush",
+        "high": 14
+      },
+      {
+        "id": "straight_flush",
+        "name": "同花顺",
+        "eval": "straight_flush"
+      },
+      {
+        "id": "four",
+        "name": "四条",
+        "eval": "four"
+      },
+      {
+        "id": "full_house",
+        "name": "葫芦",
+        "eval": "full_house"
+      },
+      {
+        "id": "flush",
+        "name": "同花",
+        "eval": "flush"
+      },
+      {
+        "id": "straight",
+        "name": "顺子",
+        "eval": "straight"
+      },
+      {
+        "id": "three",
+        "name": "三条",
+        "eval": "three"
+      },
+      {
+        "id": "two_pair",
+        "name": "两对",
+        "eval": "two_pair"
+      },
+      {
+        "id": "one_pair",
+        "name": "一对",
+        "eval": "one_pair"
+      },
+      {
+        "id": "high",
+        "name": "高牌",
+        "eval": "high"
+      }
+    ]
   }
 }

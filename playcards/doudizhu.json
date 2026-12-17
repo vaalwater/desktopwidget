@@ -1,730 +1,779 @@
 {
- "schema": 2,
- "id": "doudizhu",
- "name": "斗地主",
- "show": false,
+  "schema": 2,
+  "id": "doudizhu",
+  "name": "斗地主",
+  "show": false,
   "subtitle": "3 人 · 叫分 · 出牌",
- "intro": {
-  "one_line": "三个人一副牌，一个人当地主，先出完手牌的一方赢。",
-  "steps": [
-   "发牌后叫地主，叫到的人多拿三张底牌。",
-   "地主先出，之后按牌型接牌，接不上就过。",
-   "炸弹和王炸可以压任何牌型，倍数翻倍。",
-   "谁先出完谁赢，按倍数结算分数。"
-  ],
-  "tips": [
-   "记牌比记牌型更有用，尤其是 2 和王出了几张。",
-   "队友剩一张时要让牌，别抢着出完。"
-  ]
- },
- "version": "2.0.0",
- "engine": {
-  "min": "2.0.0"
- },
- "players": {
-  "min": 3,
-  "max": 3,
-  "default": 3
- },
- "cards": {
-  "shape": "pool",
-  "attributes": [
-   "suit",
-   "rank"
-  ],
-  "pool": [
-   {
-    "id": "S3",
-    "suit": "spade",
-    "rank": 3
-   },
-   {
-    "id": "S4",
-    "suit": "spade",
-    "rank": 4
-   },
-   {
-    "id": "S5",
-    "suit": "spade",
-    "rank": 5
-   },
-   {
-    "id": "S6",
-    "suit": "spade",
-    "rank": 6
-   },
-   {
-    "id": "S7",
-    "suit": "spade",
-    "rank": 7
-   },
-   {
-    "id": "S8",
-    "suit": "spade",
-    "rank": 8
-   },
-   {
-    "id": "S9",
-    "suit": "spade",
-    "rank": 9
-   },
-   {
-    "id": "S10",
-    "suit": "spade",
-    "rank": 10
-   },
-   {
-    "id": "S11",
-    "suit": "spade",
-    "rank": 11
-   },
-   {
-    "id": "S12",
-    "suit": "spade",
-    "rank": 12
-   },
-   {
-    "id": "S13",
-    "suit": "spade",
-    "rank": 13
-   },
-   {
-    "id": "S14",
-    "suit": "spade",
-    "rank": 14
-   },
-   {
-    "id": "S15",
-    "suit": "spade",
-    "rank": 15
-   },
-   {
-    "id": "H3",
-    "suit": "heart",
-    "rank": 3
-   },
-   {
-    "id": "H4",
-    "suit": "heart",
-    "rank": 4
-   },
-   {
-    "id": "H5",
-    "suit": "heart",
-    "rank": 5
-   },
-   {
-    "id": "H6",
-    "suit": "heart",
-    "rank": 6
-   },
-   {
-    "id": "H7",
-    "suit": "heart",
-    "rank": 7
-   },
-   {
-    "id": "H8",
-    "suit": "heart",
-    "rank": 8
-   },
-   {
-    "id": "H9",
-    "suit": "heart",
-    "rank": 9
-   },
-   {
-    "id": "H10",
-    "suit": "heart",
-    "rank": 10
-   },
-   {
-    "id": "H11",
-    "suit": "heart",
-    "rank": 11
-   },
-   {
-    "id": "H12",
-    "suit": "heart",
-    "rank": 12
-   },
-   {
-    "id": "H13",
-    "suit": "heart",
-    "rank": 13
-   },
-   {
-    "id": "H14",
-    "suit": "heart",
-    "rank": 14
-   },
-   {
-    "id": "H15",
-    "suit": "heart",
-    "rank": 15
-   },
-   {
-    "id": "C3",
-    "suit": "club",
-    "rank": 3
-   },
-   {
-    "id": "C4",
-    "suit": "club",
-    "rank": 4
-   },
-   {
-    "id": "C5",
-    "suit": "club",
-    "rank": 5
-   },
-   {
-    "id": "C6",
-    "suit": "club",
-    "rank": 6
-   },
-   {
-    "id": "C7",
-    "suit": "club",
-    "rank": 7
-   },
-   {
-    "id": "C8",
-    "suit": "club",
-    "rank": 8
-   },
-   {
-    "id": "C9",
-    "suit": "club",
-    "rank": 9
-   },
-   {
-    "id": "C10",
-    "suit": "club",
-    "rank": 10
-   },
-   {
-    "id": "C11",
-    "suit": "club",
-    "rank": 11
-   },
-   {
-    "id": "C12",
-    "suit": "club",
-    "rank": 12
-   },
-   {
-    "id": "C13",
-    "suit": "club",
-    "rank": 13
-   },
-   {
-    "id": "C14",
-    "suit": "club",
-    "rank": 14
-   },
-   {
-    "id": "C15",
-    "suit": "club",
-    "rank": 15
-   },
-   {
-    "id": "D3",
-    "suit": "diamond",
-    "rank": 3
-   },
-   {
-    "id": "D4",
-    "suit": "diamond",
-    "rank": 4
-   },
-   {
-    "id": "D5",
-    "suit": "diamond",
-    "rank": 5
-   },
-   {
-    "id": "D6",
-    "suit": "diamond",
-    "rank": 6
-   },
-   {
-    "id": "D7",
-    "suit": "diamond",
-    "rank": 7
-   },
-   {
-    "id": "D8",
-    "suit": "diamond",
-    "rank": 8
-   },
-   {
-    "id": "D9",
-    "suit": "diamond",
-    "rank": 9
-   },
-   {
-    "id": "D10",
-    "suit": "diamond",
-    "rank": 10
-   },
-   {
-    "id": "D11",
-    "suit": "diamond",
-    "rank": 11
-   },
-   {
-    "id": "D12",
-    "suit": "diamond",
-    "rank": 12
-   },
-   {
-    "id": "D13",
-    "suit": "diamond",
-    "rank": 13
-   },
-   {
-    "id": "D14",
-    "suit": "diamond",
-    "rank": 14
-   },
-   {
-    "id": "D15",
-    "suit": "diamond",
-    "rank": 15
-   },
-   {
-    "id": "joker_small",
-    "suit": "joker",
-    "rank": 16
-   },
-   {
-    "id": "joker_big",
-    "suit": "joker",
-    "rank": 17
-   }
-  ],
-  "replicate": 1
- },
- "zones": [
-  {
-   "id": "deck",
-   "label": "牌堆",
-   "owner": "table",
-   "visibility": "hidden",
-   "order": "shuffle"
-  },
-  {
-   "id": "hand",
-   "label": "手牌",
-   "owner": "seat",
-   "visibility": "self",
-   "order": "sorted"
-  },
-  {
-   "id": "kitty",
-   "label": "底牌",
-   "owner": "table",
-   "visibility": "hidden",
-   "order": "none"
-  },
-  {
-   "id": "discard",
-   "label": "弃牌",
-   "owner": "table",
-   "visibility": "public",
-   "order": "insert"
-  }
- ],
- "deal": [
-  {
-   "op": "shuffle",
-   "zone": "deck"
-  },
-  {
-   "op": "draw",
-   "from": "deck",
-   "to": "hand",
-   "count": 17,
-   "per_seat": true
-  },
-  {
-   "op": "leave",
-   "zone": "kitty",
-   "count": 3
-  }
- ],
- "phases": [
-  {
-   "id": "bid",
-   "kind": "vote",
-   "label": "叫分",
-   "sec": 20,
-   "open": [
-    "bid"
-   ],
-   "advance": "all_open_consumed",
-   "timeout": "skip"
-  },
-  {
-   "id": "play",
-   "kind": "play",
-   "label": "出牌",
-   "sec": 30,
-   "open": [
-    "play_cards",
-    "pass_turn"
-   ],
-   "advance": "all_open_consumed",
-   "timeout": "auto",
-   "repeat": {
-    "over": "seat",
-    "order": "clockwise_from_landlord",
-    "max_turns": 200
-   }
-  },
-  {
-   "id": "settle",
-   "kind": "score",
-   "label": "结算",
-   "sec": 0,
-   "open": [],
-   "advance": "host",
-   "timeout": "advance"
-  },
-  {
-   "id": "end",
-   "kind": "end",
-   "label": "结束",
-   "sec": 0,
-   "open": [],
-   "advance": "host",
-   "timeout": "advance"
-  }
- ],
- "actions": [
-  {
-   "id": "bid",
-   "label": "叫分",
-   "phase": "bid",
-   "who": "current",
-   "target": "none",
-   "check": [
-    {
-     "phase": "bid"
-    },
-    {
-     "turn": "self"
-    }
-   ],
-   "effects": [
-    {
-     "op": "set",
-     "path": "field.landlord",
-     "value": "self"
-    },
-    {
-     "op": "move",
-     "from": "kitty",
-     "to": "hand",
-     "count": 3,
-     "select": "all"
-    },
-    {
-     "op": "incr",
-     "path": "field.multiplier",
-     "by": 1
-    }
-   ]
-  },
-  {
-   "id": "play_cards",
-   "label": "出牌",
-   "phase": "play",
-   "who": "current",
-   "target": "card",
-   "check": [
-    {
-     "all": [
-      {
-       "phase": "play"
-      },
-      {
-       "turn": "self"
-      },
-      {
-       "hand_not_empty": true
-      }
-     ]
-    }
-   ],
-   "effects": [
-    {
-     "op": "move",
-     "from": "hand",
-     "to": "discard",
-     "count": "selected",
-     "select": "chosen"
-    },
-    {
-     "op": "set",
-     "path": "field.last_pattern",
-     "value": "selected_pattern"
-    },
-    {
-     "op": "end",
-     "winner": "empty_hand",
-     "when": {
-      "hand.count": 0
-     }
-    }
-   ]
-  },
-  {
-   "id": "pass_turn",
-   "label": "不出",
-   "phase": "play",
-   "who": "current",
-   "target": "none",
-   "check": [
-    {
-     "all": [
-      {
-       "phase": "play"
-      },
-      {
-       "turn": "self"
-      },
-      {
-       "not": {
-        "first_of_trick": true
-       }
-      }
-     ]
-    }
-   ],
-   "effects": [
-    {
-     "op": "set",
-     "path": "field.passed",
-     "value": "self"
-    }
-   ]
-  }
- ],
- "patterns": [
-  {
-   "id": "single",
-   "match": {
-    "same": 1
-   }
-  },
-  {
-   "id": "pair",
-   "match": {
-    "same": 2
-   }
-  },
-  {
-   "id": "triple",
-   "match": {
-    "same": 3
-   }
-  },
-  {
-   "id": "triple_one",
-   "match": {
-    "with_kicker": {
-     "n": 3,
-     "m": 1
-    }
-   }
-  },
-  {
-   "id": "triple_two",
-   "match": {
-    "with_kicker": {
-     "n": 3,
-     "m": 2
-    }
-   }
-  },
-  {
-   "id": "straight",
-   "match": {
-    "run": {
-     "min": 5,
-     "step": 1,
-     "same_suit": false,
-     "exclude": [
-      15,
-      16,
-      17
-     ]
-    }
-   }
-  },
-  {
-   "id": "pairs_run",
-   "match": {
-    "run": {
-     "min": 3,
-     "step": 1,
-     "unit": "pair",
-     "exclude": [
-      15,
-      16,
-      17
-     ]
-    }
-   }
-  },
-  {
-   "id": "plane",
-   "match": {
-    "run": {
-     "min": 2,
-     "step": 1,
-     "unit": "triple",
-     "exclude": [
-      15,
-      16,
-      17
-     ]
-    }
-   }
-  },
-  {
-   "id": "bomb",
-   "match": {
-    "same": 4
-   },
-   "trump": true
-  },
-  {
-   "id": "rocket",
-   "match": {
-    "exact": [
-     "joker_small",
-     "joker_big"
+  "intro": {
+    "one_line": "三个人一副牌，一个人当地主，先出完手牌的一方赢。",
+    "steps": [
+      "发牌后叫地主，叫到的人多拿三张底牌。",
+      "地主先出，之后按牌型接牌，接不上就过。",
+      "炸弹和王炸可以压任何牌型，倍数翻倍；四带二、飞机带翅膀都能出，只能同牌型比大小。",
+      "谁先出完谁赢，按倍数结算分数。"
+    ],
+    "tips": [
+      "记牌比记牌型更有用，尤其是 2 和王出了几张。",
+      "队友剩一张时要让牌，别抢着出完。"
     ]
-   },
-   "trump": true
-  }
- ],
- "beats": {
-  "follow": "same_pattern_key_higher",
-  "cross": "trump_only",
-  "first": "any",
-  "pass": {
-   "allowed": true,
-   "reset_on_all_pass": true
   },
-  "order": [
-   "single",
-   "pair",
-   "triple",
-   "triple_one",
-   "triple_two",
-   "straight",
-   "pairs_run",
-   "plane",
-   "bomb",
-   "rocket"
-  ]
- },
- "visibility": {
-  "self": "full",
-  "others": {
-   "count": true,
-   "attrs": []
+  "version": "2.1.0",
+  "engine": {
+    "min": "2.0.0"
   },
-  "table": {
-   "kitty": {
-    "reveal_when": "phase_after:bid"
-   }
-  }
- },
- "win": [
-  {
-   "id": "hand_empty",
-   "when": {
-    "hand.count": 0
-   },
-   "winner": "self"
+  "players": {
+    "min": 3,
+    "max": 3,
+    "default": 3
   },
-  {
-   "id": "farmer_out",
-   "when": {
-    "all_side_hand_empty": "farmer"
-   },
-   "winner": "farmer"
-  }
- ],
- "meta": {
-  "rules": "54 张牌，三人各 17 张，底牌 3 张归地主；单张/对子/三带/顺子/连对/飞机/炸弹/王炸，先出完手牌者胜。"
- },
- "presets": [
-  {
-   "id": "standard",
-   "name": "标准",
-   "overrides": {}
+  "cards": {
+    "shape": "pool",
+    "attributes": [
+      "suit",
+      "rank"
+    ],
+    "pool": [
+      {
+        "id": "S3",
+        "suit": "spade",
+        "rank": 3
+      },
+      {
+        "id": "S4",
+        "suit": "spade",
+        "rank": 4
+      },
+      {
+        "id": "S5",
+        "suit": "spade",
+        "rank": 5
+      },
+      {
+        "id": "S6",
+        "suit": "spade",
+        "rank": 6
+      },
+      {
+        "id": "S7",
+        "suit": "spade",
+        "rank": 7
+      },
+      {
+        "id": "S8",
+        "suit": "spade",
+        "rank": 8
+      },
+      {
+        "id": "S9",
+        "suit": "spade",
+        "rank": 9
+      },
+      {
+        "id": "S10",
+        "suit": "spade",
+        "rank": 10
+      },
+      {
+        "id": "S11",
+        "suit": "spade",
+        "rank": 11
+      },
+      {
+        "id": "S12",
+        "suit": "spade",
+        "rank": 12
+      },
+      {
+        "id": "S13",
+        "suit": "spade",
+        "rank": 13
+      },
+      {
+        "id": "S14",
+        "suit": "spade",
+        "rank": 14
+      },
+      {
+        "id": "S15",
+        "suit": "spade",
+        "rank": 15
+      },
+      {
+        "id": "H3",
+        "suit": "heart",
+        "rank": 3
+      },
+      {
+        "id": "H4",
+        "suit": "heart",
+        "rank": 4
+      },
+      {
+        "id": "H5",
+        "suit": "heart",
+        "rank": 5
+      },
+      {
+        "id": "H6",
+        "suit": "heart",
+        "rank": 6
+      },
+      {
+        "id": "H7",
+        "suit": "heart",
+        "rank": 7
+      },
+      {
+        "id": "H8",
+        "suit": "heart",
+        "rank": 8
+      },
+      {
+        "id": "H9",
+        "suit": "heart",
+        "rank": 9
+      },
+      {
+        "id": "H10",
+        "suit": "heart",
+        "rank": 10
+      },
+      {
+        "id": "H11",
+        "suit": "heart",
+        "rank": 11
+      },
+      {
+        "id": "H12",
+        "suit": "heart",
+        "rank": 12
+      },
+      {
+        "id": "H13",
+        "suit": "heart",
+        "rank": 13
+      },
+      {
+        "id": "H14",
+        "suit": "heart",
+        "rank": 14
+      },
+      {
+        "id": "H15",
+        "suit": "heart",
+        "rank": 15
+      },
+      {
+        "id": "C3",
+        "suit": "club",
+        "rank": 3
+      },
+      {
+        "id": "C4",
+        "suit": "club",
+        "rank": 4
+      },
+      {
+        "id": "C5",
+        "suit": "club",
+        "rank": 5
+      },
+      {
+        "id": "C6",
+        "suit": "club",
+        "rank": 6
+      },
+      {
+        "id": "C7",
+        "suit": "club",
+        "rank": 7
+      },
+      {
+        "id": "C8",
+        "suit": "club",
+        "rank": 8
+      },
+      {
+        "id": "C9",
+        "suit": "club",
+        "rank": 9
+      },
+      {
+        "id": "C10",
+        "suit": "club",
+        "rank": 10
+      },
+      {
+        "id": "C11",
+        "suit": "club",
+        "rank": 11
+      },
+      {
+        "id": "C12",
+        "suit": "club",
+        "rank": 12
+      },
+      {
+        "id": "C13",
+        "suit": "club",
+        "rank": 13
+      },
+      {
+        "id": "C14",
+        "suit": "club",
+        "rank": 14
+      },
+      {
+        "id": "C15",
+        "suit": "club",
+        "rank": 15
+      },
+      {
+        "id": "D3",
+        "suit": "diamond",
+        "rank": 3
+      },
+      {
+        "id": "D4",
+        "suit": "diamond",
+        "rank": 4
+      },
+      {
+        "id": "D5",
+        "suit": "diamond",
+        "rank": 5
+      },
+      {
+        "id": "D6",
+        "suit": "diamond",
+        "rank": 6
+      },
+      {
+        "id": "D7",
+        "suit": "diamond",
+        "rank": 7
+      },
+      {
+        "id": "D8",
+        "suit": "diamond",
+        "rank": 8
+      },
+      {
+        "id": "D9",
+        "suit": "diamond",
+        "rank": 9
+      },
+      {
+        "id": "D10",
+        "suit": "diamond",
+        "rank": 10
+      },
+      {
+        "id": "D11",
+        "suit": "diamond",
+        "rank": 11
+      },
+      {
+        "id": "D12",
+        "suit": "diamond",
+        "rank": 12
+      },
+      {
+        "id": "D13",
+        "suit": "diamond",
+        "rank": 13
+      },
+      {
+        "id": "D14",
+        "suit": "diamond",
+        "rank": 14
+      },
+      {
+        "id": "D15",
+        "suit": "diamond",
+        "rank": 15
+      },
+      {
+        "id": "joker_small",
+        "suit": "joker",
+        "rank": 16
+      },
+      {
+        "id": "joker_big",
+        "suit": "joker",
+        "rank": 17
+      }
+    ],
+    "replicate": 1
   },
-  {
-   "id": "fast",
-   "name": "快节奏",
-   "overrides": {
-    "phases.0.sec": 10,
-    "phases.1.sec": 20
-   }
-  }
- ],
- "ui": {
-  "hand": "fan_cards",
-  "seat_layout": "ring",
-  "table": "shedding"
- },
- "scoring": {
-  "wallet": {
-   "scope": "match",
-   "init": {
-    "from": "room.credits",
-    "split": "even",
-    "remainder": "host"
-   }
-  },
-  "stake": 10,
-  "settle": [
-   {
-    "on_win": "landlord",
-    "pay": {
-     "from": "losing_side",
-     "to": "winning_side",
-     "amount": "stake*multiplier",
-     "divide": "even",
-     "remainder": "first"
+  "zones": [
+    {
+      "id": "deck",
+      "label": "牌堆",
+      "owner": "table",
+      "visibility": "hidden",
+      "order": "shuffle"
+    },
+    {
+      "id": "hand",
+      "label": "手牌",
+      "owner": "seat",
+      "visibility": "self",
+      "order": "sorted"
+    },
+    {
+      "id": "kitty",
+      "label": "底牌",
+      "owner": "table",
+      "visibility": "hidden",
+      "order": "none"
+    },
+    {
+      "id": "discard",
+      "label": "弃牌",
+      "owner": "table",
+      "visibility": "public",
+      "order": "insert"
     }
-   },
-   {
-    "on_win": "farmer",
-    "pay": {
-     "from": "losing_side",
-     "to": "winning_side",
-     "amount": "stake*multiplier",
-     "divide": "even",
-     "remainder": "first"
-    }
-   },
-   {
-    "on_tie": "refund"
-   }
   ],
-  "clamp": {
-   "min": 0
+  "deal": [
+    {
+      "op": "shuffle",
+      "zone": "deck"
+    },
+    {
+      "op": "draw",
+      "from": "deck",
+      "to": "hand",
+      "count": 17,
+      "per_seat": true
+    },
+    {
+      "op": "leave",
+      "zone": "kitty",
+      "count": 3
+    }
+  ],
+  "phases": [
+    {
+      "id": "bid",
+      "kind": "vote",
+      "label": "叫分",
+      "sec": 20,
+      "open": [
+        "bid"
+      ],
+      "advance": "all_open_consumed",
+      "timeout": "skip"
+    },
+    {
+      "id": "play",
+      "kind": "play",
+      "label": "出牌",
+      "sec": 30,
+      "open": [
+        "play_cards",
+        "pass_turn"
+      ],
+      "advance": "all_open_consumed",
+      "timeout": "auto",
+      "repeat": {
+        "over": "seat",
+        "order": "clockwise_from_landlord",
+        "max_turns": 200
+      }
+    },
+    {
+      "id": "settle",
+      "kind": "score",
+      "label": "结算",
+      "sec": 0,
+      "open": [],
+      "advance": "host",
+      "timeout": "advance"
+    },
+    {
+      "id": "end",
+      "kind": "end",
+      "label": "结束",
+      "sec": 0,
+      "open": [],
+      "advance": "host",
+      "timeout": "advance"
+    }
+  ],
+  "actions": [
+    {
+      "id": "bid",
+      "label": "叫分",
+      "phase": "bid",
+      "who": "current",
+      "target": "none",
+      "check": [
+        {
+          "phase": "bid"
+        },
+        {
+          "turn": "self"
+        }
+      ],
+      "effects": [
+        {
+          "op": "set",
+          "path": "field.landlord",
+          "value": "self"
+        },
+        {
+          "op": "move",
+          "from": "kitty",
+          "to": "hand",
+          "count": 3,
+          "select": "all"
+        },
+        {
+          "op": "incr",
+          "path": "field.multiplier",
+          "by": 1
+        }
+      ]
+    },
+    {
+      "id": "play_cards",
+      "label": "出牌",
+      "phase": "play",
+      "who": "current",
+      "target": "card",
+      "check": [
+        {
+          "all": [
+            {
+              "phase": "play"
+            },
+            {
+              "turn": "self"
+            },
+            {
+              "hand_not_empty": true
+            }
+          ]
+        }
+      ],
+      "effects": [
+        {
+          "op": "move",
+          "from": "hand",
+          "to": "discard",
+          "count": "selected",
+          "select": "chosen"
+        },
+        {
+          "op": "set",
+          "path": "field.last_pattern",
+          "value": "selected_pattern"
+        },
+        {
+          "op": "end",
+          "winner": "empty_hand",
+          "when": {
+            "hand.count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "pass_turn",
+      "label": "不出",
+      "phase": "play",
+      "who": "current",
+      "target": "none",
+      "check": [
+        {
+          "all": [
+            {
+              "phase": "play"
+            },
+            {
+              "turn": "self"
+            },
+            {
+              "not": {
+                "first_of_trick": true
+              }
+            }
+          ]
+        }
+      ],
+      "effects": [
+        {
+          "op": "set",
+          "path": "field.passed",
+          "value": "self"
+        }
+      ]
+    }
+  ],
+  "patterns": [
+    {
+      "id": "single",
+      "match": {
+        "same": 1
+      }
+    },
+    {
+      "id": "pair",
+      "match": {
+        "same": 2
+      }
+    },
+    {
+      "id": "triple",
+      "match": {
+        "same": 3
+      }
+    },
+    {
+      "id": "triple_one",
+      "match": {
+        "with_kicker": {
+          "n": 3,
+          "m": 1
+        }
+      }
+    },
+    {
+      "id": "triple_two",
+      "match": {
+        "with_kicker": {
+          "n": 3,
+          "m": 2
+        }
+      }
+    },
+    {
+      "id": "straight",
+      "match": {
+        "run": {
+          "min": 5,
+          "step": 1,
+          "same_suit": false,
+          "exclude": [
+            15,
+            16,
+            17
+          ]
+        }
+      }
+    },
+    {
+      "id": "pairs_run",
+      "match": {
+        "run": {
+          "min": 3,
+          "step": 1,
+          "unit": "pair",
+          "exclude": [
+            15,
+            16,
+            17
+          ]
+        }
+      }
+    },
+    {
+      "id": "plane",
+      "match": {
+        "run": {
+          "min": 2,
+          "step": 1,
+          "unit": "triple",
+          "exclude": [
+            15,
+            16,
+            17
+          ]
+        }
+      }
+    },
+    {
+      "id": "bomb",
+      "match": {
+        "same": 4
+      },
+      "trump": true
+    },
+    {
+      "id": "rocket",
+      "match": {
+        "exact": [
+          "joker_small",
+          "joker_big"
+        ]
+      },
+      "trump": true
+    },
+    {
+      "id": "four_two",
+      "match": {
+        "with_kicker": {
+          "n": 4,
+          "m": 2
+        }
+      }
+    },
+    {
+      "id": "four_two_pairs",
+      "match": {
+        "with_kicker": {
+          "n": 4,
+          "m": 4,
+          "pairs": 2
+        }
+      }
+    },
+    {
+      "id": "plane_single",
+      "match": {
+        "run_wings": {
+          "unit": "triple",
+          "min": 2,
+          "wings": "single",
+          "exclude": [
+            15,
+            16,
+            17
+          ]
+        }
+      }
+    },
+    {
+      "id": "plane_pair",
+      "match": {
+        "run_wings": {
+          "unit": "triple",
+          "min": 2,
+          "wings": "pair",
+          "exclude": [
+            15,
+            16,
+            17
+          ]
+        }
+      }
+    }
+  ],
+  "beats": {
+    "follow": "same_pattern_key_higher",
+    "cross": "trump_only",
+    "first": "any",
+    "pass": {
+      "allowed": true,
+      "reset_on_all_pass": true
+    },
+    "order": [
+      "single",
+      "pair",
+      "triple",
+      "triple_one",
+      "triple_two",
+      "straight",
+      "pairs_run",
+      "plane",
+      "bomb",
+      "rocket"
+    ]
   },
-  "lifecycle": {
-   "lobby_return": "keep",
-   "room_close": "clear"
+  "visibility": {
+    "self": "full",
+    "others": {
+      "count": true,
+      "attrs": []
+    },
+    "table": {
+      "kitty": {
+        "reveal_when": "phase_after:bid"
+      }
+    }
+  },
+  "win": [
+    {
+      "id": "hand_empty",
+      "when": {
+        "hand.count": 0
+      },
+      "winner": "self"
+    },
+    {
+      "id": "farmer_out",
+      "when": {
+        "all_side_hand_empty": "farmer"
+      },
+      "winner": "farmer"
+    }
+  ],
+  "meta": {
+    "rules": "54 张牌，三人各 17 张，底牌 3 张归地主；单张/对子/三带/顺子/连对/飞机/炸弹/王炸，先出完手牌者胜。"
+  },
+  "presets": [
+    {
+      "id": "standard",
+      "name": "标准",
+      "overrides": {}
+    },
+    {
+      "id": "fast",
+      "name": "快节奏",
+      "overrides": {
+        "phases.0.sec": 10,
+        "phases.1.sec": 20
+      }
+    }
+  ],
+  "ui": {
+    "hand": "fan_cards",
+    "seat_layout": "ring",
+    "table": "shedding"
+  },
+  "scoring": {
+    "wallet": {
+      "scope": "match",
+      "init": {
+        "from": "room.credits",
+        "split": "even",
+        "remainder": "host"
+      }
+    },
+    "stake": 10,
+    "settle": [
+      {
+        "on_win": "landlord",
+        "pay": {
+          "from": "losing_side",
+          "to": "winning_side",
+          "amount": "stake*multiplier",
+          "divide": "even",
+          "remainder": "first"
+        }
+      },
+      {
+        "on_win": "farmer",
+        "pay": {
+          "from": "losing_side",
+          "to": "winning_side",
+          "amount": "stake*multiplier",
+          "divide": "even",
+          "remainder": "first"
+        }
+      },
+      {
+        "on_tie": "refund"
+      }
+    ],
+    "clamp": {
+      "min": 0
+    },
+    "lifecycle": {
+      "lobby_return": "keep",
+      "room_close": "clear"
+    }
   }
- }
 }

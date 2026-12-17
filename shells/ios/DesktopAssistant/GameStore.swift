@@ -159,9 +159,14 @@ struct ChainView: Equatable {
     var passes: Int
     var pile: Int
     var canDraw: Bool
+    /// 被憋了几手，和每手罚几分（配置里 points.blocked）。
+    var blocked: Int
+    var blockedAll: [Int]
+    var blockedCost: Int
     var over: ChainOver?
     var credits: [Int]
 }
+
 
 /// 德州的一个座位。
 struct HoldemSeat: Identifiable, Equatable {
@@ -1293,8 +1298,9 @@ final class GameStore: ObservableObject {
         apply(viewJSON: v)
     }
 
-    /// 这套程序认识的牌桌种类；卧室/UNO 的视图没有 kind，走下面的老分支。
-    static let tableKinds: Set<String> = ["chain", "holdem", "board", "trick"]
+    /// 这套程序认识的牌桌种类；谁是卧底/UNO 的视图没有 kind，走下面的老分支。
+    /// 牌桌长什么样由视图里的 `layout` 决定（配置声明），不由玩法名决定。
+    static let tableKinds: Set<String> = ["ladder", "poker", "board", "trick"]
 
     #if DEBUG
     private static let frameLogURL = FileManager.default
@@ -1350,13 +1356,15 @@ final class GameStore: ObservableObject {
                 return (s, d)
             })
         }
-        // 憋七：四门链 + 自己手里那几张。
-        if v["kind"] as? String == "chain" {
+        // 牌桌按视图里的 layout 选渲染器：runs=四门链，ring=环形座位。
+        // 老版本配置没有 layout 字段时，退回按 kind 认。
+        let layout = (v["layout"] as? String) ?? ((v["kind"] as? String) == "chain" ? "runs"
+            : ((v["kind"] as? String) == "holdem" ? "ring" : ""))
+        if layout == "runs" {
             applyChain(v, seat: seat)
             return
         }
-        // 德州：底牌 + 公共牌 + 各家的筹码。
-        if v["kind"] as? String == "holdem" {
+        if layout == "ring" {
             applyHoldem(v, seat: seat)
             return
         }
@@ -1572,6 +1580,10 @@ final class GameStore: ObservableObject {
             passes: v["passes"] as? Int ?? 0,
             pile: v["pile"] as? Int ?? 0,
             canDraw: v["can_draw"] as? Bool ?? false,
+            blocked: ((v["blocked"] as? [Int]) ?? []).indices.contains(seat)
+                ? (v["blocked"] as? [Int])?[seat] ?? 0 : 0,
+            blockedAll: v["blocked"] as? [Int] ?? [],
+            blockedCost: v["blocked_cost"] as? Int ?? 0,
             over: over,
             credits: v["credits"] as? [Int] ?? []
         )
@@ -1582,6 +1594,7 @@ final class GameStore: ObservableObject {
         mySeat = seat
         playing = true
     }
+
 
     private func applyHoldem(_ v: [String: Any], seat: Int) {
         func card(_ d: [String: Any]) -> ChainCard? {

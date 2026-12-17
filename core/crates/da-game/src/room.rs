@@ -15,8 +15,8 @@ use crate::deduction::DeductionKernel;
 use crate::engine::ScoreBook;
 use crate::model::*;
 use crate::schema_v2::V2Config;
-use crate::chain::Chain;
-use crate::holdem::Holdem;
+use crate::ladder::Ladder;
+use crate::poker::Poker;
 use crate::table::{Stage as TableStage, Table};
 
 /// 出牌类玩法里，表引擎已经认识的动作。
@@ -34,7 +34,7 @@ pub fn cards_playable(cfg: &V2Config) -> bool {
 
 /// 一份配置到底能不能开：列表页和房间用同一个判定，别两处各说各话。
 pub fn config_playable(cfg: &V2Config) -> bool {
-    if cfg.extra.get("chain").is_some() || cfg.extra.get("holdem").is_some() {
+    if cfg.extra.get("ladder").is_some() || cfg.extra.get("poker").is_some() {
         return true;
     }
     if cfg.board.is_some() {
@@ -54,10 +54,10 @@ enum Kind {
     Cards(V2Config),
     /// 棋盘类（海战棋…）：棋盘引擎，规则全部来自配置的 `board` 段。
     Board(V2Config),
-    /// 链接龙类（憋七）：链引擎，参数来自配置的 `chain` 段。
-    Chain(V2Config),
-    /// 底牌 + 公共牌比大小（德州）：参数来自配置的 `holdem` 段。
-    Holdem(V2Config),
+    /// 接龙类：链引擎，参数来自配置的 `ladder` 段。
+    Ladder(V2Config),
+    /// 扑克类（底牌 + 公共牌 + 下注轮）：参数来自配置的 `poker` 段。
+    Poker(V2Config),
 }
 
 pub const HEARTBEAT_MS: i64 = 5_000;
@@ -178,9 +178,9 @@ pub struct Room {
     /// 棋盘类玩法的这一局。以下几项互斥。
     board: Option<BoardGame>,
     /// 憋七这类链接龙。
-    chain: Option<Chain>,
-    /// 德州扑克。
-    holdem: Option<Holdem>,
+    ladder: Option<Ladder>,
+    /// 扑克类（底牌 + 公共牌 + 下注轮）。
+    poker: Option<Poker>,
     rev: u64,
     deadline_ms: i64,
     /// 有人挂起时的时刻；None = 没人暂停。恢复时把 deadline 顺延这段。
@@ -220,6 +220,9 @@ pub struct RoomSnap {
     pub start_credits: i64,
     pub rev: u64,
     pub deadline_ms: i64,
+    /// 有人挂起时的时间戳：恢复后要继续停表，不然倒计时会趁 App 被杀偷偷跑掉。
+    #[serde(default)]
+    pub paused_at: Option<i64>,
     pub settle_reported: bool,
     pub match_seq: u32,
     pub last_deltas: Vec<(u8, i64)>,
@@ -228,9 +231,9 @@ pub struct RoomSnap {
     pub cards: Option<Table>,
     pub board: Option<crate::board::BoardGame>,
     #[serde(default)]
-    pub chain: Option<Chain>,
+    pub ladder: Option<Ladder>,
     #[serde(default)]
-    pub holdem: Option<Holdem>,
+    pub poker: Option<Poker>,
     pub score: Option<ScoreBook>,
     pub events: Vec<Value>,
 }
@@ -247,6 +250,7 @@ impl Room {
             start_credits: self.start_credits,
             rev: self.rev,
             deadline_ms: self.deadline_ms,
+            paused_at: self.paused_at,
             settle_reported: self.settle_reported,
             match_seq: self.match_seq,
             last_deltas: self.last_deltas.clone(),
@@ -254,8 +258,8 @@ impl Room {
             state: self.state.clone(),
             cards: self.cards.clone(),
             board: self.board.clone(),
-            chain: self.chain.clone(),
-            holdem: self.holdem.clone(),
+            ladder: self.ladder.clone(),
+            poker: self.poker.clone(),
             score: self.score.clone(),
             events: self.events.clone(),
         };
@@ -275,7 +279,6 @@ impl Room {
         room.start_credits = snap.start_credits;
         room.rev = snap.rev;
         room.deadline_ms = snap.deadline_ms;
-        room.paused_at = None;
         room.settle_reported = snap.settle_reported;
         room.match_seq = snap.match_seq;
         room.last_deltas = snap.last_deltas;
@@ -283,8 +286,8 @@ impl Room {
         room.state = snap.state;
         room.cards = snap.cards;
         room.board = snap.board;
-        room.chain = snap.chain;
-        room.holdem = snap.holdem;
+        room.ladder = snap.ladder;
+        room.poker = snap.poker;
         room.score = snap.score;
         room.events = snap.events;
         // 座位：房主自己算在线，其余先按掉线处理，30 秒后自动托管。
@@ -304,6 +307,14 @@ impl Room {
                 }
             }
         }
+        // 暂停时钟跟座位上的暂停标记必须一致：有人挂着就继续停表，
+        // 没人挂着（快照里标记丢了）就别留一个假的暂停时刻。
+        let any_paused = members.iter().flatten().any(|m| m.paused);
+        room.paused_at = if any_paused {
+            Some(snap.paused_at.unwrap_or(now))
+        } else {
+            None
+        };
         room.members = members;
         Ok(room)
     }
@@ -331,8 +342,8 @@ impl Room {
             state: None,
             cards: None,
             board: None,
-            chain: None,
-            holdem: None,
+            ladder: None,
+            poker: None,
             rev: 0,
             deadline_ms: 0,
             paused_at: None,
@@ -487,11 +498,11 @@ impl Room {
         let Some(v2) = self.selected() else {
             return Err("还没有下载任何玩法".into());
         };
-        if v2.extra.get("chain").is_some() {
-            return Ok(Kind::Chain(v2.clone()));
+        if v2.extra.get("ladder").is_some() {
+            return Ok(Kind::Ladder(v2.clone()));
         }
-        if v2.extra.get("holdem").is_some() {
-            return Ok(Kind::Holdem(v2.clone()));
+        if v2.extra.get("poker").is_some() {
+            return Ok(Kind::Poker(v2.clone()));
         }
         if v2.board.is_some() {
             if !crate::board::board_playable(v2) {
@@ -923,18 +934,18 @@ impl Room {
                     },
                 );
             }
-            Kind::Chain(cfg) => {
+            Kind::Ladder(cfg) => {
                 let mut bytes = [0u8; 8];
                 bytes.copy_from_slice(&seed[..8]);
-                let mut g = Chain::new(&cfg, n as usize, u64::from_le_bytes(bytes));
+                let mut g = Ladder::new(&cfg, n as usize, u64::from_le_bytes(bytes));
                 g.start()?;
                 self.prime_credits();
                 self.deadline_ms = now + 45_000;
                 self.state = None;
                 self.cards = None;
                 self.board = None;
-                self.holdem = None;
-                self.chain = Some(g);
+                self.poker = None;
+                self.ladder = Some(g);
                 self.push(
                     None,
                     Msg::Event {
@@ -943,18 +954,18 @@ impl Room {
                     },
                 );
             }
-            Kind::Holdem(cfg) => {
+            Kind::Poker(cfg) => {
                 let mut bytes = [0u8; 8];
                 bytes.copy_from_slice(&seed[..8]);
-                let mut g = Holdem::new(&cfg, n as usize, u64::from_le_bytes(bytes));
+                let mut g = Poker::new(&cfg, n as usize, u64::from_le_bytes(bytes));
                 g.start()?;
                 self.prime_credits();
                 self.deadline_ms = now + 30_000;
                 self.state = None;
                 self.cards = None;
                 self.board = None;
-                self.chain = None;
-                self.holdem = Some(g);
+                self.ladder = None;
+                self.poker = Some(g);
                 self.push(
                     None,
                     Msg::Event {
@@ -1051,8 +1062,8 @@ impl Room {
         self.state = None;
         self.cards = None;
         self.board = None;
-        self.chain = None;
-        self.holdem = None;
+        self.ladder = None;
+        self.poker = None;
         self.events.clear();
         self.settle_reported = false;
         self.deadline_ms = 0;
@@ -1159,7 +1170,7 @@ impl Room {
             self.broadcast_state();
             return Ok(());
         }
-        if self.chain.is_some() {
+        if self.ladder.is_some() {
             let id = act
                 .get("act")
                 .and_then(|v| v.as_str())
@@ -1172,7 +1183,7 @@ impl Room {
                 .to_string();
             let left;
             let over = {
-                let g = self.chain.as_mut().expect("刚查过");
+                let g = self.ladder.as_mut().expect("刚查过");
                 match id.as_str() {
                     "play" => g.play(seat, &card)?,
                     "draw" => g.draw(seat)?,
@@ -1188,11 +1199,11 @@ impl Room {
                 over,
                 now,
                 45,
-                json!({"ev":"chain","seat":seat,"act":id,"left":left}),
+                json!({"ev":"ladder","seat":seat,"act":id,"left":left}),
             );
             return Ok(());
         }
-        if self.holdem.is_some() {
+        if self.poker.is_some() {
             let id = act
                 .get("act")
                 .and_then(|v| v.as_str())
@@ -1200,7 +1211,7 @@ impl Room {
                 .to_string();
             let arg = act.get("amount").and_then(|v| v.as_i64()).unwrap_or(0);
             let over = {
-                let g = self.holdem.as_mut().expect("刚查过");
+                let g = self.poker.as_mut().expect("刚查过");
                 g.act(seat, &id, arg)?;
                 g.stage() == TableStage::Over
             };
@@ -1210,7 +1221,7 @@ impl Room {
                 over,
                 now,
                 30,
-                json!({"ev":"holdem","seat":seat,"act":id,"amount":arg}),
+                json!({"ev":"poker","seat":seat,"act":id,"amount":arg}),
             );
             return Ok(());
         }
@@ -1356,7 +1367,7 @@ impl Room {
             self.out.extend(frames);
             return;
         }
-        if let Some(g) = self.chain.as_ref() {
+        if let Some(g) = self.ladder.as_ref() {
             let rev = self.rev;
             let deadline = self.deadline_ms;
             let seats = self.occupied();
@@ -1391,7 +1402,7 @@ impl Room {
             self.out.extend(frames);
             return;
         }
-        if let Some(h) = self.holdem.as_ref() {
+        if let Some(h) = self.poker.as_ref() {
             let rev = self.rev;
             let deadline = self.deadline_ms;
             let seats = self.occupied();
@@ -1574,11 +1585,11 @@ impl Room {
             return;
         }
         // 憋七/德州：到点替当前这人动一手（能接就接、接不上就过；能过牌就过、不然跟注）。
-        if self.chain.is_some() || self.holdem.is_some() {
+        if self.ladder.is_some() || self.poker.is_some() {
             // 已经打完的局不要再自动动作：auto_move 会返回 None，然后被当成"过牌"重试。
-            let over = if let Some(g) = &self.chain {
+            let over = if let Some(g) = &self.ladder {
                 g.result().is_some()
-            } else if let Some(g) = &self.holdem {
+            } else if let Some(g) = &self.poker {
                 g.stage() != crate::table::Stage::Playing
             } else {
                 false
@@ -1589,14 +1600,14 @@ impl Room {
             if self.deadline_ms == 0 || now < self.deadline_ms {
                 return;
             }
-            let seat = if let Some(g) = &self.chain {
+            let seat = if let Some(g) = &self.ladder {
                 g.turn()
-            } else if let Some(g) = &self.holdem {
+            } else if let Some(g) = &self.poker {
                 g.turn()
             } else {
                 return;
             };
-            let act = if let Some(g) = &self.chain {
+            let act = if let Some(g) = &self.ladder {
                 match g.auto_move() {
                     Some((id, opts)) => {
                         let mut v = json!({"act": id});
@@ -1607,7 +1618,7 @@ impl Room {
                     }
                     None => json!({"act":"pass"}),
                 }
-            } else if let Some(g) = &self.holdem {
+            } else if let Some(g) = &self.poker {
                 match g.auto_move() {
                     Some((id, _)) => json!({"act": id}),
                     None => json!({"act":"check"}),
@@ -1839,10 +1850,10 @@ impl Room {
     }
 
     pub fn outcome_json(&self) -> Option<Value> {
-        if let Some(g) = &self.chain {
+        if let Some(g) = &self.ladder {
             return g.outcome_json();
         }
-        if let Some(g) = &self.holdem {
+        if let Some(g) = &self.poker {
             return g.outcome_json();
         }
         if let Some(b) = &self.board {
@@ -1947,40 +1958,45 @@ impl Room {
         self.last_deltas = acc.into_iter().filter(|(_, d)| *d != 0).collect();
     }
 
-    /// 憋七 / 德州的结算：按各自引擎算出来的账走，都是零和。
+    /// 接龙 / 扑克的结算：按各自引擎算出来的账走，都是零和。
     /// 憋七=每张剩牌 1 分，赢家（剩得最少的）收池；德州=赢家收底池，其他人付自己投进去的。
-    fn apply_chain_or_holdem_settlement(&mut self) {
+    fn apply_round_settlement(&mut self) {
         self.last_deltas.clear();
         if self.credits.len() != self.members.len() {
             return;
         }
         let mut debts: Vec<(u8, i64)> = Vec::new();
         let mut winners: Vec<u8> = Vec::new();
-        // 结算公式由配置的 `chain.settle` 决定，底分在这里只当参数用。
+        // 结算公式由配置的 `ladder.settle` 决定，底分在这里只当参数用。
         let stake = self.stake().max(0);
         let mode = self
             .selected()
-            .map(|c| c.chain_spec().settle)
+            .map(|c| c.ladder_spec()
+                .map(|s| s.settle)
+                .unwrap_or_else(|| "per_card_plus_stake".into()))
             .unwrap_or_else(|| "per_card_plus_stake".into());
-        if let Some(g) = &self.chain {
+        if let Some(g) = &self.ladder {
             let Some((remaining, win, per)) = g.result() else {
                 return;
             };
+            // 憋一手（牌堆空了还没牌可接）按配置另罚，跟剩牌分开算。
+            let blocked_cost = g.blocked_cost();
+            let blocked = g.blocked_counts();
             for (seat, left) in remaining.iter().enumerate() {
-                if *left > 0 {
-                    let owe = match mode.as_str() {
-                        "per_card" => left * per,
-                        "per_card_times_stake" => left * per * stake,
-                        "stake" => stake,
-                        _ => left * per + stake,
-                    };
-                    if owe > 0 {
-                        debts.push((seat as u8, owe));
-                    }
+                let base = match mode.as_str() {
+                    "per_card" => left * per,
+                    "per_card_times_stake" => left * per * stake,
+                    "stake" => stake,
+                    _ => left * per + stake,
+                };
+                let stuck = blocked.get(seat).copied().unwrap_or(0) * blocked_cost;
+                let owe = base + stuck;
+                if owe > 0 {
+                    debts.push((seat as u8, owe));
                 }
             }
             winners = win;
-        } else if let Some(g) = &self.holdem {
+        } else if let Some(g) = &self.poker {
             let Some((win, _pot, paid)) = g.result() else {
                 return;
             };
@@ -2123,12 +2139,12 @@ impl Room {
             self.broadcast_state();
             return Some(v);
         }
-        if self.chain.is_some() || self.holdem.is_some() {
+        if self.ladder.is_some() || self.poker.is_some() {
             if self.settle_reported {
                 return None;
             }
             let mut v = self.outcome_json()?;
-            self.apply_chain_or_holdem_settlement();
+            self.apply_round_settlement();
             self.settle_reported = true;
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("credits".into(), json!(self.credits));
@@ -2230,7 +2246,7 @@ impl Room {
             }
             return Some(v);
         }
-        if let Some(g) = &self.chain {
+        if let Some(g) = &self.ladder {
             let mut v = g.view(seat);
             if !self.credits.is_empty() {
                 if let Some(obj) = v.as_object_mut() {
@@ -2239,7 +2255,7 @@ impl Room {
             }
             return Some(v);
         }
-        if let Some(g) = &self.holdem {
+        if let Some(g) = &self.poker {
             let mut v = g.view(seat);
             if !self.credits.is_empty() {
                 if let Some(obj) = v.as_object_mut() {
@@ -2268,7 +2284,7 @@ impl Room {
     }
 
     pub fn phase(&self) -> Phase {
-        if self.cards.is_some() || self.board.is_some() || self.chain.is_some() || self.holdem.is_some()
+        if self.cards.is_some() || self.board.is_some() || self.ladder.is_some() || self.poker.is_some()
         {
             return Phase::Settle;
         }
@@ -2294,8 +2310,8 @@ impl Room {
         self.state.is_some()
             || self.cards.is_some()
             || self.board.is_some()
-            || self.chain.is_some()
-            || self.holdem.is_some()
+            || self.ladder.is_some()
+            || self.poker.is_some()
     }
 
     pub fn seats_json(&self) -> Value {
@@ -2407,7 +2423,7 @@ mod tests {
         room.start(now).unwrap();
         for _ in 0..400 {
             let (seat, act) = {
-                let g = match room.holdem.as_ref() {
+                let g = match room.poker.as_ref() {
                     Some(g) => g,
                     None => break,
                 };
@@ -2424,20 +2440,25 @@ mod tests {
             let _ = room.action(seat, act, now);
         }
         assert!(
-            room.holdem.as_ref().map(|g| g.stage()) == Some(TableStage::Over),
+            room.poker.as_ref().map(|g| g.stage()) == Some(TableStage::Over),
             "两家一直过牌也该走到摊牌"
         );
         room.out.clear();
         assert!(room.settled_view().is_some(), "结算视图要有");
+        // 平池（两家牌一样大）时没有增减可推，所以只硬性要求最终余额；
+        // 有增减的局，增减也必须一帧带过去。
+        let had_deltas = !room.last_deltas.is_empty();
         let mut seen = false;
         for (_, msg) in room.out.drain(..) {
             if let Msg::State { view, .. } = msg {
-                if view.get("deltas").is_some() && view.get("credits").is_some() {
+                if view.get("credits").is_some()
+                    && (!had_deltas || view.get("deltas").is_some())
+                {
                     seen = true;
                 }
             }
         }
-        assert!(seen, "结算后得给客人推一帧带 deltas 的牌桌");
+        assert!(seen, "结算后得给客人推一帧带最终余额（和增减）的牌桌");
     }
 
     #[test]
@@ -2450,7 +2471,7 @@ mod tests {
             room.join(&format!("客{i}"), i as i64 * 10).unwrap();
         }
         room.start(1_000).unwrap();
-        let g = room.chain.as_ref().unwrap();
+        let g = room.ladder.as_ref().unwrap();
         let hand: usize = (0..6u8)
             .map(|s| g.view(s)["hand"].as_array().unwrap().len())
             .sum();
@@ -2461,8 +2482,8 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|c| c["suit"] == "spade" && c["rank"] == 7)),
-            "头家手里得有一张黑桃 7 才能开链"
+                .any(|c| c["rank"] == 7)),
+            "发完牌桌上得有一张 7，才能开链"
         );
     }
 
@@ -2486,35 +2507,36 @@ mod tests {
 
         // 四个人轮流按引擎给的合法牌走，直到谁也接不上。
         for _ in 0..2_000 {
-            let turn = room.chain.as_ref().unwrap().turn();
-            let legal = room.chain.as_ref().unwrap().legal_ids(turn);
+            let turn = room.ladder.as_ref().unwrap().turn();
+            let legal = room.ladder.as_ref().unwrap().legal_ids(turn);
             let act = match legal.first() {
                 Some(id) => json!({"act":"play","card":id}),
-                None if room.chain.as_ref().unwrap().pile_len() > 0 => json!({"act":"draw"}),
+                None if room.ladder.as_ref().unwrap().pile_len() > 0 => json!({"act":"draw"}),
                 None => json!({"act":"pass"}),
             };
             now += 1_000;
             let _ = room.action(turn, act, now);
-            if room.chain.as_ref().map(|g| g.stage()) == Some(TableStage::Over) {
+            if room.ladder.as_ref().map(|g| g.stage()) == Some(TableStage::Over) {
                 break;
             }
         }
         assert_eq!(
-            room.chain.as_ref().map(|g| g.stage()),
+            room.ladder.as_ref().map(|g| g.stage()),
             Some(TableStage::Over),
             "全部接不上就该收局"
         );
-        // 结算前把该付的账算出来：每家 min(剩牌数 × 1 + 底分 10, 手头积分)。
-        let (remaining, winners) = {
-            let (r, w, _) = room.chain.as_ref().unwrap().result().unwrap();
-            (r, w)
+        // 结算前把该付的账算出来：每家 min(剩牌数 × 1 + 憋牌罚分 + 底分 10, 手头积分)。
+        let (remaining, winners, blocked) = {
+            let g = room.ladder.as_ref().unwrap();
+            let (r, w, _) = g.result().unwrap();
+            (r, w, g.blocked_counts().to_vec())
         };
         let before_credits = room.credits.clone();
         let expected: i64 = remaining
             .iter()
             .enumerate()
             .filter(|(i, _)| !winners.contains(&(*i as u8)))
-            .map(|(i, left)| (left + 10).min(before_credits[i].max(0)))
+            .map(|(i, left)| (left + blocked[i] + 10).min(before_credits[i].max(0)))
             .sum();
         let before: i64 = room.credits.iter().sum();
         let _ = room.settled_view();
@@ -2539,16 +2561,16 @@ mod tests {
         let mut now = 1_000i64;
         room.start(now).unwrap();
         for _ in 0..500 {
-            let turn = room.holdem.as_ref().unwrap().turn();
-            let call = room.holdem.as_ref().unwrap().to_call(turn);
+            let turn = room.poker.as_ref().unwrap().turn();
+            let call = room.poker.as_ref().unwrap().to_call(turn);
             let act = if call > 0 { json!({"act":"call"}) } else { json!({"act":"check"}) };
             now += 1_000;
             let _ = room.action(turn, act, now);
-            if room.holdem.as_ref().map(|g| g.stage()) == Some(TableStage::Over) {
+            if room.poker.as_ref().map(|g| g.stage()) == Some(TableStage::Over) {
                 break;
             }
         }
-        let over = room.holdem.as_ref().map(|g| g.stage()) == Some(TableStage::Over);
+        let over = room.poker.as_ref().map(|g| g.stage()) == Some(TableStage::Over);
         assert!(over, "一路过牌/跟注也该走到摊牌");
         let before: i64 = room.credits.iter().sum();
         let _ = room.settled_view();
@@ -2901,6 +2923,35 @@ mod tests {
         // 在线的人保留准备状态，直接能再开一局。
         assert!(room.lobby_seats()[1].ready);
         assert!(room.start(0).is_ok(), "回大厅后应该还能再开一局");
+    }
+
+    #[test]
+    fn snapshot_keeps_pause_state_and_clock() {
+        // App 被杀再拉起来：暂停标记和暂停时钟要一起活过来，不然牌桌停着、计时器却在跑。
+        let mut room = Room::new(cfg(), "112233".into(), "房主", 0);
+        room.set_games(crate::fixtures::v2_games(&["uno"]));
+        room.join("客1", 0).unwrap();
+        room.select_game("uno").unwrap();
+        room.start(1_000).unwrap();
+        room.set_paused(1, true, 2_000);
+        assert!(room.paused_at.is_some());
+
+        let snap = room.dump();
+        let restored = Room::restore(room.cfg.clone(), snap, "房主", 5_000).unwrap();
+        assert!(
+            restored.members[1].as_ref().map(|m| m.paused).unwrap_or(false),
+            "快照里暂停的人，恢复后还是暂停"
+        );
+        assert!(restored.paused_at.is_some(), "暂停时钟要跟着恢复");
+
+        // 反方向：没人暂停的房间恢复后不能留下假暂停。
+        let mut room = Room::new(cfg(), "445566".into(), "房主", 0);
+        room.set_games(crate::fixtures::v2_games(&["uno"]));
+        room.join("客1", 0).unwrap();
+        room.select_game("uno").unwrap();
+        room.start(1_000).unwrap();
+        let restored = Room::restore(room.cfg.clone(), room.dump(), "房主", 5_000).unwrap();
+        assert!(restored.paused_at.is_none(), "没人暂停就别开着一个停表时刻");
     }
 
     #[test]

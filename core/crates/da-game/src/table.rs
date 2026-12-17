@@ -841,7 +841,69 @@ fn match_pattern(
         if body.is_none() || kicker_total != mm {
             return None;
         }
+        // 可选约束：带牌必须正好是 `pairs` 个对子（四带两对）。
+        if let Some(pairs) = k.get("pairs").and_then(|v| v.as_u64()) {
+            let Some(b) = body else { return None };
+            let mut n_pairs = 0u64;
+            for (rank, cnt) in counts {
+                if *rank == b {
+                    continue;
+                }
+                if *cnt != 2 {
+                    return None;
+                }
+                n_pairs += 1;
+            }
+            if n_pairs != pairs {
+                return None;
+            }
+        }
         return body;
+    }
+    if let Some(w) = m.get("run_wings") {
+        // 三顺 + 同数量的单牌（或对牌）：飞机带翅膀。
+        let min = w.get("min").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+        let wings = w.get("wings").and_then(|v| v.as_str()).unwrap_or("single");
+        let exclude: Vec<i64> = w
+            .get("exclude")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+            .unwrap_or_default();
+        let candidates: Vec<i64> = counts
+            .iter()
+            .filter(|(r, c)| **c >= 3 && !exclude.contains(r))
+            .map(|(r, _)| *r)
+            .collect();
+        let mut best: Option<i64> = None;
+        for start in 0..candidates.len() {
+            let mut seq = vec![candidates[start]];
+            let mut i = start + 1;
+            while i < candidates.len() && candidates[i] == seq[seq.len() - 1] + 1 {
+                seq.push(candidates[i]);
+                i += 1;
+            }
+            for k in (min..=seq.len()).rev() {
+                let body = &seq[..k];
+                let mut rest: BTreeMap<i64, usize> = counts.clone();
+                for r in body {
+                    if let Some(c) = rest.get_mut(r) {
+                        *c -= 3;
+                    }
+                }
+                rest.retain(|_, c| *c > 0);
+                let total: usize = rest.values().sum();
+                let ok = if wings == "pair" {
+                    total == k * 2 && rest.len() == k && rest.values().all(|c| *c == 2)
+                } else {
+                    total == k
+                };
+                if ok {
+                    let key = *body.last().unwrap();
+                    best = Some(best.map_or(key, |b| b.max(key)));
+                }
+            }
+        }
+        return best;
     }
     if let Some(r) = m.get("run") {
         let min = r.get("min").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
@@ -989,6 +1051,100 @@ mod tests {
 
         // 3 到 7 里夹了张 2 之类的不成顺子就认不出来。
         assert!(classify(&cfg, vec![c("S3", 3), c("S4", 4), c("S6", 6)]).is_none());
+    }
+
+    #[test]
+    fn classify_four_two_and_plane_wings() {
+        let cfg = doudizhu();
+        let c = |id: &str, rank: i64| Card {
+            id: id.into(),
+            suit: "spade".into(),
+            rank,
+            attrs: BTreeMap::new(),
+        };
+        // 四带二：四张 + 两张单牌，以及四张 + 两个对子，都各自成牌型。
+        let four_two = classify(
+            &cfg,
+            vec![
+                c("S5", 5),
+                c("H5", 5),
+                c("C5", 5),
+                c("D5", 5),
+                c("S3", 3),
+                c("H8", 8),
+            ],
+        )
+        .unwrap();
+        assert_eq!(four_two.pattern, "four_two");
+        assert_eq!(four_two.key, 5);
+
+        let four_two_pairs = classify(
+            &cfg,
+            vec![
+                c("S5", 5),
+                c("H5", 5),
+                c("C5", 5),
+                c("D5", 5),
+                c("S3", 3),
+                c("H3", 3),
+                c("S8", 8),
+                c("H8", 8),
+            ],
+        )
+        .unwrap();
+        assert_eq!(four_two_pairs.pattern, "four_two_pairs");
+
+        // 飞机带单：333444 + 两张单牌。
+        let plane_single = classify(
+            &cfg,
+            vec![
+                c("S3", 3),
+                c("H3", 3),
+                c("C3", 3),
+                c("S4", 4),
+                c("H4", 4),
+                c("C4", 4),
+                c("S9", 9),
+                c("H11", 11),
+            ],
+        )
+        .unwrap();
+        assert_eq!(plane_single.pattern, "plane_single");
+        assert_eq!(plane_single.key, 4);
+
+        // 飞机带对：333444 + 两个对子。
+        let plane_pair = classify(
+            &cfg,
+            vec![
+                c("S3", 3),
+                c("H3", 3),
+                c("C3", 3),
+                c("S4", 4),
+                c("H4", 4),
+                c("C4", 4),
+                c("S9", 9),
+                c("H9", 9),
+                c("S11", 11),
+                c("H11", 11),
+            ],
+        )
+        .unwrap();
+        assert_eq!(plane_pair.pattern, "plane_pair");
+
+        // 三顺不带翅膀仍然是 plane。
+        let plane = classify(
+            &cfg,
+            vec![
+                c("S3", 3),
+                c("H3", 3),
+                c("C3", 3),
+                c("S4", 4),
+                c("H4", 4),
+                c("C4", 4),
+            ],
+        )
+        .unwrap();
+        assert_eq!(plane.pattern, "plane");
     }
 
     #[test]

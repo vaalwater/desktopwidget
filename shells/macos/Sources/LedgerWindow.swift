@@ -314,6 +314,8 @@ enum LedgerFileRef {
         /// 内容相同就该相同，不用区分是哪一份。
         let key: String
         let name: String
+        /// 内容字节数。只用来少算几次哈希：大小不一样内容必然不一样，老链接没有这个参数照常能用。
+        let size: Int?
 
         var isImage: Bool {
             Self.imageExts.contains((name as NSString).pathExtension.lowercased())
@@ -332,7 +334,7 @@ enum LedgerFileRef {
             items.first(where: { $0.name == name })?.value.flatMap { $0.isEmpty ? nil : $0 }
         }
         guard let key = value("key"), let name = value("name") else { return nil }
-        return Ref(key: key, name: name)
+        return Ref(key: key, name: name, size: value("size").flatMap { Int($0) })
     }
 
     static func make(path: String) -> String {
@@ -342,36 +344,51 @@ enum LedgerFileRef {
         let n = name.addingPercentEncoding(withAllowedCharacters: allowed) ?? name
         guard let key = digest(path) else { return "" }
         RefIndex.remember(key: key, path: path)
-        return "\(prefix)?name=\(n)&key=\(key)"
+        let size = fileSize(path).map { "&size=\($0)" } ?? ""
+        return "\(prefix)?name=\(n)&key=\(key)\(size)"
+    }
+
+    /// 文件字节数；拿不到就返回 nil（此时只能老老实实算哈希）。
+    static func fileSize(_ path: String) -> Int? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        return (attrs[.size] as? NSNumber)?.intValue
     }
 
     /// 这个引用在本机能不能打开，能的话打开哪一份。
     ///
-    /// 顺序：原路径还在就直接用；否则按内容 hash 在自己认识的本地文件里找；
-    /// 再不行按文件名（有 hash 就核 hash、没有就核大小）扫收件目录。
+    /// 顺序：索引里记着路径且文件还在就直接用；否则扫收件目录——先看同名（含「xx (1)」变体），
+    /// 再整目录比内容。
+    ///
+    /// 比内容前先比大小：链接里带了 `size` 时，大小不一样的文件直接跳过，不用读盘算 SHA-256。
+    /// 大小相同内容必然相同、大小不同内容必然不同，所以这一步不会漏判。
+    /// 老链接没有 `size`，就退化成对候选文件逐个算哈希。
     static func resolve(_ ref: Ref) -> URL? {
         if let path = RefIndex.path(for: ref.key), FileManager.default.fileExists(atPath: path) {
             return URL(fileURLWithPath: path)
         }
-        // 索引里没有（多半是另一台设备刚传过来的）：先去收件目录按名字找，再核内容；
-        // 名字对不上的（存成了「xx (1).pdf」之类）就整目录逐个核，数量很少，不算慢。
         let target = baseName(ref.name)
         for dir in searchDirs() {
             guard let items = try? FileManager.default.contentsOfDirectory(
                 at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
             ) else { continue }
             let named = items.filter { baseName($0.lastPathComponent) == target }
-            for item in named where digest(item.path) == ref.key {
+            for item in named where matches(item, ref) {
                 RefIndex.remember(key: ref.key, path: item.path)
                 return item
             }
             for item in items where !named.contains(item) {
-                guard digest(item.path) == ref.key else { continue }
+                guard matches(item, ref) else { continue }
                 RefIndex.remember(key: ref.key, path: item.path)
                 return item
             }
         }
         return nil
+    }
+
+    /// 先看大小（便宜），再算哈希（贵）；大小对不上就没必要读文件了。
+    private static func matches(_ url: URL, _ ref: Ref) -> Bool {
+        if let want = ref.size, fileSize(url.path) != want { return false }
+        return digest(url.path) == ref.key
     }
 
     /// 分块算 SHA-256，别把整个文件读进内存。

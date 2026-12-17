@@ -169,55 +169,62 @@ struct ImageBubble: View {
     var thumbnail: UIImage?
     var onOpen: (() -> Void)?
 
+    /// 发图时一起写的那句话。跟图片是同一条消息，不能画在图片上被图盖住。
+    private var note: String? {
+        let n = (job.note ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return n.isEmpty ? nil : n
+    }
+
     var body: some View {
         Button {
             onOpen?()
         } label: {
-            ZStack {
-                if let thumbnail {
-                    Image(uiImage: thumbnail)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    VStack(spacing: 6) {
-                        Image(systemName: "photo")
-                            .font(.system(size: 26))
-                        Text(job.fileName)
-                            .font(.caption2)
-                            .lineLimit(1)
+            VStack(spacing: 0) {
+                Group {
+                    if let thumbnail {
+                        Image(uiImage: thumbnail)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        ZStack {
+                            Color(.tertiarySystemFill)
+                            Image(systemName: "photo")
+                                .font(.system(size: 26))
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    .foregroundStyle(.secondary)
                 }
+                .frame(width: 210, height: 150)
+                .clipped()
 
-                VStack {
-                    Spacer()
-                    VStack(alignment: .leading, spacing: 2) {
-                        // 发图时一起写的留言要跟图片绑在一起显示，不然会被当成另一条消息。
-                        if let note = job.note, !note.isEmpty {
-                            Text(note)
-                                .font(.system(size: 11))
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        HStack {
-                            Text(job.fileName)
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(1)
-                                .foregroundStyle(.white)
-                            Spacer()
-                            Text(job.sizeLabel)
-                                .font(.system(size: 10))
-                                .foregroundStyle(.white.opacity(0.85))
-                        }
+                // 图片下面单独一条深色底：留言 + 文件名 + 大小，永远看得见。
+                VStack(alignment: .leading, spacing: 3) {
+                    if let note {
+                        Text(note)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(.black.opacity(0.35))
+                    HStack(spacing: 6) {
+                        Text(job.fileName)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(job.sizeLabel)
+                            .font(.system(size: 9.5))
+                            .fixedSize()
+                    }
+                    .foregroundStyle(.white.opacity(note == nil ? 0.9 : 0.6))
                 }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .frame(width: 210, alignment: .leading)
+                .background(Color(white: 0.13))
             }
-            .frame(width: 210, height: 158)
+            .frame(width: 210)
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)

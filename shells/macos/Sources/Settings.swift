@@ -314,11 +314,20 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     private var hourLabel: NSTextField!
     private var statusLabel: NSTextField!
     private var quickButtons: [SoftButton] = []
+    /// 时间卡片里「固定时间」打开时才显示的两行：滑杆、五个建议时刻。
+    private var sliderRow: NSStackView!
+    private var quickRow: NSStackView!
+    private var liveReset: SoftButton?
     private var statusTimer: Timer?
     private var mapSwitch: TourSwitch!
     private var perfCheck: TourSwitch!
     private var sceneButtons: [SceneTileButton] = []
     private var autoStartCheck: TourSwitch!
+    /// 「存储路径」子页：在同一个窗口里把设置列表换成目录管理，带返回。
+    private var mainScroll: NSScrollView?
+    private var storagePageView: NSView?
+    private var capturePathLabel: NSTextField?
+    private var filesPathLabel: NSTextField?
 
     init(
         shellProvider: @escaping () -> OpaquePointer?,
@@ -428,6 +437,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         scroll.autohidesScrollers = true
         scroll.verticalScrollElasticity = .allowed
         scroll.documentView = doc
+        mainScroll = scroll
         backdrop.addSubview(scroll)
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
@@ -480,6 +490,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         hourSlider.translatesAutoresizingMaskIntoConstraints = false
 
         let sliderRow = NSStackView(views: [hourSlider, hourLabel])
+        self.sliderRow = sliderRow
         sliderRow.orientation = .horizontal
         sliderRow.alignment = .centerY
         sliderRow.spacing = 12
@@ -489,6 +500,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         // 快捷时刻：等宽五格，点了就锁到该时刻。
         let quickTitles = ["日出", "上午", "正午", "傍晚", "夜"]
         let quickStack = NSStackView()
+        self.quickRow = quickStack
         quickStack.orientation = .horizontal
         quickStack.distribution = .fillEqually
         quickStack.spacing = 6
@@ -510,6 +522,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let reset = SoftButton(title: "跟随真实时间", style: .link, target: self, action: #selector(resetToLive))
+        liveReset = reset
         let statusRow = NSStackView(views: [statusLabel, reset])
         statusRow.orientation = .horizontal
         statusRow.alignment = .centerY
@@ -585,26 +598,25 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
             control: autoStartCheck
         ))
 
-        let shortcuts = SoftButton(title: "快捷键设置…", style: .quiet, target: self, action: #selector(openShortcuts))
-        column.addArrangedSubview(leadingRow(shortcuts))
+        column.addArrangedSubview(settingRow(
+            title: "存储路径",
+            detail: "截屏、录屏和收到文件的落盘目录，点开一处改。",
+            control: SoftButton(title: "管理", style: .quiet, target: self, action: #selector(openStoragePaths))
+        ))
 
-        let reset = SoftButton(title: "重新设置", style: .quiet, target: self, action: #selector(resetOnboarding))
-        column.addArrangedSubview(leadingRow(reset))
-        column.addArrangedSubview(noteLabel("重新走一遍昵称、权限和偏好设置。"))
+        column.addArrangedSubview(settingRow(
+            title: "快捷键",
+            detail: "截屏、录屏、备忘和网上邻居的组合键。",
+            control: SoftButton(title: "设置", style: .quiet, target: self, action: #selector(openShortcuts))
+        ))
+
+        column.addArrangedSubview(settingRow(
+            title: "重新设置",
+            detail: "重新走一遍昵称、权限和偏好设置。",
+            control: SoftButton(title: "引导", style: .quiet, target: self, action: #selector(resetOnboarding))
+        ))
 
         return card(containing: column)
-    }
-
-    /// 按钮靠左、右边留白的一行；放在卡片列里不会被拉成整行宽。
-    private func leadingRow(_ view: NSView) -> NSView {
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let row = NSStackView(views: [view, spacer])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 10
-        row.translatesAutoresizingMaskIntoConstraints = false
-        return row
     }
 
     private func makePerfCard() -> NSView {
@@ -715,6 +727,15 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
 
     // MARK: - 数据 <-> 控件
 
+    /// 固定时间关掉时，滑杆、五个建议时刻和「跟随真实时间」一起收起来，只留一行状态。
+    private func updateTimeControls(locked: Bool) {
+        hourSlider.isEnabled = locked
+        sliderRow?.isHidden = !locked
+        quickRow?.isHidden = !locked
+        liveReset?.isHidden = !locked
+        for button in quickButtons { button.isEnabled = locked }
+    }
+
     private func refresh() {
         guard shellProvider() != nil else { return }
 
@@ -725,7 +746,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         let shownHour = locked ? savedHour : currentLocalHour()
         hourSlider.doubleValue = shownHour
         hourLabel.stringValue = hourString(shownHour)
-        hourSlider.isEnabled = locked
+        updateTimeControls(locked: locked)
         updateQuickTitles()
         updateStatus()
         mapSwitch.state = WeatherMapPanel.isCloudMapEnabled ? .on : .off
@@ -824,7 +845,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     @objc private func lockToggled() {
         guard let shell = shellProvider() else { return }
         let locked = lockCheck.state == .on
-        hourSlider.isEnabled = locked
+        updateTimeControls(locked: locked)
         applyHour(locked ? hourSlider.doubleValue : nil, shell: shell)
         updateStatus()
     }
@@ -834,7 +855,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         // 拖动滑杆本身就意味着要锁定时间
         if lockCheck.state == .off {
             lockCheck.state = .on
-            hourSlider.isEnabled = true
+            updateTimeControls(locked: true)
         }
         hourLabel.stringValue = hourString(hourSlider.doubleValue)
         applyHour(hourSlider.doubleValue, shell: shell)
@@ -852,7 +873,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         default: hour = 22
         }
         lockCheck.state = .on
-        hourSlider.isEnabled = true
+        updateTimeControls(locked: true)
         hourSlider.doubleValue = hour
         hourLabel.stringValue = hourString(hour)
         applyHour(hour, shell: shell)
@@ -862,7 +883,7 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
     @objc private func resetToLive() {
         guard let shell = shellProvider() else { return }
         lockCheck.state = .off
-        hourSlider.isEnabled = false
+        updateTimeControls(locked: false)
         applyHour(nil, shell: shell)
         updateStatus()
     }
@@ -871,6 +892,192 @@ final class SettingsPanel: NSObject, NSWindowDelegate {
         let index = min(max(sender.tag, 0), sceneButtons.count - 1)
         onSceneChanged(index)
         updateSceneButtons()
+    }
+
+    // MARK: - 存储路径子页
+
+    @objc private func openStoragePaths() {
+        guard let backdrop = panel?.contentView else { return }
+        if storagePageView == nil {
+            storagePageView = buildStoragePage()
+        }
+        guard let page = storagePageView else { return }
+        if page.superview == nil {
+            backdrop.addSubview(page)
+            NSLayoutConstraint.activate([
+                page.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
+                page.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
+                page.topAnchor.constraint(equalTo: backdrop.topAnchor),
+                page.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor),
+            ])
+        }
+        mainScroll?.isHidden = true
+        page.isHidden = false
+        refreshStorageSheet()
+    }
+
+    @objc private func hideStoragePage() {
+        storagePageView?.isHidden = true
+        mainScroll?.isHidden = false
+    }
+
+    private func buildStoragePage() -> NSView {
+        let root = NSView()
+        root.translatesAutoresizingMaskIntoConstraints = false
+
+        let back = SoftButton(title: "‹ 返回", style: .quiet, target: self, action: #selector(hideStoragePage))
+        let title = NSTextField(labelWithString: "存储路径")
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.textColor = .labelColor
+        title.translatesAutoresizingMaskIntoConstraints = false
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let header = NSStackView(views: [back, title, spacer])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 10
+        header.translatesAutoresizingMaskIntoConstraints = false
+
+        let captureSection = makeStorageSection(
+            caption: "截屏 / 录屏",
+            hint: "截图窗口点「存储」、录屏另存为都默认到这里。",
+            buttons: [
+                SoftButton(title: "修改…", style: .quiet, target: self, action: #selector(changeCaptureDir)),
+                SoftButton(title: "打开", style: .quiet, target: self, action: #selector(openCaptureDir)),
+                SoftButton(title: "恢复默认", style: .quiet, target: self, action: #selector(resetCaptureDir)),
+            ]
+        )
+        capturePathLabel = captureSection.pathLabel
+
+        let filesSection = makeStorageSection(
+            caption: "文件接收",
+            hint: "对方发来的图片、文件都存进这个文件夹。",
+            buttons: [
+                SoftButton(title: "修改…", style: .quiet, target: self, action: #selector(changeReceiveDir)),
+                SoftButton(title: "打开", style: .quiet, target: self, action: #selector(openReceiveDir)),
+            ]
+        )
+        filesPathLabel = filesSection.pathLabel
+
+        let column = NSStackView(views: [header, captureSection.view, filesSection.view])
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 14
+        column.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(column)
+
+        NSLayoutConstraint.activate([
+            column.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            column.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+            column.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
+            header.widthAnchor.constraint(equalTo: column.widthAnchor),
+            captureSection.view.widthAnchor.constraint(equalTo: column.widthAnchor),
+            filesSection.view.widthAnchor.constraint(equalTo: column.widthAnchor),
+        ])
+        return root
+    }
+
+    /// 子页里的一个目录区块：小标题 + 路径 + 几个按钮。
+    private func makeStorageSection(caption: String, hint: String, buttons: [NSView]) -> (view: NSView, pathLabel: NSTextField) {
+        let head = NSTextField(labelWithString: caption)
+        head.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        head.textColor = .secondaryLabelColor
+        head.translatesAutoresizingMaskIntoConstraints = false
+
+        let path = noteLabel("")
+        path.font = .systemFont(ofSize: 11.5)
+        path.lineBreakMode = .byTruncatingMiddle
+        path.maximumNumberOfLines = 1
+
+        let tip = noteLabel(hint)
+        tip.font = .systemFont(ofSize: 11)
+
+        let row = NSStackView(views: buttons)
+        row.orientation = .horizontal
+        row.spacing = 6
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let column = NSStackView(views: [head, path, row, tip])
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 6
+        column.translatesAutoresizingMaskIntoConstraints = false
+        path.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        tip.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+
+        let card = SettingsCardView()
+        card.addSubview(column)
+        NSLayoutConstraint.activate([
+            column.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            column.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
+            column.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            column.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+        ])
+        return (card, path)
+    }
+
+    private func refreshStorageSheet() {
+        let capture = CaptureOutput.directory.path
+        capturePathLabel?.stringValue = CaptureOutput.isCustom ? capture : "\(capture)（默认）"
+        let files = currentReceiveDir()
+        filesPathLabel?.stringValue = files.isEmpty ? "（还没设置）" : files
+    }
+
+    private func currentReceiveDir() -> String {
+        guard let shell = shellProvider() else { return "" }
+        var buf = [CChar](repeating: 0, count: 128 * 1024)
+        guard da_transfer_snapshot(shell, &buf, buf.count) == 0 else { return "" }
+        let json = String(cString: buf)
+        guard let data = json.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ""
+        }
+        return obj["receive_dir"] as? String ?? ""
+    }
+
+    @objc private func changeCaptureDir() {
+        // 子页在设置窗口里，目录选择直接走模态，避免再叠一层 sheet。
+        CaptureOutput.chooseDirectory(sheetFor: nil) { [weak self] _ in
+            self?.refreshStorageSheet()
+        }
+    }
+
+    @objc private func resetCaptureDir() {
+        CaptureOutput.setDirectory(nil)
+        refreshStorageSheet()
+    }
+
+    @objc private func openCaptureDir() {
+        NSWorkspace.shared.open(CaptureOutput.directory)
+    }
+
+    @objc private func changeReceiveDir() {
+        guard let shell = shellProvider() else { return }
+        let picker = NSOpenPanel()
+        picker.title = "选择文件接收文件夹"
+        picker.prompt = "用这个"
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.canCreateDirectories = true
+        picker.allowsMultipleSelection = false
+        let dir = currentReceiveDir()
+        if !dir.isEmpty { picker.directoryURL = URL(fileURLWithPath: dir, isDirectory: true) }
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        if url.path.withCString({ da_transfer_set_receive_dir(shell, $0) }) != 0 {
+            let alert = NSAlert()
+            alert.messageText = "这个文件夹不可写"
+            alert.informativeText = "换一个文件夹试试。"
+            alert.runModal()
+            return
+        }
+        refreshStorageSheet()
+    }
+
+    @objc private func openReceiveDir() {
+        let path = currentReceiveDir()
+        guard !path.isEmpty else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
     }
 
     @objc private func openShortcuts() {

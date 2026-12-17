@@ -190,6 +190,30 @@ fn delete_resolution_keeps_row() {
     assert_eq!(row.content.text, "早饭 18");
 }
 
+/// 回归用例：删行之后，那条行上「旧的文本冲突」不该还能把行解回来。
+#[test]
+fn deleting_row_drops_its_other_conflict_cards() {
+    let mut p = Pair::new();
+    let rid = p.ids()[0].clone();
+    // 两端同时改同一行 → 文本冲突。
+    p.a.set_row_text(&rid, "早饭 13", 120, &p.da);
+    p.b.set_row_text(&rid, "早饭 14", 121, &p.db);
+    p.a.merge_remote(&p.b.state(), 130);
+    assert_eq!(p.a.pending_conflicts()[0].field, ConflictField::Text);
+    let cid = p.a.pending_conflicts()[0].id.clone();
+
+    // 冲突还没处置，本机把这行删了。
+    p.a.remove_row(&rid, 140, &p.da);
+    assert!(p.a.row(&rid).unwrap().deleted);
+    assert!(
+        p.a.pending_conflicts().iter().all(|c| c.row_id != rid),
+        "删行后该行的冲突卡都该消失"
+    );
+    // 再拿旧卡片 id 去处置：找不到卡片，也不能把行弄回来。
+    assert!(!p.a.resolve_conflict(&cid, Choice::Theirs, 150, &p.da));
+    assert!(p.a.row(&rid).unwrap().deleted);
+}
+
 #[test]
 fn delete_propagates_as_tombstone() {
     let mut p = Pair::new();

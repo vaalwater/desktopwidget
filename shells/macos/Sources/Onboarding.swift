@@ -142,6 +142,8 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate, NSTextFieldD
     private var citySwitch: TourSwitch?
     private var cityArea: NSView?
     private var cityField: NSTextField?
+    private var captureDirLabel: NSTextField?
+    private var filesDirLabel: NSTextField?
 
     // 观察者
     private var observers: [NSObjectProtocol] = []
@@ -473,6 +475,8 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate, NSTextFieldD
         citySwitch = nil
         cityArea = nil
         cityField = nil
+        captureDirLabel = nil
+        filesDirLabel = nil
     }
 
     private func finish() {
@@ -821,7 +825,12 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate, NSTextFieldD
         stack.addArrangedSubview(cityCard)
         cityCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-        stack.addArrangedSubview(noteLabel("两项设置都会立刻生效，不需要点保存。"))
+        // 存储路径：截屏 / 录屏和收到的文件放哪儿，装好后在设置里也能改。
+        let storageCard = makeStorageCard()
+        stack.addArrangedSubview(storageCard)
+        storageCard.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        stack.addArrangedSubview(noteLabel("设置都会立刻生效；存储路径之后也能在右键菜单 → 设置 里改。"))
         stack.addArrangedSubview(flexibleSpace())
 
         // 回灌当前值：lockHour >= 0 表示已经锁定时间，此时“使用电脑时间”为关。
@@ -832,7 +841,126 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate, NSTextFieldD
         let useFixedCity = WeatherService.useFixedCity()
         locationSwitch.state = useFixedCity ? .off : .on
         updateCityArea()
+        refreshStorageCard()
         return stack
+    }
+
+    // MARK: 存储路径卡（引导页第 4 页）
+
+    /// 一张卡两行：标题在左、当前目录当说明，「修改…」靠右。
+    private func makeStorageCard() -> NSView {
+        let card = makeCard()
+
+        let column = NSStackView()
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 10
+        column.translatesAutoresizingMaskIntoConstraints = false
+
+        let head = NSTextField(labelWithString: "存储路径")
+        head.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        head.textColor = .labelColor
+        column.addArrangedSubview(head)
+
+        let capture = makeStorageRow(title: "截屏 / 录屏", action: #selector(changeCaptureDirInTour))
+        captureDirLabel = capture.path
+        column.addArrangedSubview(capture.row)
+        capture.row.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+
+        let files = makeStorageRow(title: "文件接收", action: #selector(changeFilesDirInTour))
+        filesDirLabel = files.path
+        column.addArrangedSubview(files.row)
+        files.row.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+
+        card.addSubview(column)
+        NSLayoutConstraint.activate([
+            column.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 16),
+            column.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -16),
+            column.topAnchor.constraint(equalTo: card.topAnchor, constant: 14),
+            column.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -14),
+        ])
+        return card
+    }
+
+    private func makeStorageRow(title: String, action: Selector) -> (row: NSView, path: NSTextField) {
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = .systemFont(ofSize: 12.5)
+        titleLabel.textColor = .labelColor
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let button = PillButton(title: "修改…", style: .quiet, target: self, action: action)
+        button.setSmallFont()
+        button.setContentHuggingPriority(.required, for: .horizontal)
+
+        let header = NSStackView(views: [titleLabel, button])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.distribution = .fill
+        header.spacing = 12
+        header.translatesAutoresizingMaskIntoConstraints = false
+
+        let path = NSTextField(labelWithString: "")
+        path.font = .systemFont(ofSize: 11)
+        path.textColor = .tertiaryLabelColor
+        path.lineBreakMode = .byTruncatingMiddle
+        path.alignment = .left
+        path.translatesAutoresizingMaskIntoConstraints = false
+
+        let column = NSStackView(views: [header, path])
+        column.orientation = .vertical
+        column.alignment = .leading
+        column.spacing = 2
+        column.translatesAutoresizingMaskIntoConstraints = false
+        header.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        path.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        return (column, path)
+    }
+
+    private func refreshStorageCard() {
+        let capture = CaptureOutput.directory.path
+        captureDirLabel?.stringValue = CaptureOutput.isCustom ? capture : "\(capture)（默认）"
+        let files = currentReceiveDir()
+        filesDirLabel?.stringValue = files.isEmpty ? "（还没设置）" : files
+    }
+
+    private func currentReceiveDir() -> String {
+        guard let shell = shellProvider() else { return "" }
+        var buf = [CChar](repeating: 0, count: 128 * 1024)
+        guard da_transfer_snapshot(shell, &buf, buf.count) == 0 else { return "" }
+        guard let data = String(cString: buf).data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ""
+        }
+        return obj["receive_dir"] as? String ?? ""
+    }
+
+    @objc private func changeCaptureDirInTour() {
+        CaptureOutput.chooseDirectory(sheetFor: panel) { [weak self] _ in
+            self?.refreshStorageCard()
+        }
+    }
+
+    @objc private func changeFilesDirInTour() {
+        guard let shell = shellProvider() else { return }
+        let picker = NSOpenPanel()
+        picker.title = "选择文件接收文件夹"
+        picker.prompt = "用这个"
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = false
+        picker.canCreateDirectories = true
+        picker.allowsMultipleSelection = false
+        let dir = currentReceiveDir()
+        if !dir.isEmpty { picker.directoryURL = URL(fileURLWithPath: dir, isDirectory: true) }
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        if url.path.withCString({ da_transfer_set_receive_dir(shell, $0) }) != 0 {
+            let alert = NSAlert()
+            alert.messageText = "这个文件夹不可写"
+            alert.informativeText = "换一个文件夹试试。"
+            alert.runModal()
+            return
+        }
+        refreshStorageCard()
     }
 
     /// 设置卡片：标题 + 开关 + 说明 +（可选）展开区。
