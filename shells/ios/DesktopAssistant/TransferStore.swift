@@ -710,6 +710,19 @@ final class TransferStore: ObservableObject {
 
     func clearFinished() {
         guard let session else { return }
+        // 发出的文件另存在 Documents/Sent 里，核心只删接收目录，这里顺手把 Sent 里的也删掉。
+        let sentPath = sentDirectory.standardizedFileURL.path + "/"
+        let recvPath = receiveDirectory.standardizedFileURL.path + "/"
+        for job in snapshot.jobs where job.isDone && !job.favorite && !job.isText && !job.filesCleared {
+            guard let url = localURL(for: job) else { continue }
+            let path = url.standardizedFileURL.path
+            if path.hasPrefix(sentPath) || path.hasPrefix(recvPath) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            LedgerRefIndex.forget(path: path)
+            localPaths.removeValue(forKey: job.id)
+        }
+        saveLocalPaths()
         _ = da_transfer_session_clear_finished(session)
         refresh()
     }
@@ -727,12 +740,16 @@ final class TransferStore: ObservableObject {
     @discardableResult
     func delete(_ job: TransferJob) -> Bool {
         guard let session else { return false }
+        // 记下将被删掉的本机文件路径，删完顺手清掉备忘里的 hash 索引项。
+        let doomedPath = localURL(for: job)?.path
         let rc = job.id.withCString { da_transfer_session_delete_job(session, $0) }
+        if let doomedPath { LedgerRefIndex.forget(path: doomedPath) }
         // 自己发出去的那份本地副本也一起清掉，否则 Sent 里会攒一堆没人认领的文件。
         if rc == 0, let local = localPaths[job.id] {
             if local.path.hasPrefix(sentDirectory.path + "/") {
                 try? FileManager.default.removeItem(at: local)
             }
+            LedgerRefIndex.forget(path: local.path)
             localPaths.removeValue(forKey: job.id)
             saveLocalPaths()
         }
@@ -753,6 +770,8 @@ final class TransferStore: ObservableObject {
         guard let session else { return (0, 0) }
         var files: UInt32 = 0
         let msgs = da_transfer_session_prune(session, days, &files)
+        // 过期清理会物理删文件，把指向已删文件的 hash 索引项一起清掉。
+        LedgerRefIndex.pruneMissing()
         refresh()
         return (Int(max(0, msgs)), Int(files))
     }

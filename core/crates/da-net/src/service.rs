@@ -926,7 +926,8 @@ impl Service {
                 updated_at: now_unix(),
                 envelope_id: None,
                 favorite: false,
-            auto_sent: false,
+                auto_sent: false,
+        files_cleared: false,
             });
             g.dirty = true;
             g.changed();
@@ -1001,6 +1002,7 @@ impl Service {
             envelope_id: None,
             favorite: false,
         auto_sent: false,
+        files_cleared: false,
         });
         g.dirty = true;
         g.notify("received", "已加入文件", &file_name);
@@ -1066,7 +1068,8 @@ impl Service {
                 updated_at: now_unix(),
                 envelope_id: None,
                 favorite: false,
-            auto_sent: false,
+                auto_sent: false,
+        files_cleared: false,
             });
             g.dirty = true;
             g.changed();
@@ -1160,6 +1163,7 @@ impl Service {
                 envelope_id: None,
                 favorite: false,
                 auto_sent: false,
+                files_cleared: false,
             });
             g.dirty = true;
             g.changed();
@@ -1229,11 +1233,33 @@ impl Service {
         true
     }
 
+    /// 文件页的「清空已完成」：只把已完成文件从文件列表隐藏，不删聊天记录，也不删磁盘文件；
+    /// 消息记录（含文件消息）交给保留期清理。
     pub fn clear_finished(&self) {
         let mut g = self.inner.lock().unwrap();
-        g.jobs.retain(|j| !j.state.is_finished() || j.favorite);
-        g.dirty = true;
-        g.changed();
+        let receive = g.receive_dir.clone();
+        let mut touched = false;
+        for j in g.jobs.iter_mut() {
+            if j.state.is_finished()
+                && !j.favorite
+                && j.kind != PayloadKind::Text
+                && !j.files_cleared
+            {
+                // 真正删掉接收目录里的文件，释放空间；只删接收目录内的，不碰用户的其它文件。
+                if let Some(p) = j.save_path.as_deref() {
+                    let path = Path::new(p);
+                    if path.parent() == Some(receive.as_path()) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+                j.files_cleared = true;
+                touched = true;
+            }
+        }
+        if touched {
+            g.dirty = true;
+            g.changed();
+        }
     }
 
     // MARK: - 消息历史 / 收藏 / 保留期
@@ -1927,6 +1953,7 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
                 envelope_id: None,
                 favorite: false,
                 auto_sent: false,
+                files_cleared: false,
             });
             g.dirty = true;
         }
@@ -2061,6 +2088,7 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
             envelope_id: None,
             favorite: false,
         auto_sent: false,
+        files_cleared: false,
         });
         g.dirty = true;
     }
@@ -2167,6 +2195,14 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
         j.transferred = received;
         j.sha256_ok = Some(sha_ok);
         j.save_path = final_path.as_ref().map(|p| p.to_string_lossy().to_string());
+        // 重新收到文件后让它重新出现在文件列表里。
+        if final_path.is_some() {
+            j.files_cleared = false;
+        }
+        // 重新收到文件（例如对方重发同一信封）时，让它重新出现在文件列表里。
+        if j.save_path.is_some() {
+            j.files_cleared = false;
+        }
         j.state = if complete {
             TransferState::Received
         } else {
@@ -2842,6 +2878,7 @@ mod tests {
             envelope_id: None,
             favorite: false,
         auto_sent: false,
+        files_cleared: false,
         });
         g.dirty = true;
     }

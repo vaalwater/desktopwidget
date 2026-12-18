@@ -319,6 +319,9 @@ pub struct TransferJob {
     /// 这条是「离线排队、对方上线后自动补发」的：壳子据此在提醒里列一条「已发送」。
     #[serde(default)]
     pub auto_sent: bool,
+    /// 已从「文件」页清空：只在文件列表里隐藏，聊天记录照常保留，等保留期到期再清理。
+    #[serde(default)]
+    pub files_cleared: bool,
 }
 
 /// 设备列表项（快照 / UI 用，不含密钥材料）。

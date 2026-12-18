@@ -1560,10 +1560,12 @@ struct InboxView: View {
     @State private var showActions = false
     @State private var deleteJob: TransferJob?
     @State private var filter = ""
+    @State private var sparkShowInfo = false
+    @State private var editSpark = false
 
     private var jobs: [TransferJob] {
         let list = store.snapshot.jobs
-            .filter { ($0.isDone || ($0.isOutgoing && $0.isFailed)) && !$0.isText }
+            .filter { ($0.isDone || ($0.isOutgoing && $0.isFailed)) && !$0.isText && !$0.filesCleared }
         switch sort {
         case .time:
             return list.sorted { $0.createdAt > $1.createdAt }
@@ -1592,6 +1594,80 @@ struct InboxView: View {
         return jobs.filter { job in
             tokens.allSatisfy { job.fileName.localizedCaseInsensitiveContains($0) }
         }
+    }
+
+    /// 常驻的「闪念之间」文档：固定在最上面，不可删除；左滑只给「操作」和「说明」。
+    private var sparkRow: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 19))
+                .foregroundStyle(.yellow)
+                .frame(width: 38, height: 38)
+                .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text("闪念之间")
+                        .foregroundStyle(.white)
+                    Text("常驻")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.7))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                }
+                Text("本机文档 · 记下闪过的词句")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.55))
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            editSpark = true
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button {
+                sparkShowInfo = true
+            } label: {
+                Label("说明", systemImage: "info.circle")
+            }
+            .tint(.gray)
+            Button {
+                actionJob = sparkJob
+                showActions = true
+            } label: {
+                Label("操作", systemImage: "ellipsis.circle")
+            }
+            .tint(.blue)
+        }
+        .contextMenu {
+            MessageActionMenu(
+                job: sparkJob,
+                store: store,
+                sheet: $fileAction,
+                onFailure: { actionError = $0 }
+            )
+        }
+        .listRowBackground(Color.white.opacity(0.10))
+    }
+
+    /// 给「闪念之间」伪装成一条普通本机文件，好复用其他文件的「操作」菜单。
+    private var sparkJob: TransferJob {
+        let url = SparkDoc.ensureFile()
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0
+        var job = TransferJob()
+        job.id = "spark-local"
+        job.peerName = "本机"
+        job.direction = "send"
+        job.state = "received"
+        job.fileName = "\(SparkDoc.displayName).txt"
+        job.size = size
+        job.savePath = url.path
+        job.kind = "file"
+        job.favorite = true
+        job.createdAt = Int64(Date().timeIntervalSince1970)
+        return job
     }
 
     private func fileNameField() -> some View {
@@ -1664,7 +1740,7 @@ struct InboxView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 10)
 
-            if filteredJobs.isEmpty {
+            if filteredJobs.isEmpty && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 VStack(spacing: 14) {
                     Image(systemName: filter.isEmpty ? "tray" : "magnifyingglass")
                         .font(.system(size: 44, weight: .light))
@@ -1683,7 +1759,11 @@ struct InboxView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
-                List(filteredJobs) { job in
+                List {
+                    if filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        sparkRow
+                    }
+                    ForEach(filteredJobs) { job in
                     // 交互统一走滑动：右滑出删除，左滑出收藏 / 操作。
                     // 行内只留内容区手势（点开预览），不再嵌按钮，避免点击被吞。
                     HStack(spacing: 10) {
@@ -1763,6 +1843,7 @@ struct InboxView: View {
                     }
                     .listRowBackground(Color.white.opacity(0.10))
                     .id(job.id)
+                    }
                 }
                 .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
@@ -1808,6 +1889,14 @@ struct InboxView: View {
             Button("取消", role: .cancel) { deleteJob = nil }
         } message: { job in
             Text("「\(job.fileName)」会从消息列表移除，本机文件也会一起删掉。")
+        }
+        .sheet(isPresented: $editSpark) {
+            SparkDocEditorView()
+        }
+        .alert("关于「闪念之间」", isPresented: $sparkShowInfo) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("「闪念之间」是常驻在文件列表顶部的本机文档，不能删除。\n\n在网邻聊天里长按一条文字消息，点「闪一下」，把打动你的词挑出来，确认后会拼成一段话，追加到这篇文档的新段落里。")
         }
         .alert("操作失败", isPresented: Binding(
             get: { actionError != nil },

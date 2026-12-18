@@ -62,10 +62,13 @@ struct TransferJob: Decodable, Identifiable {
     var favorite: Bool = false
     /// 离线排队、对方上线后自动补发的那条：提醒列表靠它筛选。
     var autoSent: Bool = false
+    /// 已从文件页清空：只在文件列表隐藏，聊天记录仍保留到过期。
+    var filesCleared: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id, direction, state, size, transferred, error, note, kind, text, favorite
         case autoSent = "auto_sent"
+        case filesCleared = "files_cleared"
         case peerID = "peer_id"
         case peerName = "peer_name"
         case fileName = "file_name"

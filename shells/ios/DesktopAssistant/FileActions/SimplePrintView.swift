@@ -39,6 +39,8 @@ struct SimplePrintSheet: View {
     @State private var status = ""
     @State private var errorMessage: String?
     @State private var queueDir: URL?
+    @State private var queueEntries: [PrintQueueEntry] = []
+    @State private var showQueue = false
 
     /// 单面时由底部按钮一次性提交；双面时按钮在每张批次卡片上。
     private var showsSinglePassButton: Bool { !duplex || finished }
@@ -73,7 +75,7 @@ struct SimplePrintSheet: View {
                             }
                             Spacer()
                             Text(printerTitle)
-                                .foregroundStyle(printerReachable == false ? Color(.tertiaryLabel) : .secondary)
+                                .foregroundStyle(printerReachable == false ? Color(.tertiaryLabel) : (printerReachable == true ? Color.primary : Color.secondary))
                         }
                     }
                     .disabled(busy)
@@ -118,7 +120,7 @@ struct SimplePrintSheet: View {
                         } label: {
                             HStack {
                                 Spacer()
-                                Text(finished ? "完成" : "打印")
+                                Text(finished ? "关闭" : "打印")
                                     .fontWeight(.semibold)
                                 Spacer()
                             }
@@ -133,6 +135,23 @@ struct SimplePrintSheet: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                Section {
+                    Button {
+                        showQueue = true
+                    } label: {
+                        HStack {
+                            Text("查看打印队列")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if !queueEntries.isEmpty {
+                                Text("\(queueEntries.count) 项")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .disabled(queueEntries.isEmpty && batches.isEmpty)
                 }
             }
             .navigationTitle("简单打印 · \(documentName)")
@@ -158,6 +177,11 @@ struct SimplePrintSheet: View {
                 }
                 refreshBatches()
                 Task { await restorePrinter() }
+            }
+            .sheet(isPresented: $showQueue) {
+                PrintQueueSheet(entries: queueEntries) {
+                    cancelRemaining()
+                }
             }
             .onChange(of: rangeText) { _, _ in refreshBatches() }
             .onChange(of: duplex) { _, _ in refreshBatches() }
@@ -304,6 +328,7 @@ struct SimplePrintSheet: View {
         activeIndex = 0
         finished = false
         selectedPages = []
+        queueEntries.removeAll()
 
         guard pageCount > 0 else {
             batches = []
@@ -372,6 +397,14 @@ struct SimplePrintSheet: View {
         guard let queueDir else { return }
 
         busy = true
+        let entryID = UUID()
+        let batchNo = queueEntries.count + 1
+        queueEntries.append(PrintQueueEntry(
+            id: entryID,
+            title: queueEntries.isEmpty ? "第 1 批" : "第 \(batchNo) 批",
+            pages: pages,
+            state: .sending
+        ))
         let subset: URL
         do {
             subset = try DocumentTools.subsetPDF(
@@ -379,6 +412,7 @@ struct SimplePrintSheet: View {
             )
         } catch {
             busy = false
+            updateEntry(entryID) { $0.state = .failed }
             errorMessage = "打印文件生成失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
             return
         }
@@ -393,13 +427,16 @@ struct SimplePrintSheet: View {
                 busy = false
                 if let error {
                     // 这一队没真的发出去，就不能提示用户翻纸，否则后面的页会打在空纸盒上。
+                    updateEntry(entryID) { $0.state = .failed }
                     errorMessage = "打印失败：\(error.localizedDescription)"
                     return
                 }
                 guard completed else {
+                    updateEntry(entryID) { $0.state = .failed }
                     errorMessage = "这一批没有发送成功，请检查打印机后重试。"
                     return
                 }
+                updateEntry(entryID) { $0.state = .sent }
                 if let printer {
                     PrintService.remember(printer, place: placeName)
                 }
@@ -407,4 +444,26 @@ struct SimplePrintSheet: View {
             }
         }
     }
+    // MARK: - 打印队列
+
+    private func updateEntry(_ id: UUID, _ mutate: (inout PrintQueueEntry) -> Void) {
+        guard let idx = queueEntries.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&queueEntries[idx])
+    }
+
+    /// 取消还没发送的批次：停在当前进度，不再继续后续批次。
+    private func cancelRemaining() {
+        guard !finished else { return }
+        for idx in queueEntries.indices where queueEntries[idx].state == .pending {
+            queueEntries[idx].state = .cancelled
+        }
+        if duplex, activeIndex < batches.count {
+            activeIndex = batches.count
+            finished = true
+            status = "已取消剩余批次，已发送的页面仍会打印。"
+        }
+    }
+
 }
+
+

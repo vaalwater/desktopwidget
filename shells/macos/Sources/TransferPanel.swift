@@ -22,6 +22,46 @@ private final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// 消息区文档视图：支持把文件从 Finder 拖进会话，松手即自动选中并发送。
+final class FileDropView: NSView {
+    var onDropFiles: (([URL]) -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func fileURLs(from sender: NSDraggingInfo) -> [URL] {
+        let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL] ?? []
+        return urls.filter { url in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+        }
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        fileURLs(from: sender).isEmpty ? [] : .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        fileURLs(from: sender).isEmpty ? [] : .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = fileURLs(from: sender)
+        guard !urls.isEmpty else { return false }
+        onDropFiles?(urls)
+        return true
+    }
+}
+
 private final class ConversationCell: NSTableCellView {
     let dot = NSView()
     let nameLabel = NSTextField(labelWithString: "")
@@ -353,7 +393,8 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         messagesScroll.autohidesScrollers = true
         messagesScroll.drawsBackground = false
         messagesScroll.borderType = .noBorder
-        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: 512, height: 448))
+        let doc = FileDropView(frame: NSRect(x: 0, y: 0, width: 512, height: 448))
+        doc.onDropFiles = { [weak self] urls in self?.sendDroppedFiles(urls) }
         messagesScroll.documentView = doc
         content.addSubview(messagesScroll)
 
@@ -1053,7 +1094,8 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
         lastMsgSig = sig
 
         let width = max(320, messagesScroll.contentView.bounds.width)
-        let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: 0))
+        let doc = FileDropView(frame: NSRect(x: 0, y: 0, width: width, height: 0))
+        doc.onDropFiles = { [weak self] urls in self?.sendDroppedFiles(urls) }
         var y: CGFloat = 12
         // 右侧要给状态点留出位置：气泡贴到最右边时点会被滚动条压住。
         let maxBubbleWidth = min(380, width - 48)
@@ -1591,6 +1633,7 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
 
         var removedFiles: UInt32 = 0
         let removed = da_transfer_prune(shell, days, &removedFiles)
+        RefIndex.pruneMissing()
         alertSheet(removed < 0
             ? "清理失败，请稍后重试。"
             : "已删除 \(removed) 条消息、\(removedFiles) 个文件。")
@@ -1751,6 +1794,33 @@ final class TransferPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate,
     }
 
     // MARK: - 操作
+
+    /// 文件拖进消息区：直接选中并按当前会话发送，带上的留言写在第一条上。
+    private func sendDroppedFiles(_ urls: [URL]) {
+        guard let shell = shellProvider() else { return }
+        guard let id = selectedPeerId,
+              let c = conversations.first(where: { $0.id == id }) else {
+            alertSheet("先在左侧选择一台设备，再把文件拖进消息区。")
+            return
+        }
+        guard let code = requestCode(for: id, name: c.name) else { return }
+        let note = noteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        var failed: [String] = []
+        var sent = 0
+        for (i, url) in urls.enumerated() {
+            let rc = send(shell: shell, peer: id, path: url.path, code: code, note: i == 0 && !note.isEmpty ? note : nil)
+            if rc == 0 {
+                sent += 1
+            } else {
+                failed.append(url.lastPathComponent)
+            }
+        }
+        if sent > 0 { noteField.stringValue = "" }
+        if !failed.isEmpty {
+            alertSheet("这些文件发送失败：\(failed.joined(separator: "、"))")
+        }
+        refresh()
+    }
 
     @objc private func pickFile() {
         guard let id = selectedPeerId,
@@ -2212,6 +2282,8 @@ extension TransferPanel {
         if id.withCString({ da_transfer_delete_job(shell, $0) }) != 0 {
             alertSheet("删除失败，请稍后重试。")
         }
+        if let path = job["save_path"] as? String, !path.isEmpty { RefIndex.forget(path: path) }
+        RefIndex.pruneMissing()
         refresh(force: true)
     }
 

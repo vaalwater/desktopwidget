@@ -1108,6 +1108,35 @@ enum LedgerRefIndex {
         current[key] = path
         map = current
         lock.unlock()
+        persist(current)
+    }
+
+    /// 文件被物理删除时，把指向它的索引项一起清掉，避免备忘引用还认着一条死路径。
+    static func forget(path: String) {
+        let target = URL(fileURLWithPath: path).standardizedFileURL.path
+        forget(matching: { URL(fileURLWithPath: $0).standardizedFileURL.path == target })
+    }
+
+    /// 清理所有指向已不存在文件的索引项（消息过期清理 / 外部删文件后调用）。
+    static func pruneMissing() {
+        forget(matching: { !FileManager.default.fileExists(atPath: $0) })
+    }
+
+    private static func forget(matching shouldRemove: (String) -> Bool) {
+        lock.lock()
+        var current = load()
+        let before = current.count
+        current = current.filter { !shouldRemove($0.value) }
+        guard current.count != before else {
+            lock.unlock()
+            return
+        }
+        map = current
+        lock.unlock()
+        persist(current)
+    }
+
+    private static func persist(_ current: [String: String]) {
         guard let url = fileURL, let data = try? JSONEncoder().encode(current) else { return }
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true

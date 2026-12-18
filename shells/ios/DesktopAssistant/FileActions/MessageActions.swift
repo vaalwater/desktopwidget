@@ -11,6 +11,7 @@ enum FileActionSheet: Identifiable {
     case export(URL)
     case simplePrint(url: URL, tempDir: URL?)
     case forward(ForwardRequest)
+    case flash(text: String)
 
     var id: String {
         switch self {
@@ -20,6 +21,7 @@ enum FileActionSheet: Identifiable {
         case .export(let url): return "export-\(url.path)"
         case .simplePrint(let url, _): return "simple-\(url.path)"
         case .forward(let request): return "forward-\(request.id)"
+        case .flash(let text): return "flash-\(text.hashValue)"
         }
     }
 }
@@ -91,7 +93,10 @@ enum MessageActionCatalog {
     ) -> [MessageActionItem] {
         if job.isText {
             return [
-                MessageActionItem(id: "forward", title: "转发…", systemImage: "arrowshape.turn.up.right") {
+                MessageActionItem(id: "flash", title: "闪一下", systemImage: "bolt") {
+                    SheetPresentation.present(.flash(text: job.text ?? ""), into: sheet)
+                },
+                MessageActionItem(id: "forward", title: "转发", systemImage: "arrowshape.turn.up.right") {
                     SheetPresentation.present(.forward(ForwardRequest(
                         fileURL: nil, text: job.text ?? "", title: "转发文本"
                     )), into: sheet)
@@ -107,7 +112,7 @@ enum MessageActionCatalog {
         // 这里保留入口，但把依赖本机文件的操作灰掉。
         guard let url = store.localURL(for: job) else {
             return [
-                MessageActionItem(id: "missing", title: "文件已不在本机", systemImage: "exclamationmark.triangle", enabled: false) {},
+                MessageActionItem(id: "missing", title: "文件已被清理", systemImage: "exclamationmark.triangle", enabled: false) {},
                 MessageActionItem(id: "refcopy-name", title: "复制文件名", systemImage: "doc.on.doc") {
                     UIPasteboard.general.string = job.fileName
                 },
@@ -140,7 +145,8 @@ enum MessageActionCatalog {
                 SheetPresentation.present(.split(url), into: sheet)
             })
         }
-        if ext == "pdf" || ext == "docx" {
+        // 文档类型（PDF、Word、RTF、纯文本、网页）都可以先转 PDF 再走简单打印。
+        if ["pdf", "docx", "doc", "rtf", "txt", "html", "htm"].contains(ext) {
             items.append(MessageActionItem(id: "simple-print", title: "简单打印…", systemImage: "printer.dotmatrix") {
                 Task {
                     do {
@@ -237,6 +243,8 @@ struct FileActionSheetHost: ViewModifier {
                         documentName: url.deletingPathExtension().lastPathComponent,
                         tempDir: tempDir
                     )
+                case .flash(let text):
+                    FlashWordSheet(text: text)
                 case .forward(let request):
                     ForwardSheet(
                         request: request,

@@ -128,13 +128,13 @@ struct SettingsView: View {
                     Button {
                         store.clearFinished()
                     } label: {
-                        Label("清空已完成记录", systemImage: "trash")
+                        Label("清空已完成文件", systemImage: "trash")
                     }
                     .disabled(store.snapshot.jobs.allSatisfy { !$0.isDone })
                 } header: {
                     Text("消息保留")
                 } footer: {
-                    Text("消息会保存在本机，重启 App 后仍在。超过保留期的消息会被自动清理，对应的接收文件一并从磁盘删除；收藏的消息和文件不会被删除。清理只处理接收目录内的文件，不会动你其它文件。")
+                    Text("消息会保存在本机，重启 App 后仍在。超过保留期的消息会被自动清理，对应的接收文件一并从磁盘删除；收藏的消息和文件不会被删除。「清空已完成文件」只把文件从文件页移除，聊天记录仍保留到过期。清理只处理接收目录内的文件，不会动你其它文件。")
                 }
 
                 Section {

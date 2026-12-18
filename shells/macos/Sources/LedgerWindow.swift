@@ -467,6 +467,35 @@ enum RefIndex {
         map = current
         lock.unlock()
         guard changed else { return }
+        scheduleSave(current)
+    }
+
+    /// 文件被物理删除后，把指向它的索引项清掉。
+    static func forget(path: String) {
+        let target = URL(fileURLWithPath: path).standardizedFileURL.path
+        forget { URL(fileURLWithPath: $0).standardizedFileURL.path == target }
+    }
+
+    /// 清理所有指向不存在文件的索引项（消息过期清理等物理删文件之后调用）。
+    static func pruneMissing() {
+        forget { !FileManager.default.fileExists(atPath: $0) }
+    }
+
+    private static func forget(_ shouldRemove: (String) -> Bool) {
+        lock.lock()
+        var current = load()
+        let before = current.count
+        current = current.filter { !shouldRemove($0.value) }
+        guard current.count != before else {
+            lock.unlock()
+            return
+        }
+        map = current
+        lock.unlock()
+        scheduleSave(current)
+    }
+
+    private static func scheduleSave(_ current: [String: String]) {
         saveWork?.cancel()
         let work = DispatchWorkItem {
             guard let url = fileURL,
