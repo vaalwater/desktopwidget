@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "rev": 23,
+  "rev": 25,
   "items": [
     {
       "id": "undercover",
@@ -12,39 +12,12 @@
       "show": true
     },
     {
-      "id": "doudizhu",
-      "name": "斗地主",
-      "sha256": "f878bd7d600c4d8e5e06a77faf645f6943540798a7470b0054022b51ea96c8f8",
-      "url": "doudizhu.json",
-      "min_abi": 20,
-      "revoked": false,
-      "show": false
-    },
-    {
-      "id": "uno",
-      "name": "UNO",
-      "sha256": "d97fb4407960eed30f9d8091e3953ac9af68f54aca99fa8208e6e90953e1432d",
-      "url": "uno.json",
-      "min_abi": 20,
-      "revoked": false,
-      "show": false
-    },
-    {
-      "id": "poker",
-      "name": "德州扑克",
-      "sha256": "88fccda901ec4d48ec0739388e07e3637e328d4a830aad7c5fcd61fb2d598340",
-      "url": "poker.json",
-      "min_abi": 22,
-      "revoked": false,
-      "show": false
-    },
-    {
       "id": "battleship",
       "name": "海战棋",
       "sha256": "36a00522a8ac61374419a721e4a54837c582e017923d7990a815e4d6d6bd7716",
       "url": "battleship.json",
       "min_abi": 21,
-      "revoked": false,
+      "revoked": true,
       "show": false
     },
     {
@@ -53,7 +26,7 @@
       "sha256": "7291381e7a9baacaf7cd4326cdd9bb06705e6e9bdb645b153ea5539b8767f17a",
       "url": "airplane.json",
       "min_abi": 21,
-      "revoked": false,
+      "revoked": true,
       "show": false
     },
     {
@@ -62,7 +35,7 @@
       "sha256": "8ba5e377c8ba36755af3fe36ef14a1609d00c598feeb857fb1372df1ff28ff9c",
       "url": "gomoku.json",
       "min_abi": 21,
-      "revoked": false,
+      "revoked": true,
       "show": false
     },
     {
@@ -71,7 +44,7 @@
       "sha256": "6ce66a0810848e136386b2d04e5c749bc6b73d48b70d8e134df284e6d424ff2a",
       "url": "bieqi.json",
       "min_abi": 22,
-      "revoked": false,
+      "revoked": true,
       "show": false
     }
   ]
