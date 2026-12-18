@@ -26,6 +26,18 @@ struct DocumentSplitView: View {
     @State private var outputs: [URL] = []
     @State private var preview: URL?
     @State private var action: FileActionSheet?
+    /// 免费版只能拆两段；三段起算专业版，每天给几次试用。说清楚，别让人点完才知道。
+    private var multiSplitNote: String {
+        guard !ProStore.shared.isPro else { return "" }
+        let left = TrialQuota.shared.remaining(.multiSplit)
+        return left > 0
+            ? "免费版支持两段；多段拆分每天可试用 \(trial.limit(.multiSplit)) 次，今天还剩 \(left) 次。"
+            : "免费版支持两段；今天的多段试用已用完。"
+    }
+
+    /// 多段试用用完时弹付费页。
+    @State private var showPaywall = false
+    @ObservedObject private var trial = TrialQuota.shared
 
     private var ext: String { DocumentTools.ext(url.lastPathComponent) }
 
@@ -101,7 +113,7 @@ struct DocumentSplitView: View {
                     } header: {
                         Text("分段")
                     } footer: {
-                        Text("1,3,5 是提取第 1、3、5 页，1-5 是第 1 到第 5 页。每一段会生成一个新文档。")
+                        Text("1,3,5 是提取第 1、3、5 页，1-5 是第 1 到第 5 页。每一段会生成一个新文档。" + multiSplitNote)
                     }
 
                     Section {
@@ -155,6 +167,9 @@ struct DocumentSplitView: View {
             }
             .sheet(item: $preview) { file in
                 QuickLookView(url: file).ignoresSafeArea()
+            }
+            .sheet(isPresented: $showPaywall) {
+                PaywallView()
             }
             .fileActionSheets($action)
             .alert("文档拆分", isPresented: Binding(
@@ -265,6 +280,11 @@ struct DocumentSplitView: View {
         guard let pdf = workingPDF else { return }
         let specs = preparedSpecs
         guard !specs.isEmpty else { return }
+        // 免费版两段以内随便拆；三段起算专业版能力，每天给几次试用。
+        if specs.count > 2, !ProStore.shared.isPro, !TrialQuota.shared.consume(.multiSplit) {
+            showPaywall = true
+            return
+        }
         splitting = true
         note = nil
         DispatchQueue.global(qos: .userInitiated).async {

@@ -20,6 +20,8 @@ struct SettingsView: View {
     @State private var keepAwake = KeepAwake.enabled
     @ObservedObject private var net = NetworkStatus.shared
     @ObservedObject private var direct = DirectLink.shared
+    @ObservedObject private var pro = ProStore.shared
+    @State private var showPaywall = false
 
     /// 三档各自的说明，切档时正文跟着变。
     private var powerModeHint: String {
@@ -331,6 +333,50 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    if pro.isPro {
+                        Label("专业版已解锁", systemImage: "checkmark.seal.fill")
+                            .foregroundStyle(.tint)
+                    } else {
+                        Button {
+                            showPaywall = true
+                        } label: {
+                            HStack {
+                                Label("升级到专业版", systemImage: "seal")
+                                Spacer()
+                                if let price = pro.product?.displayPrice {
+                                    Text(price).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        Button("恢复购买") {
+                            Task { await pro.restore() }
+                        }
+                        .disabled(pro.busy)
+                    }
+                    if let message = pro.message, !message.isEmpty {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    #if DEBUG || STAGING
+                    // 测试后门：只在 Debug 构建里出现，用来在免费/付费两套路径之间来回切。
+                    Toggle("模拟专业版（调试）", isOn: Binding(
+                        get: { pro.debugPro },
+                        set: { _ in pro.debugTogglePro() }
+                    ))
+                    .font(.caption)
+                    #endif
+                } header: {
+                    Text("专业版")
+                } footer: {
+                    Text("一次买断，解锁手动双面打印和多段拆分。局域网传文件、聚会玩法始终免费。")
+                }
+                .task { await pro.loadProduct() }
+                .sheet(isPresented: $showPaywall) {
+                    PaywallView()
+                }
+
+                Section {
                     LabeledContent("传输状态", value: store.snapshot.running ? "运行中" : "未启动")
                         .id("diag")
                     if let error = store.lastError {
@@ -342,6 +388,30 @@ struct SettingsView: View {
                     Text("诊断")
                 } footer: {
                     Text("发现使用 UDP 47200 广播；文件走局域网 TCP。两端需在同一 Wi-Fi，且路由器未开启 AP 隔离。")
+                }
+
+                // 页脚再放一个入口：分区藏在中间，翻到底的人多半是想找它。
+                if !pro.isPro {
+                    Section {
+                        Button {
+                            showPaywall = true
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Image(systemName: "seal.fill")
+                                Text("升级为专业版")
+                                    .fontWeight(.semibold)
+                                if let price = pro.product?.displayPrice {
+                                    Text(price)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                        }
+                    } footer: {
+                        Text("一次买断，永久有效。")
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
                 }
             }
             .alert("删除旧消息？", isPresented: Binding(
@@ -372,7 +442,7 @@ struct SettingsView: View {
                 Text("系统定位服务未开启，或「仔坞」的定位权限已关闭。请到 设置 → 隐私与安全性 → 定位服务 中允许使用位置。")
             }
             .onAppear {
-                #if DEBUG
+                #if DEBUG || STAGING
                 // 布局回归：`DA_IOS_SETTINGS_SCROLL=power|diag` 把设置页滚到对应分区。
                 if let target = ProcessInfo.processInfo.environment["DA_IOS_SETTINGS_SCROLL"],
                    target == "power" || target == "diag" {
@@ -510,15 +580,19 @@ struct DeviceNameView: View {
             } footer: {
                 Text("同一 Wi-Fi 下的 Mac 会在设备列表里看到这个名字。之后也可以在「通用设置 → 设备名」里修改。")
             }
+
+            Section {
+            } footer: {
+                Text("设备 ID：\(DLCrypto.deviceIDHex())")
+                    .font(.caption2)
+                    .textSelection(.enabled)
+            }
         }
         .navigationTitle(firstLaunch ? "先给手机起个名字" : "设备名")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !firstLaunch {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-            }
+            // 从设置页进来是 push 出来的，系统那个「返回」已经在左上角了，
+            // 再放一个「取消」就是两个按钮干同一件事，所以这里只留右上角的保存。
             ToolbarItem(placement: .confirmationAction) {
                 Button(firstLaunch ? "开始使用" : "保存", action: save)
                     .disabled(trimmed.isEmpty)

@@ -107,6 +107,10 @@ struct DesktopAssistantApp: App {
                 .onAppear {
                     KeepAwake.refresh()
                 }
+                // 专业版：开始监听交易，并顺手对一次权益（离线也不会降级）。
+                .task {
+                    ProStore.shared.start()
+                }
         }
         .onChange(of: scenePhase) { _, phase in
             // 后台/锁屏：场景停刷、轮询停摆；回来再恢复。

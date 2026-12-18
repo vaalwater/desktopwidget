@@ -41,9 +41,25 @@ struct SimplePrintSheet: View {
     @State private var queueDir: URL?
     @State private var queueEntries: [PrintQueueEntry] = []
     @State private var showQueue = false
+    /// 点双面时还没解锁：挡一下并弹付费页，开关回退到关。
+    @State private var showPaywall = false
+    @ObservedObject private var trial = TrialQuota.shared
+    /// 本次双面流程是否已经扣过试用额度：整段流程算一次，不按批次扣。
+    @State private var trialUsed = false
 
     /// 单面时由底部按钮一次性提交；双面时按钮在每张批次卡片上。
     private var showsSinglePassButton: Bool { !duplex || finished }
+
+    /// 双面开关下面的说明。没解锁就把试用额度写在明面上，
+    /// 别让人一路点到底才被告知要付费。
+    private var duplexFooter: String {
+        let base = "手动双面关闭时单面打印；打开后先打每张纸的背面，翻面后再打正面。"
+        guard !ProStore.shared.isPro else { return base }
+        let left = trial.remaining(.duplex)
+        return base + (left > 0
+            ? "免费版每天可试用 \(trial.limit(.duplex)) 次，今天还剩 \(left) 次。"
+            : "今天的免费试用已用完，解锁专业版可无限使用。")
+    }
 
     var body: some View {
         NavigationStack {
@@ -98,7 +114,7 @@ struct SimplePrintSheet: View {
                 } header: {
                     Text("共 \(pageCount) 页")
                 } footer: {
-                    Text("手动双面关闭时单面打印；打开后先打每张纸的背面，翻面后再打正面。")
+                    Text(duplexFooter)
                 }
 
                 if duplex, !batches.isEmpty {
@@ -183,8 +199,13 @@ struct SimplePrintSheet: View {
                     cancelRemaining()
                 }
             }
+            .sheet(isPresented: $showPaywall) {
+                PaywallView()
+            }
             .onChange(of: rangeText) { _, _ in refreshBatches() }
-            .onChange(of: duplex) { _, _ in refreshBatches() }
+            .onChange(of: duplex) { _, _ in
+                refreshBatches()
+            }
             .onDisappear {
                 DocumentTools.removeTempDir(queueDir)
                 queueDir = nil
@@ -367,6 +388,14 @@ struct SimplePrintSheet: View {
 
     private func printBatch(_ index: Int) {
         guard !busy, !finished, index == activeIndex, index < batches.count else { return }
+        // 双面是专业版功能：整段流程在第一次提交时扣一次试用额度，用完弹付费页。
+        if duplex, !ProStore.shared.isPro, !trialUsed {
+            guard trial.consume(.duplex) else {
+                showPaywall = true
+                return
+            }
+            trialUsed = true
+        }
         let pages = batches[index]
         submit(pages: pages) {
             activeIndex = index + 1
