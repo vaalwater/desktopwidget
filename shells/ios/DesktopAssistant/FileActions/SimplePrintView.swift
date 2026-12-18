@@ -46,6 +46,11 @@ struct SimplePrintSheet: View {
     @ObservedObject private var trial = TrialQuota.shared
     /// 本次双面流程是否已经扣过试用额度：整段流程算一次，不按批次扣。
     @State private var trialUsed = false
+    /// 关闭面板时还有任务在发：先记下来，等提交结束再删临时目录。
+    @State private var deferredQueueCleanup = false
+    /// 提交途中用户点了「取消剩余批次」：等这一批发完就停，不再继续后面的批次。
+    /// 直接改 activeIndex 会把正在提交的这一批的完成回调打乱。
+    @State private var cancelRequested = false
 
     /// 单面时由底部按钮一次性提交；双面时按钮在每张批次卡片上。
     private var showsSinglePassButton: Bool { !duplex || finished }
@@ -195,7 +200,7 @@ struct SimplePrintSheet: View {
                 Task { await restorePrinter() }
             }
             .sheet(isPresented: $showQueue) {
-                PrintQueueSheet(entries: queueEntries) {
+                PrintQueueSheet(entries: queueEntries, canCancel: canCancelRemaining) {
                     cancelRemaining()
                 }
             }
@@ -207,9 +212,9 @@ struct SimplePrintSheet: View {
                 refreshBatches()
             }
             .onDisappear {
-                DocumentTools.removeTempDir(queueDir)
-                queueDir = nil
-                DocumentTools.removeTempDir(tempDir)
+                cleanupQueueDir()
+                // queueDir 还在等最后一批发完时，输入用的临时 PDF 也先留着。
+                if queueDir == nil { DocumentTools.removeTempDir(tempDir) }
             }
         }
         .interactiveDismissDisabled(busy)
@@ -278,6 +283,18 @@ struct SimplePrintSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(busy)
+            } else if printed {
+                // 卡纸、没吐纸、放错面这类情况常有，给个补救入口，别逼用户重开整个流程。
+                Button {
+                    reprint(index)
+                } label: {
+                    Text("重新打印")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .tint(.gray)
                 .disabled(busy)
             }
         }
@@ -348,8 +365,11 @@ struct SimplePrintSheet: View {
         guard !busy else { return }
         activeIndex = 0
         finished = false
+        cancelRequested = false
         selectedPages = []
         queueEntries.removeAll()
+        // 换了打印范围就是新一轮双面流程，试用额度重新按一次算。
+        trialUsed = false
 
         guard pageCount > 0 else {
             batches = []
@@ -398,6 +418,13 @@ struct SimplePrintSheet: View {
         }
         let pages = batches[index]
         submit(pages: pages) {
+            if cancelRequested {
+                cancelRequested = false
+                activeIndex = batches.count
+                finished = true
+                status = "已取消剩余批次，已发送的页面仍会打印。"
+                return
+            }
             activeIndex = index + 1
             if activeIndex >= batches.count {
                 finished = true
@@ -410,7 +437,16 @@ struct SimplePrintSheet: View {
         }
     }
 
-    private func submit(pages: [Int], completion: @escaping () -> Void) {
+    /// 重打某一批：不改动进度，只是把这批页再提交一次，用来补救卡纸 / 漏打 / 放错面。
+    private func reprint(_ index: Int) {
+        guard !busy, index >= 0, index < batches.count else { return }
+        let pages = batches[index]
+        submit(pages: pages, title: "第 \(index + 1) 批重打") {
+            status = "第 \(index + 1) 批已重新提交（第 \(pages.map(String.init).joined(separator: "、")) 页）。"
+        }
+    }
+
+    private func submit(pages: [Int], title: String? = nil, completion: @escaping () -> Void) {
         guard !pages.isEmpty else {
             errorMessage = "这一批没有可打印的页，已跳过。"
             return
@@ -430,7 +466,7 @@ struct SimplePrintSheet: View {
         let batchNo = queueEntries.count + 1
         queueEntries.append(PrintQueueEntry(
             id: entryID,
-            title: queueEntries.isEmpty ? "第 1 批" : "第 \(batchNo) 批",
+            title: title ?? (queueEntries.isEmpty ? "第 1 批" : "第 \(batchNo) 批"),
             pages: pages,
             state: .sending
         ))
@@ -442,7 +478,9 @@ struct SimplePrintSheet: View {
         } catch {
             busy = false
             updateEntry(entryID) { $0.state = .failed }
+            refundDuplexIfNeeded()
             errorMessage = "打印文件生成失败：\((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
+            runDeferredCleanup()
             return
         }
 
@@ -457,12 +495,16 @@ struct SimplePrintSheet: View {
                 if let error {
                     // 这一队没真的发出去，就不能提示用户翻纸，否则后面的页会打在空纸盒上。
                     updateEntry(entryID) { $0.state = .failed }
+                    refundDuplexIfNeeded()
                     errorMessage = "打印失败：\(error.localizedDescription)"
+                    runDeferredCleanup()
                     return
                 }
                 guard completed else {
                     updateEntry(entryID) { $0.state = .failed }
+                    refundDuplexIfNeeded()
                     errorMessage = "这一批没有发送成功，请检查打印机后重试。"
+                    runDeferredCleanup()
                     return
                 }
                 updateEntry(entryID) { $0.state = .sent }
@@ -470,6 +512,7 @@ struct SimplePrintSheet: View {
                     PrintService.remember(printer, place: placeName)
                 }
                 completion()
+                runDeferredCleanup()
             }
         }
     }
@@ -481,16 +524,50 @@ struct SimplePrintSheet: View {
     }
 
     /// 取消还没发送的批次：停在当前进度，不再继续后续批次。
+    /// 正在提交某一批时也允许点——只把「后面几批」标记作废，当前这批照常发完，
+    /// 不会去动已经在打印队列里的文件和正在使用的临时目录。
+    var canCancelRemaining: Bool {
+        duplex && !finished && activeIndex < batches.count
+    }
+
     private func cancelRemaining() {
-        guard !finished else { return }
+        guard !finished, activeIndex < batches.count else { return }
         for idx in queueEntries.indices where queueEntries[idx].state == .pending {
             queueEntries[idx].state = .cancelled
         }
-        if duplex, activeIndex < batches.count {
-            activeIndex = batches.count
-            finished = true
-            status = "已取消剩余批次，已发送的页面仍会打印。"
+        if busy {
+            // 这一批正在提交：等它的完成回调里再收尾。
+            cancelRequested = true
+            status = "本批提交完成后就不再继续后续批次。"
+            return
         }
+        activeIndex = batches.count
+        finished = true
+        status = "已取消剩余批次，已发送的页面仍会打印。"
+    }
+
+    /// 双面流程没发成就把试用额度退回去。
+    private func refundDuplexIfNeeded() {
+        guard duplex, !ProStore.shared.isPro, trialUsed else { return }
+        trial.refund(.duplex)
+        trialUsed = false
+    }
+
+    /// 面板关掉时还有任务在发：等这一批结束再删临时文件，别把正在打印的 PDF 抽走。
+    private func cleanupQueueDir() {
+        if busy {
+            deferredQueueCleanup = true
+            return
+        }
+        DocumentTools.removeTempDir(queueDir)
+        queueDir = nil
+    }
+
+    private func runDeferredCleanup() {
+        guard deferredQueueCleanup, !busy else { return }
+        deferredQueueCleanup = false
+        DocumentTools.removeTempDir(queueDir)
+        queueDir = nil
     }
 
 }

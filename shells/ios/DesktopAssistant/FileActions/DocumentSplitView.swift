@@ -1,6 +1,6 @@
 // 「文档拆分」独立功能页。
-// 输入是任意文档：PDF 直接用，docx / doc / rtf / txt 先导出成临时 PDF，
-// 页面里按段输入页码规则，确定后每段生成一个新 PDF。
+// 输入是任意文档：PDF 直接用，docx / doc / rtf / txt 先导出成临时 PDF。
+// 「分段拆分」按段输入页码规则；「试卷拆分」自动定位答案页，拆成试卷 + 答案两份。
 
 import SwiftUI
 
@@ -13,9 +13,19 @@ struct SplitSegment: Identifiable {
 struct DocumentSplitView: View {
     let url: URL
 
+    private enum SplitMode: Hashable {
+        case pages
+        case exam
+    }
+
     @Environment(\.dismiss) private var dismiss
 
+    @State private var mode: SplitMode = .pages
     @State private var segments: [SplitSegment] = []
+    @State private var cut: ExamCut?
+    @State private var detectNote = ""
+    @State private var showCutPreview = false
+    @State private var detectingAnswer = false
     @State private var totalPages = 0
     @State private var workingPDF: URL?
     @State private var tempDir: URL?
@@ -26,18 +36,57 @@ struct DocumentSplitView: View {
     @State private var outputs: [URL] = []
     @State private var preview: URL?
     @State private var action: FileActionSheet?
-    /// 免费版只能拆两段；三段起算专业版，每天给几次试用。说清楚，别让人点完才知道。
-    private var multiSplitNote: String {
+    /// 免费版免费拆两段；多段拆分和试卷拆分共用一份试用额度，每天给几次。说清楚，别让人点完才知道。
+    private var trialNote: String {
         guard !ProStore.shared.isPro else { return "" }
         let left = TrialQuota.shared.remaining(.multiSplit)
         return left > 0
-            ? "免费版支持两段；多段拆分每天可试用 \(trial.limit(.multiSplit)) 次，今天还剩 \(left) 次。"
-            : "免费版支持两段；今天的多段试用已用完。"
+            ? "免费版支持两段拆分；多段拆分和试卷拆分共用每天 \(trial.limit(.multiSplit)) 次试用，今天还剩 \(left) 次。"
+            : "免费版支持两段拆分；今天的拆分试用已用完，解锁专业版可无限使用。"
     }
 
     /// 多段试用用完时弹付费页。
     @State private var showPaywall = false
+    /// 本次拆分是否扣过试用额度：失败了要退回去。
+    @State private var chargedTrial = false
     @ObservedObject private var trial = TrialQuota.shared
+
+    private var canSplit: Bool {
+        splitting || detectingAnswer
+            ? false
+            : (mode == .pages ? !preparedSpecs.isEmpty : cut != nil)
+    }
+
+    /// 试卷 / 答案各取哪几页，给用户看的一句话。
+    /// 和 splitExamPDF 用同一个贴边判断：红线压在页边时整页只归一边，
+    /// 这时候还写「第 8 页上半」就跟产物对不上了。
+    private func describe(_ cut: ExamCut) -> String {
+        let page = cut.page
+        var examPart: String?
+        var answerPart: String?
+
+        switch DocumentTools.cutEdge(pageHeight: cut.pageHeight, cutFromTop: cut.cutFromTop) {
+        case .top:
+            if page > 1 { examPart = "第 1-\(page - 1) 页" }
+            answerPart = "第 \(page)-\(totalPages) 页"
+        case .bottom:
+            examPart = "第 1-\(page) 页"
+            if page < totalPages { answerPart = "第 \(page + 1)-\(totalPages) 页" }
+        case .middle:
+            examPart = (page > 1 ? "第 1-\(page - 1) 页 + " : "") + "第 \(page) 页上半"
+            answerPart = "第 \(page) 页下半"
+                + (page < totalPages ? " + 第 \(page + 1)-\(totalPages) 页" : "")
+        }
+
+        var parts: [String] = []
+        if let examPart { parts.append("试卷 = \(examPart)") }
+        if let answerPart { parts.append("答案 = \(answerPart)") }
+        return parts.joined(separator: "；") + "。"
+    }
+
+    private var outputBaseName: String {
+        url.deletingPathExtension().lastPathComponent
+    }
 
     private var ext: String { DocumentTools.ext(url.lastPathComponent) }
 
@@ -76,6 +125,19 @@ struct DocumentSplitView: View {
 
                 if totalPages > 0 {
                     Section {
+                        Picker("拆分方式", selection: $mode) {
+                            Text("分段拆分").tag(SplitMode.pages)
+                            Text("试卷拆分").tag(SplitMode.exam)
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(splitting)
+                    } footer: {
+                        Text("分段拆分按指定页码生成多份文档；试卷拆分自动定位答案位置，按红线切成试卷和答案两份。")
+                    }
+                }
+
+                if totalPages > 0, mode == .pages {
+                    Section {
                         ForEach(Array(segments.enumerated()), id: \.element.id) { index, segment in
                             HStack(spacing: 8) {
                                 TextField("例如 1,3,5 或 1-5", text: binding(for: segment.id))
@@ -113,9 +175,52 @@ struct DocumentSplitView: View {
                     } header: {
                         Text("分段")
                     } footer: {
-                        Text("1,3,5 是提取第 1、3、5 页，1-5 是第 1 到第 5 页。每一段会生成一个新文档。" + multiSplitNote)
+                        Text("1,3,5 是提取第 1、3、5 页，1-5 是第 1 到第 5 页。每一段会生成一个新文档。" + trialNote)
                     }
+                }
 
+                if totalPages > 0, mode == .exam {
+                    Section {
+                        if detectingAnswer {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("正在识别答案开始的位置…")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if let cut {
+                            LabeledContent(
+                                "切分位置",
+                                value: "第 \(cut.page) 页 · 距顶部 \(Int((cut.fraction * 100).rounded()))%"
+                            )
+                            Text(describe(cut))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(detectNote.isEmpty
+                                 ? "没识别到答案位置，进预览自己滚到答案开始处。"
+                                 : detectNote)
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        }
+
+                        Button {
+                            showCutPreview = true
+                        } label: {
+                            Label(
+                                cut == nil ? "选择切分位置…" : "调整切分位置…",
+                                systemImage: "scissors"
+                            )
+                        }
+                        .disabled(splitting || workingPDF == nil)
+                    } header: {
+                        Text("试卷拆分")
+                    } footer: {
+                        Text("自动识别到的位置就是红线的初始位置；扫描件识别不出来时，进预览自己滚到答案开始处。切分页保持原页高，切走的那一半留白。" + (trialNote.isEmpty ? "" : "\n" + trialNote))
+                    }
+                }
+
+                if totalPages > 0 {
                     Section {
                         Button {
                             split()
@@ -127,7 +232,7 @@ struct DocumentSplitView: View {
                                 Spacer()
                             }
                         }
-                        .disabled(splitting || preparedSpecs.isEmpty)
+                        .disabled(!canSplit)
                     }
                 }
 
@@ -151,7 +256,7 @@ struct DocumentSplitView: View {
                     } header: {
                         Text("生成的文件（\(outputs.count) 个）")
                     } footer: {
-                        Text("点文件名预览；右侧菜单可以另存为、分享、打印或转发。离开本页后临时文件会清理。")
+                        Text("点文件名预览；右侧菜单可以发送给其它设备、分享、打印或继续拆分。离开本页后临时文件会清理。")
                     }
                 }
             }
@@ -168,6 +273,16 @@ struct DocumentSplitView: View {
             .sheet(item: $preview) { file in
                 QuickLookView(url: file).ignoresSafeArea()
             }
+            .sheet(isPresented: $showCutPreview) {
+                if let pdf = workingPDF {
+                    ExamCutPreview(url: pdf, initial: cut) { chosen in
+                        cut = chosen
+                        detectNote = "已选：第 \(chosen.page) 页距顶部 \(Int((chosen.fraction * 100).rounded()))% 处。"
+                        outputs = []
+                        note = nil
+                    }
+                }
+            }
             .sheet(isPresented: $showPaywall) {
                 PaywallView()
             }
@@ -181,6 +296,10 @@ struct DocumentSplitView: View {
                 Text(errorMessage ?? "")
             }
             .task { await prepare() }
+            .onChange(of: mode) { _, _ in
+                outputs = []
+                note = nil
+            }
             .onDisappear {
                 DocumentTools.removeTempDir(tempDir)
                 tempDir = nil
@@ -199,6 +318,38 @@ struct DocumentSplitView: View {
                 }
             }
         )
+    }
+
+    /// 拆分结果的范围说明。用产物的真实页数判断这一刀是「贴边」还是「切一半」：
+    /// 试卷页数 == 切点页 → 整页都归了试卷；== 切点页 - 1 → 整页都归了答案；
+    /// 其他情况才是真的把这一页切成了上下两半。这样说明永远不会和产物对不上。
+    static func splitNote(page: Int, total: Int, examPages: Int, answerPages: Int) -> String {
+        var examPart: String?
+        var answerPart: String?
+
+        if examPages == page {
+            // 切点所在页整页在试卷里，答案是下一页开始。
+            examPart = "第 1-\(page) 页"
+            if page < total { answerPart = "第 \(page + 1)-\(total) 页" }
+        } else if examPages == page - 1 {
+            // 切点所在页整页在答案里。
+            if page > 1 { examPart = "第 1-\(page - 1) 页" }
+            answerPart = "第 \(page)-\(total) 页"
+        } else {
+            examPart = (page > 1 ? "第 1-\(page - 1) 页 + " : "") + "第 \(page) 页上半"
+            answerPart = "第 \(page) 页下半" + (page < total ? " + 第 \(page + 1)-\(total) 页" : "")
+        }
+
+        // 某一份根本没生成（页数为 0）时，别在说明里列它。
+        if examPages == 0 { examPart = nil }
+        if answerPages == 0 { answerPart = nil }
+
+        switch (examPart, answerPart) {
+        case let (exam?, answer?): return "已生成试卷（\(exam)）和答案（\(answer)）。"
+        case let (exam?, nil): return "切点之后没有内容，只生成了试卷（\(exam)）。"
+        case let (nil, answer?): return "切点之前没有内容，只生成了答案（\(answer)）。"
+        default: return "已生成拆分结果。"
+        }
     }
 
     /// 去掉空段后的规则。
@@ -221,6 +372,23 @@ struct DocumentSplitView: View {
             segments = [SplitSegment(text: rule)]
         } else {
             segments[segments.count - 1].text = rule
+        }
+    }
+
+    /// 识别结果直接落成切点：有结果红线就停在那儿，没有就等用户自己定位。
+    @MainActor
+    private func applyAnswerDetection(_ detection: DocumentTools.AnswerDetection?) {
+        detectingAnswer = false
+        if let detection {
+            cut = ExamCut(
+                page: detection.page,
+                cutFromTop: detection.cutFromTop,
+                pageHeight: detection.pageHeight
+            )
+            detectNote = "已识别：第 \(detection.page) 页的“\(detection.marker)”，红线就停在这儿，可以进预览微调。"
+        } else {
+            cut = nil
+            detectNote = "没识别到答案位置（扫描件或没有统一标记），进预览自己滚到答案开始处。"
         }
     }
 
@@ -254,10 +422,24 @@ struct DocumentSplitView: View {
             workingPDF = pdf
             totalPages = count
             segments = [SplitSegment(text: "1-\(count)")]
+            detectingAnswer = true
+            let detection = await Task.detached(priority: .utility) {
+                DocumentTools.detectAnswerStartPage(in: pdf)
+            }.value
+            await applyAnswerDetection(detection)
             #if DEBUG
-            // 调试钩子：DA_IOS_SPLIT_RULES="1,3,5;2-4" 免手点直接跑，方便回归。
             let env = ProcessInfo.processInfo.environment
-            if let rules = env["DA_IOS_SPLIT_RULES"], !rules.isEmpty {
+            // 调试钩子：DA_IOS_EXAM_ANSWER_PAGE=8 直接跑试卷拆分。
+            if let value = env["DA_IOS_EXAM_ANSWER_PAGE"],
+               let page = Int(value),
+               (2...count).contains(page) {
+                mode = .exam
+                cut = ExamCut(page: page, cutFromTop: 0, pageHeight: 0)
+                detectNote = "调试：答案从第 \(page) 页开头起。"
+                split()
+            } else if let rules = env["DA_IOS_SPLIT_RULES"], !rules.isEmpty {
+                // 调试钩子：DA_IOS_SPLIT_RULES="1,3,5;2-4" 免手点直接跑，方便回归。
+                mode = .pages
                 segments = rules
                     .split(whereSeparator: { $0 == ";" || $0 == "；" })
                     .map { SplitSegment(text: String($0)) }
@@ -278,36 +460,130 @@ struct DocumentSplitView: View {
 
     private func split() {
         guard let pdf = workingPDF else { return }
-        let specs = preparedSpecs
-        guard !specs.isEmpty else { return }
-        // 免费版两段以内随便拆；三段起算专业版能力，每天给几次试用。
-        if specs.count > 2, !ProStore.shared.isPro, !TrialQuota.shared.consume(.multiSplit) {
-            showPaywall = true
+
+        // 试卷拆分：第 cut.page 页在红线处切一刀，上半归试卷、下半归答案。
+        // 和多段拆分共用同一份额度：这一刀比按页码拆实用得多，不能白送。
+        if mode == .exam {
+            guard let cut else { return }
+            chargedTrial = false
+            if !ProStore.shared.isPro {
+                guard TrialQuota.shared.consume(.multiSplit) else {
+                    showPaywall = true
+                    return
+                }
+                chargedTrial = true
+            }
+            runExamSplit(pdf: pdf, cut: cut)
             return
         }
+
+        let specs = preparedSpecs
+        guard !specs.isEmpty else { return }
+        // 先看规则里到底有没有落在文档内的页码：全是无效页码就不该扣额度。
+        let usable = specs.filter {
+            !DocumentTools.parsePages($0, maxPage: totalPages).pages.isEmpty
+        }
+        guard !usable.isEmpty else {
+            note = nil
+            errorMessage = "这些页码都不在文档范围内（共 \(totalPages) 页），没有可以拆的内容。"
+            return
+        }
+        // 免费版两段以内随便拆；三段起算专业版能力，每天给几次试用。
+        chargedTrial = false
+        if specs.count > 2, !ProStore.shared.isPro {
+            guard TrialQuota.shared.consume(.multiSplit) else {
+                showPaywall = true
+                return
+            }
+            chargedTrial = true
+        }
+        runSplit(pdf: pdf, specs: specs)
+    }
+
+    private func runExamSplit(pdf: URL, cut: ExamCut) {
         splitting = true
         note = nil
+        let base = outputBaseName
+        let total = totalPages
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let result = try DocumentTools.splitPDF(at: pdf, rules: specs)
+                let result = try DocumentTools.splitExamPDF(
+                    at: pdf,
+                    page: cut.page,
+                    cutFromTop: cut.cutFromTop,
+                    names: ["\(base)-试卷", "\(base)-答案"]
+                )
+                // 说明按产物真实页数反推，而不是在 UI 侧再算一遍阈值：
+                // 只要拆分逻辑改了口径（比如贴边阈值），这里跟着自动对。
+                let examFile = result.files.first { $0.lastPathComponent.contains("-试卷") }
+                let answerFile = result.files.first { $0.lastPathComponent.contains("-答案") }
+                let examPages = examFile.map { DocumentTools.pageCount($0) } ?? 0
+                let answerPages = answerFile.map { DocumentTools.pageCount($0) } ?? 0
+                let text = Self.splitNote(
+                    page: cut.page, total: total,
+                    examPages: examPages, answerPages: answerPages
+                )
                 DispatchQueue.main.async {
                     splitting = false
-                    // 拆分产物单独一个目录，别跟转换的临时目录混在一起。
+                    chargedTrial = false
                     DocumentTools.removeTempDir(tempDir)
                     tempDir = result.dir
                     outputs = result.files
-                    note = result.invalid.isEmpty
-                        ? "已按 \(result.files.count) 段生成 \(result.files.count) 个文档。"
-                        : "这些页码超出范围，已跳过：\(result.invalid.joined(separator: "、"))"
+                    note = text
                 }
             } catch {
                 let text = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 DispatchQueue.main.async {
                     splitting = false
+                    refundTrialIfNeeded()
                     errorMessage = text
                 }
             }
         }
+    }
+
+    private func runSplit(
+        pdf: URL,
+        specs: [String],
+        names: [String]? = nil,
+        successNote: String? = nil
+    ) {
+        splitting = true
+        note = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let result = try DocumentTools.splitPDF(at: pdf, rules: specs, names: names)
+                DispatchQueue.main.async {
+                    splitting = false
+                    chargedTrial = false
+                    // 拆分产物单独一个目录，别跟转换的临时目录混在一起。
+                    DocumentTools.removeTempDir(tempDir)
+                    tempDir = result.dir
+                    outputs = result.files
+                    if let successNote = successNote {
+                        note = successNote
+                    } else {
+                        note = result.invalid.isEmpty
+                            ? "已按 \(result.files.count) 段生成 \(result.files.count) 个文档。"
+                            : "这些页码超出范围，已跳过：\(result.invalid.joined(separator: "、"))"
+                    }
+                }
+            } catch {
+                let text = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                DispatchQueue.main.async {
+                    splitting = false
+                    refundTrialIfNeeded()
+                    errorMessage = text
+                }
+            }
+        }
+    }
+
+    /// 拆分没做成：把这一刀扣掉的试用额度还回去。
+    private func refundTrialIfNeeded() {
+        guard chargedTrial else { return }
+        chargedTrial = false
+        if !ProStore.shared.isPro { TrialQuota.shared.refund(.multiSplit) }
     }
 }
 
@@ -336,49 +612,47 @@ struct ToolResultRow: View {
             }
             .buttonStyle(.plain)
 
-            Menu {
-                Button(action: onPreview) { Label("打开", systemImage: "eye") }
-                Button { onAction(.export(file)) } label: {
-                    Label("另存为…", systemImage: "folder.badge.plus")
-                }
-                Button { onAction(.share(DocumentDelivery.share(items: [file]))) } label: {
-                    Label("分享给微信", systemImage: "square.and.arrow.up")
-                }
-                if DocumentTools.isDocument(DocumentTools.ext(file.lastPathComponent)) {
-                    Button {
-                        PrintEntry.systemPrint(url: file, failure: { _ in })
-                    } label: {
-                        Label("打印…", systemImage: "printer")
-                    }
-                }
-                if DocumentTools.ext(file.lastPathComponent) == "pdf" {
-                    Button {
-                        onAction(.split(file))
-                    } label: {
-                        Label("继续拆分…", systemImage: "scissors")
-                    }
-                    Button {
-                        Task {
-                            if let prepared = try? await PrintEntry.prepareSimplePrint(url: file) {
-                                onAction(.simplePrint(url: prepared.pdf, tempDir: prepared.tempDir))
-                            }
-                        }
-                    } label: {
-                        Label("简单打印…", systemImage: "printer.dotmatrix")
-                    }
-                }
-                Button {
-                    onAction(.forward(ForwardRequest(fileURL: file, text: nil, title: "转发文件")))
-                } label: {
-                    Label("转发…", systemImage: "arrowshape.turn.up.right")
-                }
+            // 用一次性弹层而不是 Menu：Menu 挂在行里，宿主视图一刷新就跟着重建，
+            // 列表里看着就是「每隔几秒闪一下」。弹层只在点开时出现，不受刷新影响。
+            Button {
+                showActions = true
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.title3)
                     .foregroundStyle(.secondary)
             }
+            .buttonStyle(.plain)
+            .confirmationDialog("\(file.lastPathComponent)", isPresented: $showActions, titleVisibility: .visible) {
+                Button("打开预览") { onPreview() }
+                Button("发送给…") {
+                    onAction(.forward(ForwardRequest(fileURL: file, text: nil, title: "发送文件")))
+                }
+                Button("分享给微信") {
+                    onAction(.share(DocumentDelivery.share(items: [file])))
+                }
+                if DocumentTools.isDocument(DocumentTools.ext(file.lastPathComponent)) {
+                    Button("打印…") {
+                        PrintEntry.systemPrint(url: file, failure: { _ in })
+                    }
+                }
+                if isPDF {
+                    Button("继续拆分…") { onAction(.split(file)) }
+                    Button("简单打印…") {
+                        Task {
+                            if let prepared = try? await PrintEntry.prepareSimplePrint(url: file) {
+                                onAction(.simplePrint(url: prepared.pdf, tempDir: prepared.tempDir))
+                            }
+                        }
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            }
         }
     }
+
+    @State private var showActions = false
+
+    private var isPDF: Bool { DocumentTools.ext(file.lastPathComponent) == "pdf" }
 
     private var detail: String {
         let pages = DocumentTools.pageCount(file)

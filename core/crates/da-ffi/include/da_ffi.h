@@ -227,6 +227,10 @@ int32_t da_transfer_send(DaShell *shell, const char *peer_id_hex, const char *pa
 /// 入队一条纯文本消息：peer_id_hex 来自快照，code 是对方 4 位口令。
 int32_t da_transfer_send_text(DaShell *shell, const char *peer_id_hex, const char *text,
                               const char *code, const char *note);
+/// 重发一条失败的消息（沿用这条记录）。0 成功 / -1 失败。
+int32_t da_transfer_retry(DaShell *shell, const char *job_id_hex);
+/// 最近一次 da_transfer_send / da_transfer_send_text 失败的原因（没失败时为空串）。
+int32_t da_transfer_last_error(char *out, size_t cap);
 /// 外部文件入库（微信「用其它方式打开」/ 文件 App）：复制进接收目录并登记成已收到的消息。
 /// 0 成功 / -1 失败（文件不可读、不是普通文件等）。
 int32_t da_transfer_ingest_file(DaShell *shell, const char *path, const char *note);
@@ -241,6 +245,8 @@ int32_t da_transfer_announce(DaShell *shell);
 int32_t da_transfer_cancel(DaShell *shell, const char *job_id_hex);
 /// 删除一条消息（连同接收目录里的文件）。0 成功 / -1 失败。
 int32_t da_transfer_delete_job(DaShell *shell, const char *job_id_hex);
+/// 删除文件：只删这一条的文件并从文件列表隐藏，消息记录保留（聊天里显示「文件已删除」）。
+int32_t da_transfer_clear_job_file(DaShell *shell, const char *job_id_hex);
 /// 从「我的设备」移除；附近仍会发现，重新添加需再输口令。
 int32_t da_transfer_forget_peer(DaShell *shell, const char *peer_id_hex);
 /// 改设备分组：0 成功 / -1 参数错或设备没配对。空字符串 = 移回「未分组」。
@@ -273,6 +279,8 @@ int32_t da_transfer_session_send(DaTransferSession *session, const char *peer_id
                                  const char *path, const char *code, const char *note);
 /// 删除一条消息（连同接收目录里的文件）。0 成功 / -1 失败。
 int32_t da_transfer_session_delete_job(DaTransferSession *session, const char *job_id_hex);
+/// 删除文件：只删这一条的文件并从文件列表隐藏，消息记录保留（聊天里显示「文件已删除」）。
+int32_t da_transfer_session_clear_job_file(DaTransferSession *session, const char *job_id_hex);
 /// 外部文件入库：复制进接收目录并登记成一条已收到的消息。0 成功 / -1 失败。
 int32_t da_transfer_session_ingest_file(DaTransferSession *session, const char *path,
                                         const char *note);
@@ -298,6 +306,7 @@ int32_t da_transfer_session_set_game_port(DaTransferSession *session, uint16_t p
 uint32_t da_transfer_session_refresh_code(DaTransferSession *session);
 /* 配对时存下的对方口令；没有返回 -1。 */
 int32_t da_transfer_session_peer_code(DaTransferSession *session, const char *peer_id, char *out, size_t cap);
+int32_t da_transfer_session_retry(DaTransferSession *session, const char *job_id_hex);
 int32_t da_transfer_session_cancel(DaTransferSession *session, const char *job_id_hex);
 int32_t da_transfer_session_clear_finished(DaTransferSession *session);
 

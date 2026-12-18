@@ -236,6 +236,22 @@ pub extern "C" fn da_transfer_session_delete_job(
     if session.core.transfer_delete_job(job_id) { 0 } else { -1 }
 }
 
+/// 「删除文件」：只删这一条的文件（文件列表里隐藏，聊天里显示「文件已删除」），
+/// 消息记录保留。返回 0 成功 / -1 失败。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_clear_job_file(
+    session: *mut DaTransferSession,
+    job_id_hex: *const c_char,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(job_id) = (unsafe { str_arg(job_id_hex) }) else {
+        return -1;
+    };
+    if session.core.transfer_clear_job_file(job_id) { 0 } else { -1 }
+}
+
 /// 外部文件入库（微信「用其它方式打开」/ 文件 App）。返回 0 成功 / -1 失败。
 #[no_mangle]
 pub extern "C" fn da_transfer_session_ingest_file(
@@ -430,6 +446,31 @@ pub extern "C" fn da_transfer_session_cancel(
     };
     session.core.transfer_cancel(job);
     0
+}
+
+/// 重发一条失败的消息（沿用这条记录，不新增）。
+/// 0 成功 / -1 失败（原因见 da_transfer_last_error）。
+#[no_mangle]
+pub extern "C" fn da_transfer_session_retry(
+    session: *mut DaTransferSession,
+    job_id_hex: *const c_char,
+) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(job) = (unsafe { str_arg(job_id_hex) }) else {
+        return -1;
+    };
+    match session.core.transfer_retry(job) {
+        Ok(_) => {
+            crate::shell::set_last_transfer_err(None);
+            0
+        }
+        Err(e) => {
+            crate::shell::set_last_transfer_err(Some(format!("{e:#}")));
+            -1
+        }
+    }
 }
 
 #[no_mangle]

@@ -16,6 +16,7 @@ struct SettingsView: View {
     @State private var cacheHint = ""
     @State private var pruneHint = ""
     @State private var pruneConfirmDays: Int?
+    @State private var confirmDeleteFiles = false
     @State private var powerMode = PowerMode.current
     @State private var keepAwake = KeepAwake.enabled
     @ObservedObject private var net = NetworkStatus.shared
@@ -128,15 +129,15 @@ struct SettingsView: View {
                     }
 
                     Button {
-                        store.clearFinished()
+                        confirmDeleteFiles = true
                     } label: {
-                        Label("清空已完成文件", systemImage: "trash")
+                        Label("删除文件", systemImage: "trash")
                     }
                     .disabled(store.snapshot.jobs.allSatisfy { !$0.isDone })
                 } header: {
                     Text("消息保留")
                 } footer: {
-                    Text("消息会保存在本机，重启 App 后仍在。超过保留期的消息会被自动清理，对应的接收文件一并从磁盘删除；收藏的消息和文件不会被删除。「清空已完成文件」只把文件从文件页移除，聊天记录仍保留到过期。清理只处理接收目录内的文件，不会动你其它文件。")
+                    Text("消息会保存在本机，重启 App 后仍在。超过保留期的消息会被自动清理，对应的接收文件一并从磁盘删除；收藏的消息和文件不会被删除。「删除文件」会把这些文件从本机磁盘和文件页一起删掉，聊天记录保留，显示为「文件已删除」。清理只处理接收目录内的文件，不会动你其它文件。")
                 }
 
                 Section {
@@ -358,7 +359,7 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    #if DEBUG || STAGING
+                    #if DEBUG
                     // 测试后门：只在 Debug 构建里出现，用来在免费/付费两套路径之间来回切。
                     Toggle("模拟专业版（调试）", isOn: Binding(
                         get: { pro.debugPro },
@@ -413,6 +414,22 @@ struct SettingsView: View {
                             .frame(maxWidth: .infinity, alignment: .center)
                     }
                 }
+            }
+            .confirmationDialog(
+                "删除所有已收到的文件？",
+                isPresented: Binding(
+                    get: { confirmDeleteFiles },
+                    set: { if !$0 { confirmDeleteFiles = false } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("删除文件", role: .destructive) {
+                    store.clearFinished()
+                    confirmDeleteFiles = false
+                }
+                Button("取消", role: .cancel) { confirmDeleteFiles = false }
+            } message: {
+                Text("已收到的文件会从本机和文件页删掉（收藏的除外），聊天记录保留，显示为「文件已删除」。")
             }
             .alert("删除旧消息？", isPresented: Binding(
                 get: { pruneConfirmDays != nil },

@@ -69,6 +69,16 @@ final class TrialQuota: ObservableObject {
         return true
     }
 
+    /// 退回一次：扣了但活没干成（打印失败、拆分出错）时用，别让用户白耗额度。
+    func refund(_ f: Feature) {
+        if ProStore.shared.isPro { return }
+        rolloverIfNeeded()
+        let done = used[f.rawValue] ?? 0
+        guard done > 0 else { return }
+        used[f.rawValue] = done - 1
+        save()
+    }
+
     /// 给界面显示的一句话，例如「今天还能试用 1 次」。
     func hint(_ f: Feature) -> String {
         if ProStore.shared.isPro { return "" }

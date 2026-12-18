@@ -38,6 +38,7 @@
 		100000000000000000000023 /* MessageActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000023 /* MessageActions.swift */; };
 		100000000000000000000024 /* ExternalFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000024 /* ExternalFiles.swift */; };
 		100000000000000000000025 /* DocumentSplitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000025 /* DocumentSplitView.swift */; };
+		10000000000000000000F1 /* ExamCutPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000F1 /* ExamCutPreview.swift */; };
 		100000000000000000000026 /* GameStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000026 /* GameStore.swift */; };
 		100000000000000000000027 /* GameView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000027 /* GameView.swift */; };
 		100000000000000000000028 /* ConfigUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000028 /* ConfigUpdater.swift */; };
@@ -84,6 +85,7 @@
 		200000000000000000000023 /* MessageActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/MessageActions.swift; sourceTree = "<group>"; };
 		200000000000000000000024 /* ExternalFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/ExternalFiles.swift; sourceTree = "<group>"; };
 		200000000000000000000025 /* DocumentSplitView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/DocumentSplitView.swift; sourceTree = "<group>"; };
+		20000000000000000000F1 /* ExamCutPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions/ExamCutPreview.swift; sourceTree = "<group>"; };
 		200000000000000000000026 /* GameStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameStore.swift; sourceTree = "<group>"; };
 		200000000000000000000027 /* GameView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameView.swift; sourceTree = "<group>"; };
 		200000000000000000000029 /* ChatRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatRouter.swift; sourceTree = "<group>"; };
@@ -153,6 +155,7 @@
 				200000000000000000000023 /* MessageActions.swift */,
 				200000000000000000000024 /* ExternalFiles.swift */,
 				200000000000000000000025 /* DocumentSplitView.swift */,
+				20000000000000000000F1 /* ExamCutPreview.swift */,
 				200000000000000000000026 /* GameStore.swift */,
 				200000000000000000000027 /* GameView.swift */,
 				200000000000000000000028 /* ConfigUpdater.swift */,
@@ -280,6 +283,7 @@
 				100000000000000000000023 /* MessageActions.swift in Sources */,
 				100000000000000000000024 /* ExternalFiles.swift in Sources */,
 				100000000000000000000025 /* DocumentSplitView.swift in Sources */,
+				10000000000000000000F1 /* ExamCutPreview.swift in Sources */,
 				100000000000000000000026 /* GameStore.swift in Sources */,
 				100000000000000000000027 /* GameView.swift in Sources */,
 				100000000000000000000028 /* ConfigUpdater.swift in Sources */,

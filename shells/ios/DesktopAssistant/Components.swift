@@ -181,7 +181,19 @@ struct ImageBubble: View {
         } label: {
             VStack(spacing: 0) {
                 Group {
-                    if let thumbnail {
+                    if job.filesCleared {
+                        ZStack {
+                            Color(.tertiarySystemFill)
+                            VStack(spacing: 6) {
+                                Image(systemName: "trash.slash")
+                                    .font(.system(size: 24))
+                                    .foregroundStyle(.secondary)
+                                Text("文件已删除")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    } else if let thumbnail {
                         Image(uiImage: thumbnail)
                             .resizable()
                             .scaledToFill()
@@ -213,7 +225,7 @@ struct ImageBubble: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer(minLength: 4)
-                        Text(job.sizeLabel)
+                        Text(job.filesCleared ? "文件已删除" : job.sizeLabel)
                             .font(.system(size: 9.5))
                             .fixedSize()
                     }
@@ -242,7 +254,7 @@ struct FileBubble: View {
             if job.isDone { onOpen?() }
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: "doc.fill")
+                Image(systemName: job.filesCleared ? "trash.slash" : "doc.fill")
                     .font(.system(size: 19))
                     .foregroundStyle(p.accent)
                     .frame(width: 34, height: 40)
@@ -253,9 +265,16 @@ struct FileBubble: View {
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(p.primary)
                         .lineLimit(2)
-                    Text(job.isOutgoing ? "\(job.sizeLabel) · \(job.statusLabel)" : job.sizeLabel)
-                        .font(.caption2)
-                        .foregroundStyle(p.secondary)
+                    // 文件被删掉之后消息还在，这里明确写清楚，别让人以为点开还能看。
+                    if job.filesCleared {
+                        Text("文件已删除")
+                            .font(.caption2)
+                            .foregroundStyle(p.secondary)
+                    } else {
+                        Text(job.isOutgoing ? "\(job.sizeLabel) · \(job.statusLabel)" : job.sizeLabel)
+                            .font(.caption2)
+                            .foregroundStyle(p.secondary)
+                    }
                     // 随文件写的那句留言，发送方 / 接收方都要看得到。
                     if let note = job.note, !note.isEmpty {
                         Text(note)

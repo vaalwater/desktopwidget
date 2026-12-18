@@ -2,8 +2,8 @@
   "rev": 1,
   "updated": "2026-12-18",
   "trial": {
-    "duplex": 99,
-    "multiSplit": 99
+    "duplex": 9,
+    "multiSplit": 2
   },
   "pro": []
 }

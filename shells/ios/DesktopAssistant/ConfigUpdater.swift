@@ -101,16 +101,22 @@ final class ConfigUpdater: ObservableObject {
                 return
             }
             let abi = UInt32(da_abi_version())
-            // 清单里已经没有的 id：本地缓存整个删掉。放在下载之前，
-            // 免得"下架了但一直躺在设备上"；清单里还留着的（哪怕 revoked）不动。
-            let pruned = purgeMissing(manifest.items.map(\.id))
             let usable = manifest.items.filter { item in
                 (item.revoked ?? false) == false && UInt32(item.minAbi ?? 0) <= abi
+            }
+            // 空清单 / 一个都用不上时绝不动本地缓存：网络被劫持、服务端配置写错、
+            // JSON 被截断成空数组，都不能变成「把用户手上的玩法清光」。
+            guard !manifest.items.isEmpty else {
+                message = "清单是空的，本次不动本地配置"
+                return
             }
             if usable.isEmpty {
                 message = "清单里没有这个版本能用的配置"
                 return
             }
+            // 清单里已经没有的 id：本地缓存整个删掉。放在下载之前，
+            // 免得"下架了但一直躺在设备上"；清单里还留着的（哪怕 revoked）不动。
+            let pruned = purgeMissing(manifest.items.map(\.id))
 
             var installed = 0
             var skipped = 0

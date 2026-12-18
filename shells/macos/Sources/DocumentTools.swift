@@ -6,8 +6,84 @@ import PDFKit
 import CoreText
 
 /// 消息气泡包装：只额外处理右键（含 Ctrl+左键），其它交互保持原样。
+///
+/// 单击不在这里做手势：气泡上有收藏星、重新发送这类 NSButton，
+/// 挂在气泡上的点击手势会把按钮的点击一起吃掉（按钮不响应、反而把文件打开了）。
+/// 单击统一交给文档视图上那个带 NSButton 排除的识别器。
 final class MessageBubbleView: NSView {
     var onContextMenu: ((NSView) -> Void)?
+    /// 单击气泡（按钮以外的地方）：文件消息打开文件，文本消息按需响应。
+    var onTap: (() -> Void)?
+    /// 单击右上角的收藏星。
+    var onFavorite: (() -> Void)?
+    /// 收藏星所占的矩形（气泡内坐标）。星是画的标签，不是按钮：
+    /// 子按钮在这层滚动视图里拿不到完整的按下/抬起，点了会毫无反应。
+    var starRect: NSRect = .zero
+
+    /// 气泡底色 / 边线。存成动态色，跟随明暗外观重新解析：
+    /// 直接把 NSColor 的 CGColor 塞给 layer 会固定在创建时的那一档，
+    /// 切到深色模式后就是「白底白字」。
+    var fillColor: NSColor = .controlBackgroundColor {
+        didSet { needsDisplay = true }
+    }
+    var strokeColor: NSColor = .separatorColor {
+        didSet { needsDisplay = true }
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    /// 气泡里只有按钮需要自己接事件；标签、图标这些不参与命中，
+    /// 点击一律落到气泡本身，这样「点哪儿都能打开」和「按钮优先」能同时成立。
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        var view: NSView? = hit
+        while let current = view {
+            if current is NSButton { return current }
+            if current === self { return self }
+            view = current.superview
+        }
+        return hit
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        // 按下和抬起都在气泡内才算一次单击，拖拽滚页不触发。
+        guard bounds.contains(point) else { return }
+        if starRect.contains(point) {
+            onFavorite?()
+        } else {
+            onTap?()
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        layer.backgroundColor = resolved(fillColor).cgColor
+        if layer.borderWidth > 0 {
+            layer.borderColor = resolved(strokeColor).cgColor
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    /// 把动态色解析成当前外观下的具体颜色（performAsCurrentDrawingAppearance 返回 Void，得在外面接）。
+    private func resolved(_ color: NSColor) -> NSColor {
+        var out = color
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            out = color.usingColorSpace(.sRGB) ?? color
+        }
+        return out
+    }
 
     override func rightMouseDown(with event: NSEvent) {
         onContextMenu?(self)

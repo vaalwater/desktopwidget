@@ -1749,6 +1749,27 @@ pub extern "C" fn da_transfer_snapshot(
     write_c_string(&json, out, cap)
 }
 
+/// 最近一次发送失败的原文，供界面显示具体原因（读不了、口令不对…）。
+/// 只给 `da_transfer_send*` 用：它们只返回 i32，光看 -1 没法告诉用户为什么失败。
+pub(crate) static TRANSFER_LAST_ERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(crate) fn set_last_transfer_err(msg: Option<String>) {
+    if let Ok(mut g) = TRANSFER_LAST_ERR.lock() {
+        *g = msg;
+    }
+}
+
+/// 取最近一次发送失败的原因。没有失败时写空串。
+#[no_mangle]
+pub extern "C" fn da_transfer_last_error(out: *mut c_char, cap: usize) -> i32 {
+    let msg = TRANSFER_LAST_ERR
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
+    write_c_string(&msg, out, cap)
+}
+
 /// 入队发送。`peer_id_hex` 来自快照；`code` 是对方屏幕上的 4 位口令。
 #[no_mangle]
 pub extern "C" fn da_transfer_send(
@@ -1775,9 +1796,13 @@ pub extern "C" fn da_transfer_send(
         .core
         .transfer_send(peer, std::path::Path::new(path), code, note)
     {
-        Ok(_) => 0,
+        Ok(_) => {
+            set_last_transfer_err(None);
+            0
+        }
         Err(e) => {
             log::warn!("da_transfer_send failed: {e}");
+            set_last_transfer_err(Some(format!("{e:#}")));
             -1
         }
     }
@@ -1806,9 +1831,13 @@ pub extern "C" fn da_transfer_send_text(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     match shell.core.transfer_send_text(peer, text, code, note) {
-        Ok(_) => 0,
+        Ok(_) => {
+            set_last_transfer_err(None);
+            0
+        }
         Err(e) => {
             log::warn!("da_transfer_send_text failed: {e}");
+            set_last_transfer_err(Some(format!("{e:#}")));
             -1
         }
     }
@@ -1926,6 +1955,45 @@ pub extern "C" fn da_transfer_delete_job(shell: *mut DaShell, job_id_hex: *const
         return -1;
     };
     if shell.core.transfer_delete_job(job) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// 重发一条失败的消息（沿用这条记录，不新增）。0 成功 / -1 失败（原因见 da_transfer_last_error）。
+#[no_mangle]
+pub extern "C" fn da_transfer_retry(shell: *mut DaShell, job_id_hex: *const c_char) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(job) = (unsafe { ffi_str(job_id_hex) }) else {
+        return -1;
+    };
+    match shell.core.transfer_retry(job) {
+        Ok(_) => {
+            set_last_transfer_err(None);
+            0
+        }
+        Err(e) => {
+            log::warn!("da_transfer_retry failed: {e}");
+            set_last_transfer_err(Some(format!("{e:#}")));
+            -1
+        }
+    }
+}
+
+/// 「删除文件」：只删这一条的文件（文件列表里隐藏，聊天里显示「文件已删除」），
+/// 消息记录保留。0 成功 / -1 失败。
+#[no_mangle]
+pub extern "C" fn da_transfer_clear_job_file(shell: *mut DaShell, job_id_hex: *const c_char) -> i32 {
+    let Some(shell) = (unsafe { shell.as_mut() }) else {
+        return -1;
+    };
+    let Some(job) = (unsafe { ffi_str(job_id_hex) }) else {
+        return -1;
+    };
+    if shell.core.transfer_clear_job_file(job) {
         0
     } else {
         -1

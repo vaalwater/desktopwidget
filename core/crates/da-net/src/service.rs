@@ -865,6 +865,101 @@ impl Service {
         }
     }
 
+    /// 重新发一条失败的消息。文件和文本都按原内容重发，沿用这条记录（不新增消息）。
+    pub fn retry_job(&self, job_id: &str) -> anyhow::Result<String> {
+        let (payload, lock, peer_id) = {
+            let mut g = self.inner.lock().unwrap();
+            let pos = g
+                .jobs
+                .iter()
+                .position(|j| j.id == job_id)
+                .ok_or_else(|| anyhow::anyhow!("消息不存在"))?;
+            // 先把要用到的字段抄出来，后面还要借用 g.trusted。
+            let (
+                direction,
+                state,
+                peer_id,
+                stored_code,
+                kind,
+                saved_text,
+                source_path,
+            ) = {
+                let job = &mut g.jobs[pos];
+                (
+                    job.direction,
+                    job.state,
+                    job.peer_id.clone(),
+                    job.queued_code.clone().filter(|c| !c.trim().is_empty()),
+                    job.kind,
+                    job.text.clone(),
+                    job.source_path.clone(),
+                )
+            };
+            anyhow::ensure!(
+                direction == TransferDirection::Send,
+                "只能重发自己发出去的消息"
+            );
+            // 「等待对方上线」也允许手动重发：重启后自动补发没走通时，用户得能自己推一次。
+            anyhow::ensure!(
+                matches!(
+                    state,
+                    TransferState::Failed | TransferState::Canceled | TransferState::WaitingConnection
+                ),
+                "这条消息不在可重发状态"
+            );
+            let code = stored_code
+                .or_else(|| g.trusted.get(&peer_id).map(|t| t.code.clone()))
+                .unwrap_or_default();
+            anyhow::ensure!(!code.trim().is_empty(), "缺少对方口令，重新添加这台设备后再试");
+            let payload = if kind == PayloadKind::Text || kind == PayloadKind::Ledger {
+                let text = saved_text.ok_or_else(|| anyhow::anyhow!("这条消息没有内容"))?;
+                SendPayload::Text {
+                    text,
+                    code: code.trim().to_string(),
+                    kind,
+                }
+            } else {
+                let path = source_path.ok_or_else(|| anyhow::anyhow!("找不到原文件，无法重发"))?;
+                SendPayload::File {
+                    path: PathBuf::from(path),
+                    code: code.trim().to_string(),
+                }
+            };
+            if let Some(j) = g.jobs.iter_mut().find(|j| j.id == job_id) {
+                j.state = TransferState::Queued;
+                j.error = None;
+                j.transferred = 0;
+                j.sha256_ok = None;
+                j.queued_code = Some(code.trim().to_string());
+                j.auto_sent = false;
+                j.updated_at = now_unix();
+            }
+            let lock = g
+                .peer_locks
+                .entry(peer_id.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone();
+            g.dirty = true;
+            g.changed();
+            (payload, lock, peer_id)
+        };
+
+        let inner = self.inner.clone();
+        let worker_job = job_id.to_string();
+        let note = {
+            let g = self.inner.lock().unwrap();
+            g.jobs
+                .iter()
+                .find(|j| j.id == job_id)
+                .and_then(|j| j.note.clone())
+        };
+        thread::spawn(move || {
+            let _serial = lock.lock().unwrap();
+            run_send_worker(&inner, &worker_job, &peer_id, payload, note, false);
+        });
+        Ok(job_id.to_string())
+    }
+
     /// 入队一个发送任务，立即返回 job id；实际传输在后台线程。
     pub fn send_file(
         &self,
@@ -876,6 +971,9 @@ impl Service {
         anyhow::ensure!(!code.trim().is_empty(), "缺少对方连接口令");
         let meta = fs::metadata(path)?;
         anyhow::ensure!(meta.is_file(), "不是文件");
+        // 微信/其它 App 容器里的文件，metadata 拿得到但真正 open 会被系统拒绝（TCC）。
+        // 这里先试读一次：宁可当场报「读不了」，也别入队后把读失败错报成「对方离线」。
+        ensure_readable(path)?;
         let file_name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
@@ -914,11 +1012,8 @@ impl Service {
                 },
                 note: note.clone(),
                 save_path: None,
-                source_path: if offline {
-                    Some(path.to_string_lossy().to_string())
-                } else {
-                    None
-                },
+                // 来源路径一直留着：离线补发要用，自己发出去的文件在会话里也要能打开、另存。
+                source_path: Some(path.to_string_lossy().to_string()),
                 queued_code: if offline { Some(code.trim().to_string()) } else { None },
                 kind: PayloadKind::File,
                 text: None,
@@ -1233,6 +1328,35 @@ impl Service {
         true
     }
 
+    /// 「删除文件」：只删这一条的文件，消息记录留着。
+    /// 文件从文件列表隐藏，聊天里那条消息照常在，壳子按 files_cleared 显示「文件已删除」。
+    pub fn clear_job_file(&self, job_id: &str) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let receive = g.receive_dir.clone();
+        let Some(pos) = g.jobs.iter().position(|j| j.id == job_id) else {
+            return false;
+        };
+        let job = &mut g.jobs[pos];
+        // 文字消息没有文件；还在传的不让删，免得删到一半文件又写回来。
+        if job.kind == PayloadKind::Text || !job.state.is_finished() {
+            return false;
+        }
+        if job.files_cleared {
+            return true;
+        }
+        if let Some(p) = job.save_path.clone() {
+            let path = Path::new(&p);
+            if path.parent() == Some(receive.as_path()) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        job.files_cleared = true;
+        job.updated_at = now_unix();
+        g.dirty = true;
+        g.changed();
+        true
+    }
+
     /// 文件页的「清空已完成」：只把已完成文件从文件列表隐藏，不删聊天记录，也不删磁盘文件；
     /// 消息记录（含文件消息）交给保留期清理。
     pub fn clear_finished(&self) {
@@ -1468,8 +1592,36 @@ fn load_jobs(dir: &Path) -> Vec<TransferJob> {
     ) else {
         return Vec::new();
     };
+    // 上次还在发（不是离线排队）的任务，queued_code 可能是空的；
+    // 重启后要发就得有口令，这里按信任列表补上，否则重发和自动补发都过不去。
+    let trusted = load_trusted(dir);
     for j in jobs.iter_mut() {
-        if !j.state.is_finished() {
+        if j.state.is_finished() {
+            continue;
+        }
+        // 自己发出去、还在排队/等待的消息：进程是被关掉的，不是发不出去。
+        // 留着「等待」，对方下次广播时由 flush_waiting 自动补发。
+        let sendable = j.direction == TransferDirection::Send
+            && match j.kind {
+                PayloadKind::Text | PayloadKind::Ledger => j.text.is_some(),
+                _ => j.source_path.is_some(),
+            };
+        if sendable {
+            j.state = TransferState::WaitingConnection;
+            j.error = Some("等待对方上线".into());
+            let has_code = j
+                .queued_code
+                .as_ref()
+                .map(|c| !c.trim().is_empty())
+                .unwrap_or(false);
+            if !has_code {
+                if let Some(t) = trusted.get(&j.peer_id) {
+                    if !t.code.trim().is_empty() {
+                        j.queued_code = Some(t.code.clone());
+                    }
+                }
+            }
+        } else {
             j.state = TransferState::Failed;
             j.error = Some("上次未完成".into());
         }
@@ -2063,8 +2215,16 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
 
     let peer_id = hello.from_id.clone();
     let peer_name = hello.from_name.clone();
+    // 同一个信封重收：先把旧任务里已经落盘的文件记下来，等新一次接收完成后再清理，
+    // 否则旧文件会一直留在接收目录里（新的走 unique_path，不会覆盖它）。
+    let mut stale_paths: Vec<PathBuf> = Vec::new();
     {
         let mut g = inner.lock().unwrap();
+        for old in g.jobs.iter().filter(|j| j.id == job_id) {
+            if let Some(path) = old.save_path.as_ref() {
+                stale_paths.push(PathBuf::from(path));
+            }
+        }
         g.jobs.retain(|j| j.id != job_id);
         g.jobs.push(TransferJob {
             id: job_id.clone(),
@@ -2224,6 +2384,15 @@ fn handle_conn(mut stream: Box<dyn Stream>, inner: Arc<Mutex<Inner>>) {
         &format!("{name} · 来自 {peer_name}"),
     );
     drop(g);
+    // 同一信封重收成功：旧的物理文件已经没人指向了，顺手删掉，别在接收目录里越堆越多。
+    // 只有新文件真的落盘才删，接收失败时旧文件留着还能用。
+    if complete {
+        for old in &stale_paths {
+            if old.starts_with(&receive_dir) && old.exists() && Some(old.as_path()) != final_path.as_ref().map(|p| p.as_path()) {
+                let _ = fs::remove_file(old);
+            }
+        }
+    }
     let _ = write_frame(
         &mut stream,
         &Frame::Bye(Bye {
@@ -2296,6 +2465,27 @@ fn run_send_worker(
     // 除了「口令不对」这种确定性错误，其余发送失败都当传输问题处理：
     // 断网、链路在但对方其实收不到、通道被关掉，全都不该让消息直接判死。
     let chain = format!("{e:#}");
+    // 本地文件读不了（没磁盘权限/文件被移走）跟网络无关：直接判失败并说清原因，
+    // 否则会被下面的「连接失败」分支吞掉，永远显示「等待对方上线」。
+    if is_local_file_error(&chain) {
+        let msg = friendly_error(&e);
+        let name = g
+            .job_mut(job_id)
+            .map(|j| j.file_name.clone())
+            .unwrap_or_default();
+        if let Some(j) = g.job_mut(job_id) {
+            if !j.state.is_finished() {
+                j.state = TransferState::Failed;
+                j.error = Some(msg.clone());
+                j.queued_code = None;
+                j.updated_at = now_unix();
+            }
+        }
+        g.dirty = true;
+        g.changed();
+        g.notify("send_failed", "发送失败", &format!("{name}：{msg}"));
+        return;
+    }
     let is_auth_error = chain.contains("口令") || chain.contains("验证");
     let looks_like_connect_failure = !is_auth_error;
     if looks_like_connect_failure {
@@ -2498,7 +2688,6 @@ fn send_text_worker(
         };
         if ok {
             j.queued_code = None;
-            j.source_path = None;
         }
         j.auto_sent = ok && queued;
         j.updated_at = now_unix();
@@ -2711,7 +2900,6 @@ fn send_worker(
         };
         if ok {
             j.queued_code = None;
-            j.source_path = None;
         }
         j.auto_sent = ok && queued;
         j.updated_at = now_unix();
@@ -2756,9 +2944,56 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{stem}-{}", now_unix()))
 }
 
+/// 本机读文件失败（权限、文件没了），跟网络无关。
+fn is_local_file_error(chain: &str) -> bool {
+    [
+        "无法读取",
+        "Permission denied",
+        "Operation not permitted",
+        "No such file or directory",
+        "os error 1",
+        "os error 2",
+        "os error 13",
+    ]
+    .iter()
+    .any(|k| chain.contains(k))
+}
+
+/// 「读不了」的文案：权限问题给出可直接照做的授权路径。
+const PERMISSION_HINT: &str =
+    "无法读取该文件：系统没给它磁盘访问权限（系统设置 › 隐私与安全性 › 完全磁盘访问权限，勾选「仔坞。」后重开）";
+
+/// 发送前确认文件真的可读；读不了立刻返回带原因的错误。
+fn ensure_readable(path: &Path) -> anyhow::Result<()> {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => return Err(unreadable_err(&e)),
+    };
+    let mut probe = [0u8; 1];
+    match f.read(&mut probe) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(unreadable_err(&e)),
+    }
+}
+
+fn unreadable_err(e: &std::io::Error) -> anyhow::Error {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => anyhow::anyhow!(PERMISSION_HINT),
+        _ => anyhow::anyhow!("无法读取文件：{e}"),
+    }
+}
+
 fn friendly_error(e: &anyhow::Error) -> String {
     let s = e.to_string();
-    if s.contains("Broken pipe") || s.contains("os error 32") {
+    if s.contains("Operation not permitted") || s.contains("os error 1") {
+        PERMISSION_HINT.into()
+    } else if s.contains("Permission denied") || s.contains("os error 13") {
+        PERMISSION_HINT.into()
+    } else if s.contains("No such file or directory") || s.contains("os error 2") {
+        "文件已不在原位置（可能被移动或删除）".into()
+    } else if s.starts_with("无法读取") {
+        s
+    } else if s.contains("Broken pipe") || s.contains("os error 32") {
         "对方已取消或断开连接".into()
     } else if s.contains("Connection refused") || s.contains("os error 61") {
         "无法连接对方（可能已离线或防火墙拦截）".into()

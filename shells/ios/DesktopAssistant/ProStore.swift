@@ -38,7 +38,7 @@ final class ProStore: ObservableObject {
     /// 三个来源取或：真买过、服务端白名单命中、Debug/Staging 后门。
     /// Release 构建里 `#if DEBUG` 整段被编译剔除，后门不存在，也不读那个 UserDefaults 键。
     var isPro: Bool {
-        #if DEBUG || STAGING
+        #if DEBUG
         return debugPro || entitled || whitelisted
         #else
         return entitled || whitelisted
@@ -47,7 +47,7 @@ final class ProStore: ObservableObject {
 
     // MARK: - 调试后门（不进 Release）
 
-    #if DEBUG || STAGING
+    #if DEBUG
     private static let debugKey = "da.debug.pro"
 
     /// 后门开关。也可以用 scheme 的启动参数 `-da.debug.pro YES` 直接进 Pro 态。
@@ -179,15 +179,27 @@ final class ProStore: ObservableObject {
         }
     }
 
-    /// 对齐权益。只有拿到有效交易才升级；拿不到（离线、冷启动）就保持现状。
+    /// 对齐权益。只有拿到有效交易才升级；拿不到（离线、冷启动）就保持现状，
+    /// 但如果是「能查到历史交易、且那笔已经退款/撤销」，就要真的降级——
+    /// 否则退过款的账号在 Keychain 里留着 entitled=true，会一直白嫖。
     func refresh() async {
         for await result in Transaction.currentEntitlements {
             guard let t = try? result.payloadValue, t.productID == Self.productID else { continue }
             setPro(t.revocationDate == nil)
             return
         }
-        // 这里故意什么都不做：离线时 currentEntitlements 可能是空的，
-        // 但用户确实买过。宁可多给权益，也不能把付费用户降级。
+        // 当前没有任何有效权益：翻一遍历史交易，确认是本商品被撤销（退款），才算「在线确无权益」。
+        // 历史也拿不到（离线）时什么都不做，保持现状。
+        var revoked = false
+        var sawAny = false
+        for await result in Transaction.all {
+            guard let t = try? result.payloadValue, t.productID == Self.productID else { continue }
+            sawAny = true
+            if t.revocationDate != nil { revoked = true }
+        }
+        if sawAny, revoked {
+            setPro(false)
+        }
     }
 
     private func settle(_ result: VerificationResult<Transaction>) async {

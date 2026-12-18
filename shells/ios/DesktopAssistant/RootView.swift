@@ -1559,6 +1559,7 @@ struct InboxView: View {
     @State private var actionJob: TransferJob?
     @State private var showActions = false
     @State private var deleteJob: TransferJob?
+    @State private var confirmClearAll = false
     @State private var filter = ""
     @State private var sparkShowInfo = false
     @State private var editSpark = false
@@ -1724,7 +1725,7 @@ struct InboxView: View {
                         .background(.ultraThinMaterial, in: Capsule())
                 }
                 .padding(.trailing, 8)
-                Button("清空已完成") { store.clearFinished() }
+                Button("全部删除") { confirmClearAll = true }
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.white.opacity(0.8))
                     .padding(.horizontal, 12)
@@ -1818,6 +1819,11 @@ struct InboxView: View {
                         }
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            deleteJob = job
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
                         Button {
                             store.setFavorite(job, !job.favorite)
                         } label: {
@@ -1877,18 +1883,26 @@ struct InboxView: View {
             isPresented: $showActions
         )
         .confirmationDialog(
-            "删除这条消息？",
+            "删除这份文件？",
             isPresented: Binding(get: { deleteJob != nil }, set: { if !$0 { deleteJob = nil } }),
             titleVisibility: .visible,
             presenting: deleteJob
         ) { job in
             Button("删除文件", role: .destructive) {
-                if !store.delete(job) { actionError = "删除失败，可能已被清理" }
+                if !store.clearFile(job) { actionError = "删除失败，可能已被清理" }
                 deleteJob = nil
             }
             Button("取消", role: .cancel) { deleteJob = nil }
         } message: { job in
-            Text("「\(job.fileName)」会从消息列表移除，本机文件也会一起删掉。")
+            Text("「\(job.fileName)」会从本机和文件页删掉；聊天里的那条消息保留，显示为「文件已删除」。")
+        }
+        // 用 alert 而不是 confirmationDialog：确认框挂在长列表底部时会跟着从屏幕下沿弹出来，
+        // 按钮在半屏下方，手感很别扭。alert 固定居中，点得到。
+        .alert("全部删除收到的文件？", isPresented: $confirmClearAll) {
+            Button("全部删除", role: .destructive) { store.clearFinished() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("文件会从本机和文件页删掉（收藏的除外），聊天记录保留，显示为「文件已删除」。")
         }
         .sheet(isPresented: $editSpark) {
             SparkDocEditorView()

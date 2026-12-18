@@ -19,8 +19,8 @@ struct PaywallView: View {
     private let benefits: [Benefit] = [
         .init(icon: "printer.fill", title: "手动双面打印",
               detail: "一张纸打两页：先打背面，翻面再打正面。"),
-        .init(icon: "scissors", title: "多段拆分",
-              detail: "一份文档按多组页码拆成多个文件。"),
+        .init(icon: "scissors", title: "多段拆分与试卷拆分",
+              detail: "按多组页码拆成多个文件，或按答案位置把试卷切成试卷 + 答案。"),
         .init(icon: "checkmark.seal", title: "永久有效",
               detail: "一次买断，不订阅、不自动续费，换设备可恢复。"),
     ]

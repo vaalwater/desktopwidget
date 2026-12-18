@@ -33,13 +33,11 @@ struct PrintQueueEntry: Identifiable {
 /// 打印队列页：查看已提交 / 等待的批次，并取消尚未发送的批次。
 struct PrintQueueSheet: View {
     let entries: [PrintQueueEntry]
+    /// 还有没提交的批次、且当前没在发送时，才给「取消剩余批次」。
+    var canCancel: Bool = false
     var onCancelRemaining: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-
-    private var hasPending: Bool {
-        entries.contains { $0.state == .pending }
-    }
 
     var body: some View {
         NavigationStack {
@@ -69,7 +67,7 @@ struct PrintQueueSheet: View {
                         Text("已发送的任务由系统打印服务接手；这里只能取消还没发送的批次。要中止正在打印的任务，可在系统打印进度弹窗里点「取消」。")
                     }
 
-                    if hasPending {
+                    if canCancel {
                         Section {
                             Button(role: .destructive) {
                                 onCancelRemaining()

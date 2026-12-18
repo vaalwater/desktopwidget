@@ -681,6 +681,27 @@ final class TransferStore: ObservableObject {
         return nil
     }
 
+    /// 重发一条失败的消息：沿用原记录（不新增一条），重新入队等对方。
+    /// 返回 false 时 `lastError` 里是原因。
+    @discardableResult
+    func retry(_ job: TransferJob) -> Bool {
+        guard let session else {
+            lastError = "传输会话未就绪"
+            return false
+        }
+        let rc = job.id.withCString { da_transfer_session_retry(session, $0) }
+        guard rc == 0 else {
+            var buf = [CChar](repeating: 0, count: 1024)
+            // 这个接口成功时返回 0，不返回长度：只能按 C 字符串读到结尾。
+            _ = da_transfer_last_error(&buf, buf.count)
+            let reason = String(cString: buf)
+            lastError = reason.isEmpty ? "重新发送失败" : reason
+            return false
+        }
+        lastError = nil
+        return true
+    }
+
     func localURL(for job: TransferJob) -> URL? {
         if let path = job.savePath, !path.isEmpty {
             let url = URL(fileURLWithPath: path)
@@ -689,7 +710,12 @@ final class TransferStore: ObservableObject {
         // 重装 / 迁移后旧的绝对路径会失效，按文件名回落到当前接收目录。
         let rebased = receiveDirectory.appendingPathComponent(job.fileName)
         if FileManager.default.fileExists(atPath: rebased.path) { return rebased }
-        // 自己发出去的文件：先看内存里的登记，再按文件名去 Sent 里找（重启后也找得回来）。
+        // 自己发出去的文件：原件的绝对路径最靠得住（发送成功后也保留着）。
+        if job.isOutgoing, let src = job.sourcePath, !src.isEmpty,
+           FileManager.default.fileExists(atPath: src) {
+            return URL(fileURLWithPath: src)
+        }
+        // 再看内存里的登记，再按文件名去 Sent 里找（重启后也找得回来）。
         if let known = localPaths[job.id], FileManager.default.fileExists(atPath: known.path) {
             return known
         }
@@ -755,6 +781,27 @@ final class TransferStore: ObservableObject {
         }
         refresh()
         return rc == 0
+    }
+
+    /// 删除单个文件：磁盘上的文件删掉、从文件页移除，聊天里的那条消息保留，
+    /// 只是显示成「文件已删除」。返回是否删掉。
+    @discardableResult
+    func clearFile(_ job: TransferJob) -> Bool {
+        guard let session else { return false }
+        let rc = job.id.withCString { da_transfer_session_clear_job_file(session, $0) }
+        guard rc == 0 else { return false }
+        // 核心只管接收目录；自己发出去的那份 Sent 副本在这里补删。
+        if let local = localURL(for: job) {
+            let path = local.standardizedFileURL.path
+            if path.hasPrefix(sentDirectory.standardizedFileURL.path + "/") {
+                try? FileManager.default.removeItem(at: local)
+                localPaths.removeValue(forKey: job.id)
+                saveLocalPaths()
+            }
+            LedgerRefIndex.forget(path: path)
+        }
+        refresh()
+        return true
     }
 
     /// 消息保留天数，0 = 永久。

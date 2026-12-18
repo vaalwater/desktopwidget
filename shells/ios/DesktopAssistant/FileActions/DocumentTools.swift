@@ -1,4 +1,4 @@
-// 消息附件处理：页码规则、PDF 拆分、DOCX → 临时 PDF、ZIP 解压。
+// 消息附件处理：页码规则、PDF 拆分、试卷答案页识别、DOCX → 临时 PDF、ZIP 解压。
 // 与桌面端 `desktop-assistant/shells/macos/Sources/DocumentTools.swift` 同口径，
 // 差异只在实现手段：iOS 没有 textutil / unzip，改用 ZipArchive + CoreText 排版。
 
@@ -70,8 +70,12 @@ enum DocumentTools {
         return (selected.sorted(), invalid)
     }
 
-    /// 按规则拆分 PDF：每条规则生成一个文件。
-    static func splitPDF(at source: URL, rules: [String]) throws -> (files: [URL], invalid: [String], dir: URL) {
+    /// 按规则拆分 PDF：每条规则生成一个文件。`names` 可指定各段文件名，扩展名可省略。
+    static func splitPDF(
+        at source: URL,
+        rules: [String],
+        names: [String]? = nil
+    ) throws -> (files: [URL], invalid: [String], dir: URL) {
         guard let doc = PDFDocument(url: source) else {
             throw ToolError("打不开这个 PDF，可能已损坏或加密。")
         }
@@ -95,7 +99,13 @@ enum DocumentTools {
             }
             guard out.pageCount > 0 else { continue }
             outputIndex += 1
-            let dest = dir.appendingPathComponent("\(base)-拆分\(outputIndex).pdf")
+            var name = "\(base)-拆分\(outputIndex)"
+            if let names = names, names.indices.contains(outputIndex - 1), !names[outputIndex - 1].isEmpty {
+                name = names[outputIndex - 1]
+            }
+            let cleanName = name.sanitizedFileName
+            let fileName = cleanName.lowercased().hasSuffix(".pdf") ? cleanName : cleanName + ".pdf"
+            let dest = dir.appendingPathComponent(fileName)
             guard out.write(to: dest) else {
                 removeTempDir(dir)
                 throw ToolError("生成第 \(outputIndex) 段 PDF 失败。")
@@ -107,6 +117,168 @@ enum DocumentTools {
             throw ToolError("没有抽出任何页面，请检查规则（例如 1,3,5 或 2-8）。")
         }
         return (files, invalid, dir)
+    }
+
+    // MARK: - 试卷拆分（页内切一刀）
+
+    /// 试卷拆分：第 `page` 页在距页顶 `cutFromTop` 处切一刀。
+    /// 试卷 = 前面整页 + 这一页的上半；答案 = 这一页的下半 + 后面整页。
+    /// 两个输出的页面保持原尺寸，被切走的那一半留白，版心位置不变。
+    /// 切点相对这一页的位置：贴页顶（整页归答案）、贴页底（整页归试卷）、还是真的切一半。
+    /// 界面上的说明和实际切分都走这一个判断，避免两边各算一套阈值互相打架。
+    enum CutEdge { case top, bottom, middle }
+
+    static func cutEdge(pageHeight: CGFloat, cutFromTop: CGFloat) -> CutEdge {
+        guard pageHeight > 0 else { return cutFromTop <= 2 ? .top : .middle }
+        let edge = max(2, pageHeight * 0.06)
+        if cutFromTop <= edge { return .top }
+        if cutFromTop >= pageHeight - edge { return .bottom }
+        return .middle
+    }
+
+    static func splitExamPDF(
+        at source: URL,
+        page: Int,
+        cutFromTop: CGFloat,
+        names: [String]? = nil
+    ) throws -> (files: [URL], dir: URL) {
+        guard let doc = PDFDocument(url: source) else {
+            throw ToolError("打不开这个 PDF，可能已损坏或加密。")
+        }
+        let index = page - 1
+        guard index >= 0, index < doc.pageCount, let cutPage = doc.page(at: index) else {
+            throw ToolError("切分页超出范围。")
+        }
+        let height = cutPage.bounds(for: .mediaBox).height
+        let cut = min(max(cutFromTop, 0), height)
+        let dir = try makeTempDir("exam")
+        // 切分中间产物放隐藏子目录，别跟给用户看的成品混在一起。
+        let sliceDir = dir.appendingPathComponent(".slices", isDirectory: true)
+        try? FileManager.default.createDirectory(at: sliceDir, withIntermediateDirectories: true)
+        do {
+            let exam = PDFDocument()
+            for i in 0..<index {
+                if let p = doc.page(at: i) { exam.insert(p, at: exam.pageCount) }
+            }
+            // 切点贴着页顶/页底时不能切：slicePage 会拒掉宽度不足半点的切片，
+            // 那样这一页就从试卷和答案里同时消失。贴着边就让整页归到对应的那一边。
+            //
+            // 方向别搞反：红线在页顶 0% 表示「这一页整页都在线下面」→ 归答案；
+            // 红线在页底 100% 表示「这一页整页都在线上面」→ 归试卷。
+            // 贴边的判定不能只给 2pt：答案标题通常离页顶几十点，红线落在
+            // “第 9 页 5%”这种位置时，切出来的上半截是一张几乎空白的页，很碍事。
+            // 页高 6%（A4 约 50pt）以内都当作「这一页只有边距，没有正文」，
+            // 整页让给另一边；这个阈值两方向都安全，因为它的前提就是线上/线下没内容。
+            let edgeKind = cutEdge(pageHeight: height, cutFromTop: cut)
+            let atTop = edgeKind == .top
+            let atBottom = edgeKind == .bottom
+            let answers = PDFDocument()
+            if atTop {
+                // 红线在页顶：线上没有内容，这一页整页是答案的第一页。
+                answers.insert(cutPage, at: answers.pageCount)
+            } else if atBottom {
+                // 红线在页底：整页都在线上，是试卷的最后一页，答案从下一页开始。
+                exam.insert(cutPage, at: exam.pageCount)
+            } else {
+                if let top = try slicePage(cutPage, keepTop: true, cutFromTop: cut, in: sliceDir) {
+                    exam.insert(top, at: exam.pageCount)
+                }
+                if let bottom = try slicePage(cutPage, keepTop: false, cutFromTop: cut, in: sliceDir) {
+                    answers.insert(bottom, at: answers.pageCount)
+                }
+            }
+            for i in (index + 1)..<doc.pageCount {
+                if let p = doc.page(at: i) { answers.insert(p, at: answers.pageCount) }
+            }
+            guard exam.pageCount > 0 || answers.pageCount > 0 else {
+                throw ToolError("切分点上下都没有内容。")
+            }
+            // 页数守恒：贴边时整页只归一边，总数等于原页数；中间切时，
+            // 被切的那一页会拆成上下两页分别归入试卷和答案，所以总数是原页数 + 1。
+            // 少页说明有内容掉地上了，多出来的页数也不对，两种情况都要报错。
+            let total = exam.pageCount + answers.pageCount
+            let expected = (atTop || atBottom) ? doc.pageCount : doc.pageCount + 1
+            guard total == expected else {
+                throw ToolError("切分结果页数不对（\(total)，应为 \(expected)），换个位置再试。")
+            }
+
+            let base = source.deletingPathExtension().lastPathComponent.sanitizedFileName
+            let outNames = names ?? ["\(base)-试卷", "\(base)-答案"]
+            var files: [URL] = []
+            for (i, out) in [exam, answers].enumerated() where out.pageCount > 0 {
+                let raw = i < outNames.count ? outNames[i] : "\(base)-\(i + 1)"
+                let clean = raw.sanitizedFileName
+                let fileName = clean.lowercased().hasSuffix(".pdf") ? clean : clean + ".pdf"
+                let dest = dir.appendingPathComponent(fileName)
+                guard out.write(to: dest) else { throw ToolError("写入「\(raw)」失败。") }
+                files.append(dest)
+            }
+            return (files, dir)
+        } catch {
+            removeTempDir(dir)
+            throw error
+        }
+    }
+
+    /// 把一页裁成上下两半中的一半，输出页仍是原尺寸。
+    /// 用 3 倍位图，切掉的那半是真没了（矢量裁剪会留下可搜索的隐藏文字）；
+    /// 代价是这一页的文字不可选中，其余页仍是原样矢量。
+    private static func slicePage(
+        _ page: PDFPage, keepTop: Bool, cutFromTop: CGFloat, in dir: URL
+    ) throws -> PDFPage? {
+        let size = page.bounds(for: .mediaBox).size
+        guard size.height > 0, size.width > 0 else { return nil }
+        let keep = min(max(cutFromTop, 0), size.height)
+        guard keep > 0.5, keep < size.height - 0.5 else { return nil }
+
+        let url = dir.appendingPathComponent("slice-\(UUID().uuidString).pdf")
+        var mediaBox = CGRect(origin: .zero, size: size)
+        guard let ctx = CGContext(url as CFURL, mediaBox: &mediaBox, nil) else {
+            throw ToolError("生成切分页失败。")
+        }
+        ctx.beginPage(mediaBox: &mediaBox)
+        let clip = keepTop
+            ? CGRect(x: 0, y: size.height - keep, width: size.width, height: keep)
+            : CGRect(x: 0, y: 0, width: size.width, height: size.height - keep)
+        // 这里必须走位图，不能直接 page.draw 再裁剪：
+        // 矢量重画会把整页文字都写进内容流，被裁掉的那半虽然看不见，
+        // 但「选中 / 搜索」还能捞出来——试卷里藏着答案就白拆了。
+        guard let image = rasterSlice(page, keepTop: keepTop, cutFromTop: keep) else {
+            ctx.endPage()
+            ctx.closePDF()
+            throw ToolError("这一页切分失败，试试换成 PDF 再拆。")
+        }
+        ctx.draw(image, in: clip)
+        ctx.endPage()
+        ctx.closePDF()
+        guard let out = PDFDocument(url: url)?.page(at: 0) else {
+            throw ToolError("生成切分页失败。")
+        }
+        return out
+    }
+
+    /// 整页渲染成 3 倍图（约 216dpi）再裁上半 / 下半。
+    private static func rasterSlice(
+        _ page: PDFPage, keepTop: Bool, cutFromTop: CGFloat
+    ) -> CGImage? {
+        let size = page.bounds(for: .mediaBox).size
+        guard size.height > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 3
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            ctx.cgContext.translateBy(x: 0, y: size.height)
+            ctx.cgContext.scaleBy(x: 1, y: -1)
+            page.draw(with: .mediaBox, to: ctx.cgContext)
+        }
+        guard let cg = image.cgImage else { return nil }
+        let pxCut = min(CGFloat(cg.height), max(0, cutFromTop / size.height * CGFloat(cg.height)))
+        let crop = keepTop
+            ? CGRect(x: 0, y: 0, width: CGFloat(cg.width), height: pxCut)
+            : CGRect(x: 0, y: pxCut, width: CGFloat(cg.width), height: CGFloat(cg.height) - pxCut)
+        guard crop.height >= 1 else { return nil }
+        return cg.cropping(to: crop)
     }
 
     /// 生成只含指定页的临时 PDF，供打印队列使用。
@@ -127,6 +299,90 @@ enum DocumentTools {
 
     static func pageCount(_ url: URL) -> Int {
         PDFDocument(url: url)?.pageCount ?? 0
+    }
+
+    /// 答案区识别结果：页码 1 起算，`marker` 是命中的标记文字。
+    /// `cutFromTop` 是答案标题上沿距页顶的点数，试卷/答案就在这条线上下分开。
+    struct AnswerDetection: Equatable {
+        let page: Int
+        let marker: String
+        let cutFromTop: CGFloat
+        let pageHeight: CGFloat
+    }
+
+    /// 从 PDF 的可搜索文字里找答案区起始页。
+    /// 只认独立成行或很短的标记，避免把正文里的“把答案写在答题卡上”当成答案页。
+    /// 扫描件没有文字时返回 nil，由界面提示手动填写。
+    static func detectAnswerStartPage(in source: URL) -> AnswerDetection? {
+        guard let doc = PDFDocument(url: source), doc.pageCount > 1 else { return nil }
+        let markers: [(String, Int)] = [
+            ("参考答案与解析", 6),
+            ("参考答案及解析", 6),
+            ("答案与解析", 6),
+            ("试题答案", 6),
+            ("参考答案", 6),
+            ("答案详解", 6),
+            ("答案解析", 5),
+            ("答案", 4),
+            ("answer key", 5),
+            ("answers", 4),
+        ]
+        let instructionHints = ["写在", "填在", "涂在", "答题卡", "选出", "填写答案"]
+        var bestPage = 0
+        var bestMarker = ""
+        var bestScore = 0
+
+        // 第 1 页通常是题干或封面，不把它当答案页。
+        for page in 2...doc.pageCount {
+            let text = doc.page(at: page - 1)?.string ?? ""
+            for rawLine in text.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: " ", with: "")
+                    .replacingOccurrences(of: "\t", with: "")
+                guard !line.isEmpty else { continue }
+                let lower = line.lowercased()
+                let isInstruction = instructionHints.contains { lower.contains($0) }
+                var score = 0
+                var marker = ""
+                for (token, weight) in markers {
+                    let needle = token.replacingOccurrences(of: " ", with: "").lowercased()
+                    guard lower.contains(needle) else { continue }
+                    // 标记独占一行或只带少量序号时给满分；出现在长句里降权。
+                    let compactLength = Array(line).count
+                    let markerLength = Array(needle).count
+                    let candidate = compactLength <= markerLength + 8 ? weight : max(0, weight - 3)
+                    if candidate > score {
+                        score = candidate
+                        marker = token
+                    }
+                }
+                if isInstruction { score = max(0, score - 5) }
+                if score >= 4, score > bestScore {
+                    bestPage = page
+                    bestMarker = marker
+                    bestScore = score
+                }
+            }
+        }
+        guard bestPage > 0 else { return nil }
+        // 把命中那一页里标题那一行的矩形翻出来，切点就定在它上沿。
+        // 拿不到几何（少见，比如只有图片占位）就退化成整页，交给用户手动定位。
+        let page = doc.page(at: bestPage - 1)
+        let height = page?.bounds(for: .mediaBox).height ?? 0
+        var cut: CGFloat = 0
+        if let page, let raw = page.string {
+            let text = raw as NSString
+            let range = text.range(of: bestMarker, options: [.caseInsensitive])
+            if range.location != NSNotFound, let selection = page.selection(for: range) {
+                let rect = selection.bounds(for: page)
+                if rect.height > 0, rect.height < height / 2 {
+                    cut = max(0, height - rect.maxY - 2)
+                }
+            }
+        }
+        return AnswerDetection(
+            page: bestPage, marker: bestMarker, cutFromTop: cut, pageHeight: height
+        )
     }
 
     // MARK: - 文档 → PDF

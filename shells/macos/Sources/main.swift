@@ -323,9 +323,15 @@ final class ReminderPresenter: NSObject, UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        if let ledger = response.notification.request.content.userInfo["ledger"] as? String {
+        let info = response.notification.request.content.userInfo
+        if let ledger = info["ledger"] as? String {
             let open = onOpen
             DispatchQueue.main.async { open?(ledger) }
+        } else if (info["open"] as? String) == "transfer" {
+            // 新消息通知：点一下把「网上邻居」面板翻出来。
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .daOpenTransferRequested, object: nil)
+            }
         }
         completionHandler()
     }
@@ -1415,6 +1421,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             forName: .daOpenFilesRequested, object: nil, queue: .main
         ) { [weak self] note in
             self?.openFilesPanel(selecting: note.object as? String)
+        }
+        NotificationCenter.default.addObserver(
+            forName: .daOpenTransferRequested, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.openTransfer()
         }
         ReminderPresenter.shared.install()
         NSLog("提醒监视已启动")

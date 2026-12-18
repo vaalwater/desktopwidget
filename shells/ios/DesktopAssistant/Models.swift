@@ -54,6 +54,8 @@ struct TransferJob: Decodable, Identifiable {
     var error: String?
     var note: String?
     var savePath: String?
+    /// 发出去那份文件在自己这边的绝对路径（发送成功后也保留，用来查看/转发/重发）。
+    var sourcePath: String?
     var kind: String = "file"
     var text: String?
     var createdAt: Int64 = 0
@@ -74,6 +76,7 @@ struct TransferJob: Decodable, Identifiable {
         case fileName = "file_name"
         case sha256OK = "sha256_ok"
         case savePath = "save_path"
+        case sourcePath = "source_path"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }

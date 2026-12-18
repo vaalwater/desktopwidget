@@ -31,7 +31,7 @@ xcodebuild -project shells/ios/DesktopAssistant.xcodeproj \
 | `DesktopAssistant/GameView.swift` | 游戏页：入口（开房 / 加入）、大厅环形座位、牌桌（看词 / 描述 / 投票）、结算 |
 | `DesktopAssistant/FileActions/DocumentTools.swift` | PDF 拆分、docx/doc/rtf/txt → A4 PDF、ZIP 解包 |
 | `DesktopAssistant/FileActions/ZipArchive.swift` | 只读 ZIP 解包（stored / deflate，拒绝路径穿越与符号链接） |
-| `DesktopAssistant/FileActions/DocumentSplitView.swift` | 「文档拆分」独立页：任意文档先导临时 PDF，多段规则各出一个新 PDF |
+| `DesktopAssistant/FileActions/DocumentSplitView.swift` | 「文档拆分」独立页：任意文档先导临时 PDF；分段拆分按多段规则各出一个新 PDF，试卷拆分自动识别答案页并拆成试卷 + 答案 |
 | `DesktopAssistant/FileActions/FileTools.swift` | 「解压查看」独立页：zip 解到临时目录，结果可另存为、分享、打印、转发 |
 | `DesktopAssistant/FileActions/MessageActions.swift` | 消息长按菜单（与桌面端同一套矩阵）与 sheet 分发 |
 | `DesktopAssistant/FileActions/PrintService.swift` | 系统打印面板、分队列打印、打印机选择 |
@@ -78,6 +78,7 @@ xcodebuild -project shells/ios/DesktopAssistant.xcodeproj \
 | `DA_IOS_SENT_LIST` | 启动即打开「已发送」提醒列表（对方离线排队、上线补发成功的消息） |
 | `DA_IOS_FILE_TOOLS=/path/to/file` | 启动即打开对应工具页：zip 进「解压查看」，其余进「文档拆分」 |
 | `DA_IOS_SPLIT_RULES="1,3,5;2-8"` | 自动按规则拆分（会先转临时 PDF） |
+| `DA_IOS_EXAM_ANSWER_PAGE=8` | 自动切到「试卷拆分」，把第 8 页作为答案起始页并直接拆分 |
 | `DA_IOS_FILL=odd|even` | 加一段并点「提取奇数页 / 偶数页」，验证写进最后一段 |
 | `DA_IOS_UNZIP=1` / `DA_IOS_CONVERT=1` / `DA_IOS_SIMPLE_PRINT=1` | 自动解压 / 转 PDF / 打开简单打印面板 |
 | `DA_IOS_OPEN_EXTERNAL_FILE=/path/to/file` | 模拟外部 App「用其它方式打开」一个文件 |

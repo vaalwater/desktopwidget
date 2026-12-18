@@ -42,6 +42,7 @@ struct ChatView: View {
     @State private var actionJob: TransferJob?
     @State private var showActions = false
     @State private var deleteJob: TransferJob?
+    @State private var deletedNotice: String?
     #if DEBUG
     @State private var didAutoSend = false
     #endif
@@ -259,6 +260,14 @@ struct ChatView: View {
             Button("好", role: .cancel) { errorMessage = nil }
         } message: {
             Text(errorMessage ?? "")
+        }
+        .alert("文件已删除", isPresented: Binding(
+            get: { deletedNotice != nil },
+            set: { if !$0 { deletedNotice = nil } }
+        )) {
+            Button("好", role: .cancel) { deletedNotice = nil }
+        } message: {
+            Text("这个文件已经从本机删掉，消息记录还留着。")
         }
     }
 
@@ -484,6 +493,16 @@ struct ChatView: View {
     }
 
     private func retry(_ job: TransferJob) {
+        // 优先让 core 重发同一条记录；只有在记录里没有可用来源时
+        // （老数据、原件已移走）才退回按原内容重新发一条。
+        if store.retry(job) {
+            return
+        }
+        if let reason = store.lastError,
+           !reason.contains("原文件") && !reason.contains("找不到") && !reason.contains("No such") {
+            errorMessage = reason
+            return
+        }
         guard let payload = retryPayload(for: job) else {
             errorMessage = "原文件已不在临时目录，请重新选择后再发送。"
             return
@@ -536,6 +555,11 @@ struct ChatView: View {
     }
 
     private func open(_ job: TransferJob) {
+        // 文件被删掉之后消息还在：点它只能看到一句「文件已删除」。
+        if job.filesCleared || store.localURL(for: job) == nil {
+            deletedNotice = "文件已删除"
+            return
+        }
         guard job.isDone, let url = store.localURL(for: job) else { return }
         if job.isImage {
             imagePreview = url

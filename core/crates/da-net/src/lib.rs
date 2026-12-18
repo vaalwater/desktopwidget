@@ -91,6 +91,17 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
 
+        // 自己发出去的文件要能找回原件：job 里保留 source_path，save_path 保持为空。
+        let snap = sa.snapshot();
+        let sent = snap.jobs.iter().find(|j| j.id == job).unwrap();
+        assert_eq!(
+            sent.source_path.as_deref(),
+            Some(src.to_string_lossy().as_ref()),
+            "发出的文件必须记住来源路径"
+        );
+        assert!(sent.save_path.is_none(), "自己发的不该有接收目录副本");
+        assert_eq!(sent.error, None);
+
         let out = sb.receive_dir().join("payload.bin");
         let got = std::fs::read(&out).unwrap();
         assert_eq!(got, payload);
@@ -243,6 +254,50 @@ mod tests {
             0
         );
     }
+    /// 文件读不了（微信容器那种没磁盘权限）时，必须当场报「读不了」，
+    /// 不能入队装成「等待对方上线」——那是两回事。
+    #[test]
+    fn unreadable_file_fails_with_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let ta = TempDir::new("ra");
+        let tb = TempDir::new("rb");
+        let sa = Service::start(Config {
+            name: "A".into(),
+            receive_dir: ta.path().join("recv"),
+            state_dir: ta.path().join("state"),
+            id: None,
+            discovery_port: 0,
+        })
+        .unwrap();
+        let sb = Service::start(Config {
+            name: "B".into(),
+            receive_dir: tb.path().join("recv"),
+            state_dir: tb.path().join("state"),
+            id: None,
+            discovery_port: 0,
+        })
+        .unwrap();
+        let peer = sb.id();
+        sa.add_offline_peer_for_test(&peer, "B", sb.tcp_addr());
+
+        let f = ta.path().join("locked.pdf");
+        std::fs::write(&f, b"%PDF-1.4 test").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = sa
+            .send_file(&peer, &f, &sb.code(), None)
+            .expect_err("读不了的文件不该入队");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("磁盘访问权限") || msg.contains("无法读取"),
+            "错误文案不对：{msg}"
+        );
+        // 不能留下一条假「等待」任务
+        assert!(sa.snapshot().jobs.is_empty(), "读失败不该入列");
+
+        let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644));
+    }
+
     /// 对方离线时也要能发：消息进列表停在「等待」，设备上线后自动补发。
     #[test]
     fn offline_message_waits_then_flushes() {

@@ -366,10 +366,27 @@ impl Core {
         }
     }
 
+    /// 重发一条失败的消息（文件和文本都按原内容，沿用原记录）。
+    pub fn transfer_retry(&mut self, job_id: &str) -> anyhow::Result<String> {
+        let svc = self
+            .transfer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("传输服务未启动"))?;
+        svc.retry_job(job_id)
+    }
+
     /// 删除一条消息（连同接收目录里的文件）。
     pub fn transfer_delete_job(&mut self, job_id: &str) -> bool {
         match self.transfer.as_ref() {
             Some(svc) => svc.delete_job(job_id),
+            None => false,
+        }
+    }
+
+    /// 「删除文件」：只删这一条的文件并把它从文件列表隐藏，消息记录保留。
+    pub fn transfer_clear_job_file(&self, job_id: &str) -> bool {
+        match self.transfer.as_ref() {
+            Some(svc) => svc.clear_job_file(job_id),
             None => false,
         }
     }
