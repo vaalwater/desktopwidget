@@ -730,7 +730,7 @@ struct GameRoomView: View {
                     entryCard(
                         icon: "person.badge.plus",
                         title: "开一间房",
-                        subtitle: "我来洗牌、发词、判输赢"
+                        subtitle: "我来定人、发词、判输赢"
                     )
                 }
                 .buttonStyle(.plain)
@@ -1176,7 +1176,7 @@ struct GameRoomView: View {
                 }
                 if let ranks = info?.ranks, !ranks.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("牌型从大到小")
+                        Text("大小顺序从大到小")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.4))
                         ForEach(Array(ranks.enumerated()), id: \.offset) { idx, rank in
@@ -1306,7 +1306,7 @@ struct GameRoomView: View {
                         .fill(Color.white.opacity(0.08))
                         .frame(width: 1, height: 26)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("每局底分")
+                        Text("每局基数")
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.5))
                         TextField("0", text: $creditsText)
@@ -1325,14 +1325,14 @@ struct GameRoomView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(isOff ? Color.white.opacity(0.4) : Color(hex: 0xE8B34B))
                 }
-                Text(isOff ? "底分填 0 = 这局不计分" : "开局每人 \(purse) 分，输家每局付 \(stake) 分给赢家")
+                Text(isOff ? "基数填 0 = 这局不计分" : "开局每人 \(purse) 分，输家每局给赢家 \(stake) 分")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.45))
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 Text(isOff
                      ? "这局不计分"
-                     : "每人 \(purse) 分起 · 每局底分 \(stake)")
+                     : "每人 \(purse) 分起 · 每局基数 \(stake)")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white.opacity(0.75))
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1951,7 +1951,7 @@ struct GameRoomView: View {
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(Color(hex: 0xE8B34B))
                 if game.roomTotal > 0 {
-                    Text("底分 \(game.roomTotal)")
+                    Text("基数 \(game.roomTotal)")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color(hex: 0xE8B34B))
                         .padding(.horizontal, 7)
@@ -3249,7 +3249,7 @@ struct GameRoomView: View {
                 .foregroundStyle(c.myTurn && c.over == nil ? Color(hex: 0xFF6B6B) : .white.opacity(0.55))
 
             if game.roomTotal > 0 {
-                Text("底分 \(game.roomTotal)")
+                Text("基数 \(game.roomTotal)")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(Color(hex: 0xE8B34B))
                     .padding(.horizontal, 7)
@@ -3712,7 +3712,7 @@ struct GameRoomView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "questionmark.circle")
                         .font(.system(size: 14, weight: .semibold))
-                    Text(h.over == nil ? (game.game?.name ?? "牌桌") : "本局结束")
+                    Text(h.over == nil ? (game.game?.name ?? "房间") : "本局结束")
                         .font(.system(size: 13, weight: .semibold))
                 }
                 .foregroundStyle(.white.opacity(0.8))
@@ -3984,7 +3984,7 @@ struct GameRoomView: View {
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(o.isUndercoverWin ? Color(hex: 0xB98CFF) : Color(hex: 0x3DDC97))
                 if o.stake > 0 {
-                    Text("底分 \(o.stake)")
+                    Text("基数 \(o.stake)")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(Color(hex: 0xE8B34B))
                         .padding(.horizontal, 7)
@@ -4069,7 +4069,7 @@ struct GameRoomView: View {
                 .foregroundStyle(.white.opacity(0.5))
 
             if outcome.stake > 0 {
-                Text("每局底分 \(outcome.stake)")
+                Text("每局基数 \(outcome.stake)")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color(hex: 0xE8B34B).opacity(0.85))
             }
@@ -4236,7 +4236,7 @@ enum DdzRules {
             return "压不过炸弹"
         }
         if mine.pattern == "bomb" { return nil }
-        if mine.pattern != last.pattern || mine.len != lastLen { return "牌型不对" }
+        if mine.pattern != last.pattern || mine.len != lastLen { return "组合不对" }
         if mine.key <= last.key { return "点数不够大" }
         return nil
     }

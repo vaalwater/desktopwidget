@@ -374,6 +374,9 @@ int32_t da_game_config_install(const char *id, const char *sha256, const char *n
                                const uint8_t *bytes, size_t len);
 /// 回滚到上一份：1 成功，0 没有上一份，-1 失败。
 int32_t da_game_config_rollback(const char *id);
+/// 清单里已经没有的 id：缓存目录整个删掉。`ids_json` 传当前清单全部 id 的 JSON 数组。
+/// 返回删掉的个数；-1 参数错；-7 没设缓存目录。
+int32_t da_game_config_prune(const char *ids_json);
 /// 当前来源写 "cache" 或 "builtin"。
 int32_t da_game_config_source(const char *id, char *out, size_t cap);
 /// 已安装版本前 8 位哈希；没有缓存写空串。

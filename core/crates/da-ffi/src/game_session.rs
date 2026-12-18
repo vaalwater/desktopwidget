@@ -234,6 +234,24 @@ pub extern "C" fn da_game_config_rollback(id: *const c_char) -> i32 {
     }
 }
 
+/// 清单里已经没有的 id：把缓存目录整个删掉，返回删掉的个数。
+///
+/// `ids_json` 是当前清单里所有 id 的 JSON 数组（含 revoked 的）。
+/// 0 及以上 = 删掉的个数；-1 参数错；-7 没设缓存目录。
+#[no_mangle]
+pub extern "C" fn da_game_config_prune(ids_json: *const c_char) -> i32 {
+    let Some(text) = (unsafe { str_arg(ids_json) }) else {
+        return -1;
+    };
+    let Ok(ids) = serde_json::from_str::<Vec<String>>(text) else {
+        return -1;
+    };
+    let Some(store) = config_store() else {
+        return -7;
+    };
+    store.prune(&ids) as i32
+}
+
 /// 当前来源写 "cache" / "builtin"。
 #[no_mangle]
 pub extern "C" fn da_game_config_source(id: *const c_char, out: *mut c_char, cap: usize) -> i32 {

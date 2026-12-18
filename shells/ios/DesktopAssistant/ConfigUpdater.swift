@@ -101,6 +101,9 @@ final class ConfigUpdater: ObservableObject {
                 return
             }
             let abi = UInt32(da_abi_version())
+            // 清单里已经没有的 id：本地缓存整个删掉。放在下载之前，
+            // 免得"下架了但一直躺在设备上"；清单里还留着的（哪怕 revoked）不动。
+            let pruned = purgeMissing(manifest.items.map(\.id))
             let usable = manifest.items.filter { item in
                 (item.revoked ?? false) == false && UInt32(item.minAbi ?? 0) <= abi
             }
@@ -159,9 +162,20 @@ final class ConfigUpdater: ObservableObject {
             } else {
                 message = "更新了 \(installed) 项，\(failed.count) 项没装上：" + failed.joined(separator: "；")
             }
+            if pruned > 0 {
+                message += "，清掉 \(pruned) 份已下架配置"
+            }
         } catch {
             message = "检查失败：\(error.localizedDescription)"
         }
+    }
+
+    /// 清单里没有的 id：缓存目录整个删掉。返回删掉的个数（失败算 0）。
+    private func purgeMissing(_ ids: [String]) -> Int {
+        guard let data = try? JSONEncoder().encode(ids),
+              let text = String(data: data, encoding: .utf8) else { return 0 }
+        let n = text.withCString { da_game_config_prune($0) }
+        return n > 0 ? Int(n) : 0
     }
 
     /// 退回到上一份；没有上一份就提示一下。

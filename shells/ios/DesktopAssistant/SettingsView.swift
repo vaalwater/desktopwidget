@@ -327,9 +327,7 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 } header: {
-                    Text("玩法配置")
-                } footer: {
-                    Text("聚会玩法以配置形式下发，App 只带引擎。拉过一次就缓存在本机，之后只有点上面的按钮才会联网；装不上时继续用已缓存的那份，不影响开局。")
+                    Text("聚会配置")
                 }
 
                 Section {

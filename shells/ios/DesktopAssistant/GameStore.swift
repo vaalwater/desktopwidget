@@ -1345,7 +1345,7 @@ final class GameStore: ObservableObject {
             shed = nil
             view = nil
             playing = false
-            hint("这局的牌桌这台设备还不认识（\(k)），更新一下聚会玩法再进")
+            hint("这局的玩法这台设备还不认识（\(k)），更新一下聚会玩法再进")
             return
         }
         // 结算帧带回来的最终余额与每家增减：客人端靠它画飞分和余额。

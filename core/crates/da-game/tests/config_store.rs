@@ -210,3 +210,29 @@ fn manifest_parsing_rejects_short_hash_and_unknown_schema() {
     let ids: Vec<&str> = m.usable(20).iter().map(|i| i.id.as_str()).collect();
     assert_eq!(ids, vec!["c"]);
 }
+
+#[test]
+fn prune_drops_only_ids_that_left_the_manifest() {
+    let root = tmp("prune");
+    let store = ConfigStore::new(&root, 21);
+    let (v1, _) = versions();
+    let sha = sha256_hex(&v1);
+
+    store.install(&item(&sha), &v1).unwrap();
+    // id 与正文不符会被拒，这里只造目录：直接写同名目录模拟"装过一份"。
+    fs::create_dir_all(root.join("doudizhu")).unwrap();
+    fs::write(root.join("doudizhu").join(format!("{sha}.json")), &v1).unwrap();
+    fs::write(root.join("stray-file.txt"), b"x").unwrap();
+
+    // 清单里还有 undercover：只删 doudizhu。
+    let removed = store.prune(&["undercover".to_string()]);
+    assert_eq!(removed, 1);
+    assert!(root.join("undercover").exists(), "清单里还有的不能动");
+    assert!(!root.join("doudizhu").exists());
+    assert!(root.join("stray-file.txt").exists(), "非目录不碰");
+
+    // 空清单：剩下的也清掉。
+    let removed = store.prune(&[]);
+    assert_eq!(removed, 1);
+    assert!(!root.join("undercover").exists());
+}

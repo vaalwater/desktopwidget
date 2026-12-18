@@ -352,6 +352,31 @@ impl ConfigStore {
         }
         removed
     }
+
+    /// 清单里已经没有的 id：把整个缓存目录删掉。返回删掉的 id 个数。
+    ///
+    /// 清单里还留着的 id（哪怕 revoked）一律不动 —— 下架不等于要清用户本地那份，
+    /// 只是不再下载/不再显示。这里只处理"清单里彻底没有了"的情况。
+    pub fn prune(&self, keep: &[String]) -> usize {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return 0;
+        };
+        let wanted: Vec<String> = keep.iter().map(|k| safe_id(k)).collect();
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if wanted.iter().any(|w| w == &name) {
+                continue;
+            }
+            if fs::remove_dir_all(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
 }
 
 fn read_pointer_at(path: &Path) -> Option<Pointer> {

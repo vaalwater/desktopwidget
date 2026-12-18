@@ -913,7 +913,7 @@ struct NearbyView: View {
             }
             parts.append(names.isEmpty ? "已暂停" : "\(names.joined(separator: "、")) 暂停中")
         } else if partyGame.playing {
-            parts.append("游戏中")
+            parts.append("聚会中")
         } else {
             parts.append("在等人")
         }
@@ -955,7 +955,7 @@ struct NearbyView: View {
                         Image(systemName: "table.furniture.fill")
                             .font(.system(size: 16, weight: .semibold))
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("回到牌桌")
+                            Text("回到房间")
                                 .font(.system(size: 15, weight: .semibold))
                             Text(tableSubtitle)
                                 .font(.system(size: 11))
