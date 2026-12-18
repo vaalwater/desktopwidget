@@ -192,12 +192,17 @@ final class ProStore: ObservableObject {
         // 历史也拿不到（离线）时什么都不做，保持现状。
         var revoked = false
         var sawAny = false
+        var sawFamilyShared = false
         for await result in Transaction.all {
             guard let t = try? result.payloadValue, t.productID == Self.productID else { continue }
             sawAny = true
             if t.revocationDate != nil { revoked = true }
+            // 家人共享来的权益：自己没买过，是家里那份共享出来的。
+            if t.ownershipType == .familyShared { sawFamilyShared = true }
         }
-        if sawAny, revoked {
+        // 退款/撤销要降级；家人退出共享群组后这笔权益也不在 currentEntitlements 里了，
+        // 同样要降级，否则会一直显示已解锁。
+        if sawAny, revoked || sawFamilyShared {
             setPro(false)
         }
     }
